@@ -230,3 +230,42 @@ func TestExecInPod_ForbiddenKeepsStatus(t *testing.T) {
 		t.Fatalf("error = %v, want no version hint for an API status", err)
 	}
 }
+
+// should add the minimum-version hint only to the failure forms an older API
+// server gives, and return every JSON status and proxy error as is.
+func TestExecInPod_VersionHintOnlyForOlderServers(t *testing.T) {
+	tests := []struct {
+		name        string
+		status      int
+		contentType string
+		body        string
+		wantHint    bool
+	}{
+		{name: "kubelet text 400 that parses as an empty status", status: http.StatusBadRequest,
+			contentType: "text/plain", body: "requested protocol(s) are not supported: [v5.channel.k8s.io]", wantHint: true},
+		{name: "kubelet text 400 with supported list", status: http.StatusBadRequest, contentType: "text/plain",
+			body:     "requested protocol(s) are not supported: [v5.channel.k8s.io]; supports [v4.channel.k8s.io]\n",
+			wantHint: true},
+		{name: "empty 400", status: http.StatusBadRequest, contentType: "text/plain", wantHint: true},
+		{name: "JSON 400 status", status: http.StatusBadRequest, contentType: "application/json",
+			body: `{"kind":"Status","apiVersion":"v1","status":"Failure",` +
+				`"message":"cannot exec into a container in a completed pod; current phase is Succeeded",` +
+				`"reason":"BadRequest","code":400}`},
+		{name: "plain 502", status: http.StatusBadGateway, contentType: "text/plain", body: "Bad Gateway"},
+		{name: "HTML 502", status: http.StatusBadGateway, contentType: "text/html",
+			body: "<html><body><h1>502 Bad Gateway</h1></body></html>"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ts, _ := recordingServer(t, tt.status, tt.contentType, tt.body)
+			p := New(testClients(t, ts.URL, 0), "vm1", "ns")
+			_, _, err := p.execInPod(t.Context(), "ns", "virt-launcher-vm1", []string{"true"})
+			if err == nil {
+				t.Fatalf("execInPod returned nil error")
+			}
+			if got := strings.Contains(err.Error(), "Kubernetes "+MinKubernetesVersion+" or later"); got != tt.wantHint {
+				t.Fatalf("version hint = %v, want %v; error = %v", got, tt.wantHint, err)
+			}
+		})
+	}
+}

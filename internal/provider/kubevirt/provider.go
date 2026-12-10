@@ -387,22 +387,35 @@ func (b *lockedBuffer) String() string {
 }
 
 // explainUpgradeFailure adds the version requirement to a WebSocket upgrade
-// failure that an API server without the v5 exec protocol gives: a 400 Bad
-// Request, or a handshake with an older subprotocol. client-go turns a plain
-// text 400 body into an empty status (code 0), so that counts too. Other API
-// statuses, for example Forbidden, are returned as is.
+// failure that an API server without the v5 exec protocol gives. client-go
+// reports such a failure in one of three forms:
+//   - the server completed the handshake with an older subprotocol
+//     ("invalid protocol, expected one of ...");
+//   - a plain-text 400 body that parses as an empty status (code 0, no reason);
+//   - a 400 body that does not parse as a status ("... (400 Bad Request): ...").
+//
+// Every other failure, including each JSON API status (a 400 one too) and
+// proxy errors such as 502, is returned as is.
 func explainUpgradeFailure(err error) error {
 	var upgradeErr *httpstream.UpgradeFailureError
-	if !errors.As(err, &upgradeErr) {
+	if !errors.As(err, &upgradeErr) || upgradeErr.Cause == nil {
 		return err
 	}
-	var statusErr *apierrors.StatusError
-	if errors.As(upgradeErr.Cause, &statusErr) && statusErr.ErrStatus.Code != 0 &&
-		statusErr.ErrStatus.Code != http.StatusBadRequest {
+	if !olderServerFailure(upgradeErr.Cause) {
 		return err
 	}
 	return fmt.Errorf("pod exec needs the v5 WebSocket exec protocol (Kubernetes %s or later, "+
 		"API server feature gate TranslateStreamCloseWebsocketRequests on): %w", MinKubernetesVersion, err)
+}
+
+func olderServerFailure(cause error) bool {
+	var statusErr *apierrors.StatusError
+	if errors.As(cause, &statusErr) {
+		return statusErr.ErrStatus.Code == 0 && statusErr.ErrStatus.Reason == ""
+	}
+	msg := cause.Error()
+	return strings.HasPrefix(msg, "invalid protocol, expected one of") ||
+		strings.Contains(msg, fmt.Sprintf("(%d %s)", http.StatusBadRequest, http.StatusText(http.StatusBadRequest)))
 }
 
 func decodeBase64OrEmpty(s string) (string, error) {
