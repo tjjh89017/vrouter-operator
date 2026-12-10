@@ -37,9 +37,9 @@ import (
 
 const (
 	// RemoteRequestTimeout bounds each API request to a remote cluster. The
-	// tenant chooses the server, and a controller runs one reconcile at a
-	// time, so a server that never answers must not block it. It matches the
-	// Proxmox per-request HTTP timeout.
+	// tenant chooses the server, and a blocked request holds a reconcile
+	// worker that other targets need, so a server that never answers must
+	// not block it. It matches the Proxmox per-request HTTP timeout.
 	RemoteRequestTimeout = 30 * time.Second
 	// RemoteExecTimeout bounds each pod exec into a remote virt-launcher pod.
 	// Each exec runs one short QGA command, and the same 30s bound as one

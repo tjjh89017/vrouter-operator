@@ -2,7 +2,7 @@
 
 ## Context
 
-The vrouter-operator currently pushes configuration to VyOS routers inside VMs via QGA (KubeVirt SPDY / Proxmox REST). To support bare metal VyOS routers, a standalone daemon service is needed: the daemon manages agent connections and exposes a control API, while the operator calls that API through a provider adapter.
+The vrouter-operator currently pushes configuration to VyOS routers inside VMs via QGA (KubeVirt WebSocket pod exec / Proxmox REST). To support bare metal VyOS routers, a standalone daemon service is needed: the daemon manages agent connections and exposes a control API, while the operator calls that API through a provider adapter.
 
 Design reference: `docs/proposals/grpc-agent-architecture.md`
 
