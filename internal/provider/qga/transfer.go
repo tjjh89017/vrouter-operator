@@ -69,6 +69,16 @@ func CleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), CleanupTimeout)
 }
 
+// TransferError returns err of a guest call of the transfer whose context
+// is ctx. When ctx has ended, it says so and wraps the cause as well: the
+// transport may report the end of ctx only as an I/O timeout.
+func TransferError(ctx context.Context, err error) error {
+	if ctx.Err() == nil {
+		return err
+	}
+	return fmt.Errorf("apply transfer ended: %w: %w", context.Cause(ctx), err)
+}
+
 // PartSuffix ends the name of a part file of a transfer. The stale-file sweep
 // of the apply script removes part files that no start removed.
 const PartSuffix = ".part"

@@ -259,13 +259,13 @@ func (p *Provider) ExecScript(ctx context.Context, config, commands string, save
 		if created {
 			p.removeFiles(ctx, tr.CleanupArgs(parts))
 		}
-		return 0, err
+		return 0, qga.TransferError(tctx, err)
 	}
 
 	resp, err := p.runQGA(tctx, qga.GuestExec(tr.StartArgs(parts), true))
 	if err != nil {
 		p.removeFiles(ctx, tr.CleanupArgs(parts))
-		return 0, fmt.Errorf("guest-exec: %w", err)
+		return 0, qga.TransferError(tctx, fmt.Errorf("guest-exec: %w", err))
 	}
 	var result struct {
 		Return struct {
