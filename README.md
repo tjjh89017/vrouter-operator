@@ -292,6 +292,8 @@ spec:
 
 The operator will automatically create a `VRouterConfig` for each target and apply it to the VM via QGA or gRPC.
 
+Each apply loads the full router configuration, so a target takes exactly one `VRouterConfig`. If two bindings list the same target (or a binding and a direct `VRouterConfig` use it), only the oldest `VRouterConfig` of the target is applied. The other one stays `Pending` with reason `TargetConflict`, its binding shows `Ready=False` with the same reason, and it is applied by itself when the older one is deleted. The validating webhook warns about this case but does not reject it. See `docs/SPEC.md` §7.2 "One VRouterConfig per target".
+
 ### 5. Check status
 
 ```bash
@@ -537,7 +539,7 @@ Webhooks require cert-manager for TLS (see [Installation](#installation)) and ca
 
 | Phase | Meaning |
 |-------|---------|
-| `Pending` | Waiting for VM to be ready |
+| `Pending` | Waiting for VM to be ready, or not applied because an older `VRouterConfig` uses the same target (reason `TargetConflict`) |
 | `Applying` | Script dispatched, waiting for completion |
 | `Applied` | Config applied successfully |
 | `Failed` | Script exited with non-zero code, was killed by a signal, or is too large for the provider (no auto-retry; edit spec to retry) |
