@@ -34,9 +34,11 @@ const (
 // Status=True when phase=Applied; Status=False when phase=Failed or Applying.
 const ConditionApplied = "Applied"
 
-// ConditionRouterBusy is True on a VRouterConfig while its dispatches find
-// another apply run holding the guest lock on the router. Its
-// lastTransitionTime tells since when.
+// ConditionRouterBusy is True on a VRouterConfig while its dispatches cannot
+// apply now and are repeated: another apply run holds the guest lock on the
+// router (reason ApplyBusy), or the vrouter-daemon or its connection to the
+// agent is not available (reason DaemonUnavailable). Its lastTransitionTime
+// tells since when.
 const ConditionRouterBusy = "RouterBusy"
 
 // ReasonTargetConflict is the reason of a VRouterConfig's Applied=False

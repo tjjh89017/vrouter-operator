@@ -592,6 +592,14 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 	log := logf.FromContext(ctx)
 
 	status, err := prov.GetExecStatus(ctx, cfg.Status.ExecPID)
+	switch {
+	case errors.Is(err, providertypes.ErrApplyRejected):
+		return r.failExecError(ctx, cfg, reasonApplyRejected, err)
+	case errors.Is(err, providertypes.ErrApplyTimedOut):
+		return r.failExecError(ctx, cfg, reasonApplyTimeout, err)
+	case errors.Is(err, providertypes.ErrApplyUnavailable):
+		return r.resetApplyUnavailable(ctx, cfg, err)
+	}
 	if err != nil && errors.Is(err, providertypes.ErrExecResultLost) {
 		// The previously dispatched exec handle is gone for good (operator
 		// restart lost its in-memory registry, or the guest agent that owned
@@ -843,6 +851,94 @@ func setApplyBusy(c *vrouterv1.VRouterConfig) {
 		Message:            c.Status.Message,
 		ObservedGeneration: c.Status.ObservedGeneration,
 	})
+}
+
+const (
+	// reasonApplyRejected is the Applied=False reason for an apply that the
+	// remote service refused for a cause that a new dispatch does not change.
+	reasonApplyRejected = "ApplyRejected"
+	// reasonApplyTimeout is the Applied=False reason for an apply that did
+	// not finish within its time bound.
+	reasonApplyTimeout = "ApplyTimeout"
+	// reasonDaemonUnavailable is the Applied=False and RouterBusy reason while
+	// the vrouter-daemon or its connection to the agent is not available.
+	reasonDaemonUnavailable = "DaemonUnavailable"
+)
+
+// recordExecFact records a fact about the exec in cfg.Status.ExecPID, whose
+// result the provider has released: set writes it into a copy that still
+// shows this exec.
+func (r *VRouterConfigReconciler) recordExecFact(ctx context.Context, cfg *vrouterv1.VRouterConfig, write string,
+	set func(c *vrouterv1.VRouterConfig)) error {
+	pid := cfg.Status.ExecPID
+	return r.recordFact(ctx, cfg, write, func(c *vrouterv1.VRouterConfig, retry bool) bool {
+		if retry && c.Status.ExecPID != pid {
+			return false
+		}
+		set(c)
+		return true
+	})
+}
+
+// failExecError fails the generation of the exec in flight with a final
+// error from the provider, such as a request the remote service rejects.
+// Like any Failed config, it is not dispatched again until a spec change or
+// a target reboot.
+func (r *VRouterConfigReconciler) failExecError(ctx context.Context, cfg *vrouterv1.VRouterConfig,
+	reason string, execErr error) (ctrl.Result, error) {
+	logf.FromContext(ctx).Info("apply failed, marking failed", "pid", cfg.Status.ExecPID, "reason", reason, "error", execErr.Error())
+	return ctrl.Result{}, r.recordExecFact(ctx, cfg, "mark Failed on a final apply error", func(c *vrouterv1.VRouterConfig) {
+		meta.RemoveStatusCondition(&c.Status.Conditions, vrouterv1.ConditionRouterBusy)
+		c.Status.ExecPID = 0
+		c.Status.ExecStartedTime = nil
+		c.Status.Phase = vrouterv1.PhaseFailed
+		c.Status.Message = statusMessage(execErr.Error())
+		meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
+			Type:               vrouterv1.ConditionApplied,
+			Status:             metav1.ConditionFalse,
+			Reason:             reason,
+			Message:            c.Status.Message,
+			ObservedGeneration: c.Status.ObservedGeneration,
+		})
+	})
+}
+
+// resetApplyUnavailable handles an apply that did not reach the router
+// because the vrouter-daemon or its connection was not available: back to
+// Pending, so the generation check dispatches the same generation again. The
+// provider holds such a failure back for a while before it reports it, which
+// bounds the retry rate. The RouterBusy condition keeps the last error and,
+// in its lastTransitionTime, since when the dispatches fail, across the
+// dispatches that follow.
+func (r *VRouterConfigReconciler) resetApplyUnavailable(ctx context.Context, cfg *vrouterv1.VRouterConfig,
+	execErr error) (ctrl.Result, error) {
+	logf.FromContext(ctx).Info("apply service not available, dispatching again", "pid", cfg.Status.ExecPID, "error", execErr.Error())
+	cause := providertypes.Truncate(execErr.Error(), providertypes.MaxEmbeddedText)
+	if err := r.recordExecFact(ctx, cfg, "mark Pending after an unavailable apply service", func(c *vrouterv1.VRouterConfig) {
+		c.Status.ExecPID = 0
+		c.Status.ExecStartedTime = nil
+		c.Status.Phase = vrouterv1.PhasePending
+		meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
+			Type:               vrouterv1.ConditionRouterBusy,
+			Status:             metav1.ConditionTrue,
+			Reason:             reasonDaemonUnavailable,
+			Message:            cause,
+			ObservedGeneration: c.Status.ObservedGeneration,
+		})
+		since := meta.FindStatusCondition(c.Status.Conditions, vrouterv1.ConditionRouterBusy).LastTransitionTime
+		c.Status.Message = statusMessage(fmt.Sprintf("applies have failed since %s; generation %d is dispatched again; last error: %s",
+			since.UTC().Format(time.RFC3339), c.Status.ObservedGeneration, cause))
+		meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
+			Type:               vrouterv1.ConditionApplied,
+			Status:             metav1.ConditionFalse,
+			Reason:             reasonDaemonUnavailable,
+			Message:            c.Status.Message,
+			ObservedGeneration: c.Status.ObservedGeneration,
+		})
+	}); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
 // statusMessage bounds a status.message or condition message, which can carry
