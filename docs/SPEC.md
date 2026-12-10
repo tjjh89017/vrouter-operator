@@ -640,10 +640,13 @@ for _, cfg := range existing.Items {
 | Apply | Pre-check → dispatch `ExecScript(config, commands, save)` (provider renders/writes/executes internally) → poll |
 | Status | `phase` is display-only; `observedGeneration` + `execPID` drive control flow |
 
+**Uncached read of its own object:** each reconcile reads the VRouterConfig from the API server (the manager's API reader), not from the informer cache. An event that arrives while `ExecScript` runs queues the config again, and that reconcile starts as soon as the dispatching one returns — often before the cache has the dispatch's status patch. A cached copy without `execPID`/`observedGeneration` would dispatch the same generation a second time; the API read always sees the patch, because the work queue never runs one object in two reconciles at once. The cost is one GET per reconcile of this controller.
+
 **Reconcile flow:**
 
 ```
 Reconcile():
+  read VRouterConfig uncached (see above)
   if DeletionTimestamp set → onDelete (remove finalizer)
   if finalizer missing    → add finalizer, requeue
   → onChange
