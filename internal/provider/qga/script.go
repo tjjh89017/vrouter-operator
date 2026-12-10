@@ -76,7 +76,7 @@ if [ "$(id -g -n)" != 'vyattacfg' ] ; then
     exit $rc
 fi
 rm -f -- "$0"
-find '{{ .ScriptDir }}' '{{ .LegacyDir }}' -maxdepth 1 -type f \( -path '{{ .ScriptGlob }}' -o -path '{{ .PartGlob }}' -o -path '{{ .LegacyPath }}' \) -mmin +{{ .StaleMinutes }} -delete 2>/dev/null
+find '{{ .ScriptDir }}' '{{ .LegacyDir }}' -maxdepth 1 -type f \( -path '{{ .ScriptGlob }}'{{ if .PartGlob }} -o -path '{{ .PartGlob }}'{{ end }} -o -path '{{ .LegacyPath }}' \) -mmin +{{ .StaleMinutes }} -delete 2>/dev/null
 source /opt/vyatta/etc/functions/script-template
 configure
 
@@ -172,8 +172,19 @@ func heredocDelimiter(config string) (string, error) {
 	return "", fmt.Errorf("unable to generate collision-free heredoc delimiter after %d attempts", heredocDelimiterAttempts)
 }
 
-// RenderScript renders a vbash apply script for the given VyOS config params.
+// RenderScript renders the apply script that a provider writes whole in one
+// guest call. Its stale-file sweep does not name part files, so the script
+// is the one that providers wrote before transfers in parts existed.
 func RenderScript(config, commands string, save bool) ([]byte, error) {
+	files := guestScriptFiles
+	files.PartGlob = ""
+	return renderScript(config, commands, save, files)
+}
+
+// RenderTransferScript renders the apply script that a provider sends as a
+// transfer in parts. Its stale-file sweep also removes part files that no
+// start removed.
+func RenderTransferScript(config, commands string, save bool) ([]byte, error) {
 	return renderScript(config, commands, save, guestScriptFiles)
 }
 

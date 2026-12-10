@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // ErrExecResultLost is returned by GetExecStatus when the result of a
@@ -116,6 +117,46 @@ const ApplyBusyExitCode = 75
 // run held the guest lock on the router.
 func (s *ExecStatus) IsApplyBusy() bool {
 	return s.ApplyBusy
+}
+
+// TransferFailedExitCode is the exit code of the start command of an apply
+// transfer that did not run the apply script, because the script could not
+// be rebuilt in the guest or did not match its sha256. Only together with
+// one of the transfer markers on a line of stderr does it mean that: a
+// configuration command can exit with 97 as well.
+const TransferFailedExitCode = 97
+
+// The transfer markers are the stderr lines of the start command that tell
+// why it did not run the apply script. The tool that failed writes its own
+// message to stderr before them.
+const (
+	// TransferRebuildFailedMarker: the guest could not join or decompress
+	// the parts into the script file, or a tool was missing. The disk may
+	// be full or the directory not writable.
+	TransferRebuildFailedMarker = "vrouter-apply-transfer: the apply script could not be rebuilt from the " +
+		"transferred parts; it did not run"
+	// TransferMismatchMarker: the rebuilt script does not have the sha256 of
+	// the script that the operator sent, so a part was lost, cut, repeated
+	// or changed on the way.
+	TransferMismatchMarker = "vrouter-apply-transfer: the apply script rebuilt from the transferred parts " +
+		"does not match the sha256 of the script the operator sent; it was removed and did not run"
+)
+
+// TransferFailure reports whether the process is a transfer start that did
+// not run the apply script, and says why.
+func (s *ExecStatus) TransferFailure() (string, bool) {
+	if !s.Exited || s.Signal != 0 || s.ExitCode != TransferFailedExitCode {
+		return "", false
+	}
+	for line := range strings.Lines(s.Stderr) {
+		switch strings.TrimRight(line, "\r\n") {
+		case TransferRebuildFailedMarker:
+			return "the guest could not rebuild the apply script from the transferred parts", true
+		case TransferMismatchMarker:
+			return "the apply script rebuilt in the guest does not match the sha256 that the operator sent", true
+		}
+	}
+	return "", false
 }
 
 // ExitText describes how the process ended, for an error or status message.

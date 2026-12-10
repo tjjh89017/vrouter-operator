@@ -757,7 +757,12 @@ func setExecResult(c *vrouterv1.VRouterConfig, status *providertypes.ExecStatus,
 		return
 	}
 	stderr := providertypes.Truncate(strings.TrimSpace(status.Stderr), providertypes.MaxEmbeddedText)
-	if markerFailed && status.Succeeded() {
+	reason := "ConfigFailed"
+	if why, ok := status.TransferFailure(); ok {
+		reason = reasonTransferFailed
+		c.Status.Message = statusMessage(fmt.Sprintf("apply transfer failed: %s; the apply script did not run; %s stderr=%s",
+			why, status.ExitText(), stderr))
+	} else if markerFailed && status.Succeeded() {
 		c.Status.Message = statusMessage(fmt.Sprintf("apply reported failure (%s) despite exitCode=0; stderr=%s",
 			marker, stderr))
 	} else {
@@ -767,7 +772,7 @@ func setExecResult(c *vrouterv1.VRouterConfig, status *providertypes.ExecStatus,
 	meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
 		Type:               vrouterv1.ConditionApplied,
 		Status:             metav1.ConditionFalse,
-		Reason:             "ConfigFailed",
+		Reason:             reason,
 		Message:            c.Status.Message,
 		ObservedGeneration: c.Status.ObservedGeneration,
 	})
@@ -1074,6 +1079,13 @@ func setDispatched(c *vrouterv1.VRouterConfig, pid, generation int64, now metav1
 		ObservedGeneration: generation,
 	})
 }
+
+// reasonTransferFailed is the Applied=False reason for an apply script that
+// did not reach the router whole: the start command of the transfer could
+// not rebuild it, or the rebuilt script did not match its sha256, so it did
+// not run. It is not a fault of the configuration. Like any Failed run it is
+// not retried; a spec change or a target reboot dispatches again.
+const reasonTransferFailed = "TransferFailed"
 
 // reasonConfigTooLarge is the Applied=False reason for an apply payload that
 // passes a size limit of the provider's transport.

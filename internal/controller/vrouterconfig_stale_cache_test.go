@@ -67,7 +67,7 @@ func (f *scriptCountingProxmox) ServeHTTP(w http.ResponseWriter, r *http.Request
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.mu.Lock()
 		f.nextPID++
-		if len(body.Command) > 1 && body.Command[0] == "/bin/sh" && body.Command[1] == "-c" {
+		if len(body.Command) > 0 && body.Command[0] == "/bin/vbash" {
 			if f.lockHolder != 0 {
 				if f.busyPIDs == nil {
 					f.busyPIDs = map[int64]bool{}
