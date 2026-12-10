@@ -83,7 +83,7 @@ type BootIdentifier interface {
 
 Only the KubeVirt provider implements it, and only VRouterTargetController uses it, for a VM in a remote KubeVirt cluster (§7.6, experimental).
 
-There is no separate `WriteFile` step on the interface: each provider's `ExecScript` renders the internal script (§7.4) from the raw `config`/`commands`/`save` it is given, then writes and executes it via QGA (KubeVirt, Proxmox) or hands the raw config to the remote agent to render and run (vrouter-daemon, §9.8) — script rendering is a provider-internal concern, not something the controller does upfront. The script file (a new `/root/vrouter-apply-<random>.sh` per dispatch, §7.4) and the execution command (`/bin/vbash`) are chosen inside the KubeVirt/Proxmox providers.
+There is no separate `WriteFile` step on the interface: each provider's `ExecScript` renders the internal script (§7.4) from the raw `config`/`commands`/`save` it is given, then writes and executes it via QGA (KubeVirt, Proxmox) or hands the raw config to the remote agent to render and run (vrouter-daemon, §9.8) — script rendering is a provider-internal concern, not something the controller does upfront. The script file (a new `/root/vrouter-apply-<random>.sh` per dispatch, §7.4), the compressed part files that carry it, and the start command (a fixed `/bin/sh` program that rebuilds the script, checks its sha256 and runs `/bin/vbash`, §7.5) are chosen inside the KubeVirt/Proxmox providers.
 
 ### 2.3 KubeVirt Provider (Default)
 
@@ -802,7 +802,7 @@ onChange():
        — the provider renders the internal script template (§7.4) from these
        raw values and writes + executes it via QGA; the controller does not
        render or write the script itself
-       → ErrScriptTooLarge (the payload passes a transport size limit, §7.5;
+       → ErrScriptTooLarge (the payload passes a size limit, §7.5;
          the provider returns it before any guest call) → set
          observedGeneration=generation, phase=Failed, condition Applied=False
          (reason=ConfigTooLarge, message names the size, the limit and the
@@ -983,7 +983,7 @@ if [ "$(id -g -n)" != 'vyattacfg' ] ; then
     exit $rc
 fi
 rm -f -- "$0"
-find '/root' '/tmp' -maxdepth 1 -type f \( -path '/root/vrouter-apply-*.sh' -o -path '/tmp/vrouter-apply.sh' \) -mmin +60 -delete 2>/dev/null
+find '/root' '/tmp' -maxdepth 1 -type f \( -path '/root/vrouter-apply-*.sh' -o -path '/root/vrouter-apply-*.part' -o -path '/tmp/vrouter-apply.sh' \) -mmin +60 -delete 2>/dev/null
 source /opt/vyatta/etc/functions/script-template
 configure
 
@@ -1012,33 +1012,43 @@ save
 - **Heredoc delimiter randomization**: `.Delimiter` is not a fixed string. `config` is built from lower-privileged user `params`, so a fixed delimiter (e.g. a literal `VYOS_CONFIG_EOF`) would let a config line equal to that marker close the heredoc early and run the remainder of the file as arbitrary shell, as root, inside the router VM. Each render generates an unpredictable random token (`VROUTER_CONFIG_EOF_<hex>`, `crypto/rand`-backed) and checks it against every line of `config`, growing the random suffix and retrying (up to a bounded number of attempts) on the astronomically unlikely chance of a collision. Rendering fails outright if a collision-free delimiter cannot be produced within that bound, rather than falling back to an unsafe fixed marker.
 - `commands`: a single pre-joined block of `set` commands (already newline-joined by BindingController from one or more templates, or supplied directly on a hand-authored VRouterConfig) executed in configure mode — not a list iterated by the script template itself
 - `commit` is always appended; `save` is conditional (default: true), controlled by `spec.save`
-- **One script file per dispatch.** Each `ExecScript` call writes the script to a new file, `/root/vrouter-apply-<32 hex characters>.sh`, with the random part from `crypto/rand`, and starts that file. Two dispatches, of one config or of two configs on one router, never write or run the same file, so a run cannot execute the script of another dispatch (issue #82). The name exists only inside the call; it is not stored in the status.
+- **One script file per dispatch.** Each `ExecScript` call writes the script, compressed, to new part files `/root/vrouter-apply-<32 hex characters>.<NNNN>.part`, with the random part from `crypto/rand`; the start command rebuilds `/root/vrouter-apply-<32 hex characters>.sh` from them and starts that file (§7.5). Two dispatches, of one config or of two configs on one router, never write or run the same file, so a run cannot execute the script of another dispatch (issue #82). The name exists only inside the call; it is not stored in the status.
 - **Directory `/root`.** `guest-file-open` (QEMU `qga/commands-posix.c`, `safe_open_or_create`; Proxmox `agent/file-write` calls it with mode `wb`) creates the file with `O_CREAT|O_EXCL` and then sets mode 0666 with `fchmod`, whatever the umask. The file itself is therefore readable and writable by every local user; only the directory keeps them out. In `/tmp` or `/run` any local user can list the directory, read the configuration (with its secrets) and change the script between the write and the start, and the script runs as root. `/root` is owned by root with mode 0700, so no other user can reach the file. If the path exists already, `guest-file-open` opens it without `O_CREAT` and follows a symlink; in `/root` no other user can create one.
 - **Guest lock.** The first run (as root) starts the `sg` re-run under `flock -n -o -E 75 /run/vrouter-apply.lock` (util-linux `flock`). Two apply runs never overlap on one router, whichever configs dispatched them: a run that starts while another holds the lock gives up at once with exit code 75 (`types.ApplyBusyExitCode`, `EX_TEMPFAIL`), before it loads anything, and the controller dispatches again (§7.2 step 4). The lock is released when the re-run ends, also when it is killed, because only the `flock` process holds the lock descriptor; with `-o` (`--close`) the re-run and every process it starts do not inherit it, so a service that the commit starts and that outlives the apply does not keep the lock. If the `flock` process itself is killed while the re-run goes on, the lock is free early. The lock file is created mode 0600 (`umask 077`) in `/run`, a tmpfs that only root can write, so no other local user can open the file to hold the lock or replace it; it is not written through the guest agent, whose files are mode 0666. The re-run removes the script file when it starts, so after `flock` returns the first run tells the two meanings of 75 apart: a file that is still there means the re-run never started (busy), and the first run removes the file; a removed file means the re-run itself exited with 75 (an `exit 75` in `commands`), and the first run turns that into 1, so 75 from the script always means busy. The config commands stay at the top level of the re-run: the script framework defines `configure`, `load`, `commit` and `save` as aliases when it is sourced, and bash expands an alias only in a command it parses after that, so a subshell or a `{ }` group around them would fail with "Invalid command".
 - **Self-removal.** After the `sg` re-run, the script removes its own file (`rm -f -- "$0"`). The outer run has already handed the path to the inner run, and the shell reads the script through the descriptor it opened, so the run continues; the configuration leaves the disk before `configure`, also if the run is killed later.
-- **Stale files.** A file stays when the write succeeds but the start never happens. When the start (or the write) fails, the provider removes the file at once, best effort (`guest-exec /bin/rm`, or `agent/exec` on Proxmox). Each script run also removes, with `find`, apply script files older than 60 minutes, and the file `/tmp/vrouter-apply.sh` that releases before per-dispatch names wrote. The operator keeps no state for this.
+- **Stale files.** Part files stay when the writes succeed but the start never happens. When the start (or a write) fails, the provider removes the script file and every part file of the dispatch at once, best effort (`guest-exec /bin/rm`, or `agent/exec` on Proxmox). Each script run also removes, with `find`, apply script files and part files older than 60 minutes, and the file `/tmp/vrouter-apply.sh` that releases before per-dispatch names wrote. The operator keeps no state for this.
 - **Rare cases.** Two cases are known and not handled. (a) The guest clock steps forward by more than 60 minutes between the write of a script file and its run, while another apply run holds the lock: the stale-file sweep of the run that holds the lock removes the file of the waiting run, so when that run gives up busy, its file is already gone, and the first run turns 75 into 1. The result is a plain failure (phase Failed), not a busy retry; nothing is loaded twice. (b) The re-run cannot remove its own script file (its `rm` fails): an `exit 75` in `commands` then leaves the file in place, so the first run reads it as busy, and the controller dispatches the same generation again.
 - **The guest exit code is not the sole success signal.** A `set` command that fails at set-time (e.g. an invalid interface address) prints an error to the output, but because the preceding `load` already left a committable diff, `commit` still exits 0 — so the exit code alone can mask the failure. The operator therefore also scans the combined apply output (stdout+stderr) for a curated list of router config validator failure markers (`Set failed`, `Commit failed`, `Delete failed`, matched case-insensitively) and reports `phase=Failed` on a match even when the exit code is 0. `set -e` in the apply script is not an option: the vyatta config-mode `set`/`load` functions return non-zero even on success, so it would abort valid configs.
 - **A script that a signal ended is Failed.** The OOM killer, a signal, or a guest shutdown can end the script before it prints a failure marker. QGA then reports a `signal` and no exit code, and the controller reports `phase=Failed` with `killed by signal N` (see `ExecStatus` in §2.2).
 
 ### 7.5 QGA Script Execution Flow
 
-KubeVirt and Proxmox both implement `ExecScript` as the same two-step pattern internally — render the script (§7.4), write it, then execute it — rather than exposing write and execute as separate interface calls; the caller only ever calls `ExecScript(config, commands, save)` followed by polling `GetExecStatus`.
+KubeVirt and Proxmox both implement `ExecScript` as the same pattern internally — render the script (§7.4), transfer it, then start it — rather than exposing write and execute as separate interface calls; the caller only ever calls `ExecScript(config, commands, save)` followed by polling `GetExecStatus`.
+
+**Transfer.** One guest agent call carries a bounded amount of data (one `virsh` argument on KubeVirt, one `agent/file-write` on Proxmox), so the provider sends the script in pieces (`qga.Transfer`):
+
+1. Check the size of the rendered script against `qga.MaxScriptBytes` (256 KiB) before any guest call.
+2. Compress the script with gzip and compute the sha256 of the uncompressed script.
+3. Write the compressed data to part files next to the script file: KubeVirt writes one part file in as many `guest-file-write` calls on one handle as it needs; Proxmox writes one part file per `agent/file-write`.
+4. Start the fixed start program with one guest command: `/bin/sh -c <program> sh <script path> <sha256> <part paths in order>`. It joins the parts, decompresses them into the script file, removes the parts, and runs `exec /bin/vbash <script path>` only when `sha256sum -c` accepts the script. On a mismatch (a part that is missing, out of order or changed, or a short write) it removes the script, prints `the apply script rebuilt in the guest does not match the sha256 of the script the operator sent; it was removed and did not run` to stderr and exits 97 (`qga.ScriptMismatchExitCode`); the controller reports that as phase Failed with the exit code and the message, as any failed run. `exec` keeps the process ID that the provider polls, so the exit status is the one of the apply script, and the busy code 75 still reaches the controller.
+
+The check costs no extra guest call: it runs in the start command. The start program is a constant and holds no data from the configuration; the paths and the sum are its arguments. It needs `sh`, `cat`, `gzip`, `sha256sum` and `rm` in the guest (Debian essential packages `dash`, `coreutils` and `gzip`). A small script takes the same calls as before the transfer: KubeVirt open, one write, close and the start (4 pod execs); Proxmox one `agent/file-write` and the start (2 requests).
 
 **KubeVirt** (WebSocket pod exec into virt-launcher pod, §2.3):
 
 ```go
-// WriteFile: guest-file-open → guest-file-write → guest-file-close
-// scriptPath := qga.NewScriptPath(), e.g. /root/vrouter-apply-<hex>.sh, new per call
-openCmd := fmt.Sprintf(`{"execute":"guest-file-open","arguments":{"path":%q,"mode":"w"}}`, scriptPath)
-writeCmd := fmt.Sprintf(`{"execute":"guest-file-write","arguments":{"handle":%d,"buf-b64":"%s"}}`, handle, b64Script)
+// tr := qga.NewTransfer("KubeVirt", script): size check, gzip, sha256, new script path
+// part := tr.PartPath(0), e.g. /root/vrouter-apply-<hex>.0000.part
+openCmd := fmt.Sprintf(`{"execute":"guest-file-open","arguments":{"path":%q,"mode":"w"}}`, part)
+for _, chunk := range tr.Chunks(writeChunk) { // in order, on one handle
+    writeCmd := fmt.Sprintf(`{"execute":"guest-file-write","arguments":{"handle":%d,"buf-b64":"%s"}}`, handle, b64(chunk))
+}
 closeCmd := fmt.Sprintf(`{"execute":"guest-file-close","arguments":{"handle":%d}}`, handle)
 
-// ExecScript: guest-exec → returns PID
-execCmd := fmt.Sprintf(`{"execute":"guest-exec","arguments":{
-  "path":"/bin/vbash",
-  "arg":[%q],
-  "capture-output":true}}`, scriptPath)
+// ExecScript: guest-exec of the start program → returns PID
+execCmd := qga.GuestExec(tr.StartArgs([]string{part}), true)
+// {"execute":"guest-exec","arguments":{"path":"/bin/sh","arg":["-c","<start program>","sh",
+//   "/root/vrouter-apply-<hex>.sh","<sha256>","/root/vrouter-apply-<hex>.0000.part"],"capture-output":true}}
 // → save PID to status.execPID, return RequeueAfter(3s)
 
 // GetExecStatus: guest-exec-status (called on next reconcile)
@@ -1046,31 +1056,59 @@ statusCmd := fmt.Sprintf(`{"execute":"guest-exec-status","arguments":{"pid":%d}}
 // → check exited field, update phase accordingly
 ```
 
+`writeChunk` depends on the path to the guest:
+
+- **Local cluster:** 98238 bytes, the largest piece whose `guest-file-write` command (base64, fixed JSON, a handle of up to 20 characters) fits in one `virsh` argument, Linux `MAX_ARG_STRLEN` (32 × 4 KiB pages, including the NUL).
+- **Remote cluster:** 4096 bytes (`kubevirt.RemoteWriteChunk`). The pod exec carries the command in the URL query, and a reverse proxy in front of a remote API server can limit the request line (nginx: 8 KiB by default). With 4096 bytes the request line stays below 7 KiB with the longest namespace (63), pod (253) and VM (63) names.
+
+When a write fails, the provider closes the handle (best effort) so the guest agent does not keep it open, removes the part file and the script file, and starts nothing.
+
 **Proxmox VE** (REST API):
 
 ```
-# WriteFile
+# Transfer: one request per part, in order; 46080 bytes of compressed script per part,
+# sent base64 with encode=0 (exactly 61440 characters for a full part)
 POST /api2/json/nodes/{node}/qemu/{vmid}/agent/file-write
-  { "file": "/root/vrouter-apply-<hex>.sh", "content": "<script>" }   (PVE base64-encodes it for QGA)
+  { "file": "/root/vrouter-apply-<hex>.0000.part", "content": "<base64 part>", "encode": 0 }
 
 # ExecScript → returns PID
 POST /api2/json/nodes/{node}/qemu/{vmid}/agent/exec
-  { "command": ["/bin/vbash", "/root/vrouter-apply-<hex>.sh"] }
+  { "command": ["/bin/sh", "-c", "<start program>", "sh", "/root/vrouter-apply-<hex>.sh", "<sha256>",
+                "/root/vrouter-apply-<hex>.0000.part", "/root/vrouter-apply-<hex>.0001.part", ...] }
 
 # GetExecStatus (called on next reconcile)
 GET /api2/json/nodes/{node}/qemu/{vmid}/agent/exec-status?pid={pid}
 ```
 
-**Apply payload size limits.** Each provider sends the whole payload in one request, so each transport sets a maximum. The provider checks it before any guest call and returns `providertypes.ErrScriptTooLarge` (a `*ScriptTooLargeError` with size, limit and unit); the controller then fails the config with reason `ConfigTooLarge` (§7.2 step 7). The rendered script is the config plus the commands plus a fixed part of 747 bytes (742 without `save`, plus one newline when commands are set).
+`agent/file-write` always truncates (mode `wb`) and has no handle, so each part is its own file. A full part is exactly the 61440 characters of the `content` `maxLength` (qemu-server `Agent.pm`), and its JSON body stays below the 64 KiB POST limit of PVE API daemons before libpve-http-server-perl 5.2.1 whatever the data, because base64 needs no JSON escaping. When a part or the start fails, the provider removes every part written so far and the script file.
+
+**Apply payload size limits.** The provider checks the size before any guest call and returns `providertypes.ErrScriptTooLarge` (a `*ScriptTooLargeError` with size, limit and unit); the controller then fails the config with reason `ConfigTooLarge` (§7.2 step 7). The rendered script is the config plus the commands plus a fixed part of 747 bytes (742 without `save`, plus one newline when commands are set).
 
 | Provider | Check | Limit | Largest config (no commands, `save: true`) | Source |
 |---|---|---|---|---|
-| KubeVirt | rendered script bytes | 98238 bytes | 97491 bytes (about 95.2 KiB) | The `guest-file-write` command (base64 script, fixed JSON, a handle of up to 20 characters) is one `virsh` argument in virt-launcher, so it must fit in Linux `MAX_ARG_STRLEN` (32 × 4 KiB pages, including the NUL) |
-| Proxmox VE | rendered script characters | 61440 characters | 60693 characters (about 59.3 KiB) | `maxLength` of the `content` parameter of `agent/file-write` (qemu-server `Agent.pm`) |
-| Proxmox VE | `agent/file-write` JSON body bytes | 65536 bytes | lower for configs with many quotes, `<`, `>` or `&` (JSON escaping) | POST body limit of the PVE API before libpve-http-server-perl 5.2.1; checked on every PVE version |
+| KubeVirt, Proxmox VE | rendered script bytes | 262144 bytes (256 KiB, `qga.MaxScriptBytes`) | 261397 bytes (about 255.3 KiB) | The router must commit the configuration within the apply timeout of 5 minutes (see below); the transfer itself is not the limit |
 | vrouter-daemon | JSON config payload bytes | 4 MiB − 1 KiB | about 4 MiB after JSON escaping | default gRPC receive limit (4 MiB) of the vrouter-daemon server and agent; 1 KiB stays for the other message fields |
 
-Other bounds apply to every provider: one VRouterConfig object must fit in the etcd request limit (1.5 MiB by default), and `kubectl apply` client-side apply stores the object in an annotation of at most 256 KiB. A reverse proxy in front of a remote KubeVirt API server can have a much lower request-line limit (nginx: 8 KiB by default), because the pod exec carries the QGA command in the URL query; the operator does not check this limit. See [issue #70](https://github.com/tjjh89017/vrouter-operator/issues/70). When a write fails after `guest-file-open`, the KubeVirt provider closes the handle (best effort) so the guest agent does not keep it open. The script file name is part of the `guest-file-open` command and of the Proxmox request body, not of the `guest-file-write` command, so it does not change the KubeVirt limit; the Proxmox body check counts it.
+**Commit time.** The commit time of the router grows faster than the size of the configuration. Measured in CI on a DozenOS guest with 2 vCPUs (KVM on a GitHub runner), loading the default configuration plus one large section with `save`:
+
+| Section | 50 KB | 200 KB | 500 KB | 1 MB |
+|---|---|---|---|---|
+| one firewall network group, `network 10.x.y.0/24` entries | 1.3 s | 160 s | 353 s | more than 720 s |
+| one firewall rule set, rules with address, port and protocol | 2.5 s | 152 s | 303 s | more than 720 s |
+
+A configuration of 500 KB passes the apply timeout of 5 minutes, so the limit is 256 KiB of script. A faster router commits more in the same time, a slower one less.
+
+Other bounds apply to every provider: one VRouterConfig object must fit in the etcd request limit (1.5 MiB by default), and `kubectl apply` client-side apply stores the object in an annotation of at most 256 KiB, so a config close to that size needs `kubectl create`/`replace` or server-side apply. See [issue #70](https://github.com/tjjh89017/vrouter-operator/issues/70).
+
+**Time of one dispatch.** `ExecScript` runs inside the reconcile, and each controller runs one reconcile worker, so every other router waits while a dispatch transfers its script. The number of guest calls follows from the compressed size; the worst case is a script that does not compress:
+
+| Path | Calls for a 256 KiB script that does not compress | Calls for a 256 KiB router config (gzip 6× to 40×) |
+|---|---|---|
+| KubeVirt, local | open + 3 writes + close + start = 6 pod execs | open + 1 write + close + start = 4 pod execs |
+| KubeVirt, remote | open + 65 writes + close + start = 68 pod execs | open + 2–11 writes + close + start |
+| Proxmox VE | 6 `agent/file-write` + start = 7 requests | 1–2 `agent/file-write` + start |
+
+One pod exec of a QGA command took about 0.15 s in CI (`kubectl exec` from the runner, process start included), so the worst case is about 1 s on a local cluster and about 10 s on a remote cluster with the same latency; each remote pod exec is bounded by 30 s. The transfer time does not count against the apply timeout: `status.execStartedTime` is stamped after `ExecScript` returns.
 
 ### 7.6 VRouterTargetController
 
@@ -1672,13 +1710,18 @@ const (
     ScriptDir    = "/root"
     ScriptPrefix = "vrouter-apply-"
     ScriptSuffix = ".sh"
+    // Part files of the transfer: ScriptDir/ScriptPrefix<hex>.<NNNN>PartSuffix (Transfer.PartPath)
+    PartSuffix = ".part"
+
+    MaxScriptBytes         = 1 << 20 // size limit of a rendered apply script
+    ScriptMismatchExitCode = 97      // the rebuilt script did not match its sha256
 
     LegacyScriptPath   = "/tmp/vrouter-apply.sh" // removed by the stale-file sweep
     StaleScriptMinutes = 60
 )
 ```
 
-QGA command templates: `CmdPing`, `CmdFileOpen`, `CmdFileWrite`, `CmdFileClose`, `CmdExecServiceSubState`, `CmdExecScript`, `CmdExecRemoveFile`, `CmdExecStatus`, `CmdExecBootID` (reads `BootIDPath` and `/proc/uptime`; `ParseBootID` parses its output).
+QGA command templates: `CmdPing`, `CmdFileOpen`, `CmdFileWrite`, `CmdFileClose`, `CmdExecServiceSubState`, `CmdExecOSRelease`, `CmdExecStatus`, `CmdExecBootID` (reads `BootIDPath` and `/proc/uptime`; `ParseBootID` parses its output); `GuestExec(argv, capture)` builds a `guest-exec` command for an argument list (the start and the removal of a transfer).
 
 ### 9.12 VRouterParams Types
 
