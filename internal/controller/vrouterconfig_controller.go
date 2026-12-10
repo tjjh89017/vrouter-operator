@@ -85,7 +85,10 @@ func (r *VRouterConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 // because the resourceVersion of the copy it was decided from is no longer
 // current.
 type writeConflict struct {
-	write      string
+	write string
+	// object is the VRouterConfig the write was for. It is not always the
+	// reconciled one: a config in target conflict writes to the active one.
+	object     k8stypes.NamespacedName
 	generation int64
 	err        error
 }
@@ -110,7 +113,7 @@ func asWriteConflict(err error, cfg *vrouterv1.VRouterConfig, write string) erro
 	if !apierrors.IsConflict(err) {
 		return err
 	}
-	return &writeConflict{write: write, generation: cfg.Generation, err: err}
+	return &writeConflict{write: write, object: client.ObjectKeyFromObject(cfg), generation: cfg.Generation, err: err}
 }
 
 // logConflict logs a write conflict and returns it to the manager, which
@@ -124,9 +127,9 @@ func logConflict(ctx context.Context, req ctrl.Request, err error) error {
 		return err
 	}
 	logf.FromContext(ctx).Info("write rejected because the VRouterConfig changed since it was read; reconcile queued again",
-		"kind", "VRouterConfig", "object", req.String(),
+		"kind", "VRouterConfig", "object", conflict.object.String(), "reconciled", req.String(),
 		"write", conflict.write, "generation", conflict.generation)
-	return fmt.Errorf("VRouterConfig %s changed since it was read: %w", req.NamespacedName, err)
+	return fmt.Errorf("VRouterConfig %s changed since it was read: %w", conflict.object, err)
 }
 
 func (r *VRouterConfigReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -352,16 +355,27 @@ func (r *VRouterConfigReconciler) stopOnTargetConflict(ctx context.Context, cfg 
 }
 
 // ranOnRouter reports whether cfg has started an apply on the router that its
-// status still records: a script in flight, or one that ran to success.
+// status still records: a script in flight, one that ran to success, or one
+// that failed after it reached the guest. A failed run can still have
+// changed the router: a failure marker after a commit that exited 0, or a
+// run that timed out and still runs in the guest. Only ConfigTooLarge fails
+// before any script reaches the guest.
 func ranOnRouter(cfg *vrouterv1.VRouterConfig) bool {
-	return cfg.Status.ExecPID > 0 || cfg.Status.Phase == vrouterv1.PhaseApplying ||
-		cfg.Status.Phase == vrouterv1.PhaseApplied
+	switch cfg.Status.Phase {
+	case vrouterv1.PhaseApplying, vrouterv1.PhaseApplied:
+		return true
+	case vrouterv1.PhaseFailed:
+		cond := meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionApplied)
+		return cond == nil || cond.Reason != reasonConfigTooLarge
+	}
+	return cfg.Status.ExecPID > 0
 }
 
 // requestReapply makes the active config apply once more, after any script
 // it has in flight: it resets status.observedGeneration, so the generation
 // check dispatches again. The apply loads the full configuration, so an
-// extra apply gives the same result.
+// extra apply gives the same result. A Failed active config dispatches once
+// more too: the router may hold the configuration of the caller.
 //
 // This is a decision from the cached copy of the active config, not a fact,
 // so a conflict is returned and not retried here. The caller has not yet
@@ -371,15 +385,17 @@ func ranOnRouter(cfg *vrouterv1.VRouterConfig) bool {
 // the reset or is itself rejected; either way the active config dispatches
 // once more, and the guest lock makes that run wait for any run still in
 // the guest.
+//
+// The write is made even when the cached copy already shows
+// observedGeneration 0: that copy can be stale, and only the resourceVersion
+// check of the write shows that it is current. An unchanged status is not
+// written again by the API server.
 func (r *VRouterConfigReconciler) requestReapply(ctx context.Context, active *vrouterv1.VRouterConfig) error {
-	if active.Status.ObservedGeneration == 0 {
-		return nil
-	}
 	logf.FromContext(ctx).Info("asking the active VRouterConfig to apply again",
 		"active", client.ObjectKeyFromObject(active).String())
 	reapply := active.DeepCopy()
 	reapply.Status.ObservedGeneration = 0
-	return r.updateStatus(ctx, reapply, "ask the active VRouterConfig "+client.ObjectKeyFromObject(active).String()+" to apply again")
+	return r.updateStatus(ctx, reapply, "ask the active VRouterConfig to apply again")
 }
 
 // clearTargetConflict removes the conflict report from a config that has

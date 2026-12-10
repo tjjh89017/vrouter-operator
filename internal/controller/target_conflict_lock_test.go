@@ -18,10 +18,13 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
@@ -253,5 +256,126 @@ func TestTargetConflict_ReapplyRequestFromStaleCopyIsRetried(t *testing.T) {
 	if got := fetchConfig(t, api, "older"); got.Status.ObservedGeneration != 0 || got.Status.Message != moved.Status.Message {
 		t.Fatalf("older: observedGeneration %d, message %q; want 0 and the newer write kept",
 			got.Status.ObservedGeneration, got.Status.Message)
+	}
+}
+
+// setConfigStatus writes phase, observedGeneration and an Applied condition
+// with reason into the status of the named config.
+func setConfigStatus(t *testing.T, api client.Client, name, phase, reason string) {
+	t.Helper()
+	c := fetchConfig(t, api, name)
+	c.Status.Phase = phase
+	c.Status.ObservedGeneration = c.Generation
+	status := metav1.ConditionFalse
+	if phase == vrouterv1.PhaseApplied {
+		status = metav1.ConditionTrue
+	}
+	meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
+		Type: vrouterv1.ConditionApplied, Status: status, Reason: reason, ObservedGeneration: c.Generation,
+	})
+	if err := api.Status().Update(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A Failed run can have changed the router: a marker failure after a commit
+// that exited 0, or a run that timed out and still runs in the guest. A
+// younger config that failed that way makes the active config apply again.
+// A config that failed before any script reached the guest does not.
+func TestTargetConflict_FailedYoungerConfig(t *testing.T) {
+	for _, tc := range []struct {
+		reason    string
+		wantLoads int
+	}{
+		{"ConfigFailed", 1},
+		{"ApplyTimeout", 1},
+		{reasonConfigTooLarge, 0},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			api, _ := newConflictFixture(t, conflictConfig("older", 0), conflictConfig("younger", 1))
+			prov := newGuestLockProvider()
+			cfgOlder := fetchConfig(t, api, "older").Spec.Config
+			setConfigStatus(t, api, "older", vrouterv1.PhaseApplied, "ConfigApplied")
+			setConfigStatus(t, api, "younger", vrouterv1.PhaseFailed, tc.reason)
+			r := &VRouterConfigReconciler{Client: api, Scheme: api.Scheme()}
+
+			mustReconcileOnLock(t, r, api, "younger", prov)
+			expectTargetConflict(t, fetchConfig(t, api, "younger"), "older")
+			for range 2 {
+				mustReconcileOnLock(t, r, api, "older", prov)
+				prov.finish()
+			}
+			mustReconcileOnLock(t, r, api, "older", prov)
+			if n := prov.loadsOf(cfgOlder); n != tc.wantLoads {
+				t.Fatalf("older loaded %d times, want %d", n, tc.wantLoads)
+			}
+			if got := fetchConfig(t, api, "older"); got.Status.Phase != vrouterv1.PhaseApplied {
+				t.Fatalf("older: phase %q, want Applied", got.Status.Phase)
+			}
+		})
+	}
+}
+
+// A Failed config is not retried on its own. When it is the active config
+// and a younger config that ran on the router stops, it is dispatched once
+// more, because the router may hold the younger configuration.
+func TestTargetConflict_FailedActiveConfigIsDispatchedOnceMore(t *testing.T) {
+	api, _ := newConflictFixture(t, conflictConfig("older", 0), conflictConfig("younger", 1))
+	prov := newGuestLockProvider()
+	cfgOlder := fetchConfig(t, api, "older").Spec.Config
+	setConfigStatus(t, api, "older", vrouterv1.PhaseFailed, "ConfigFailed")
+	setConfigStatus(t, api, "younger", vrouterv1.PhaseApplied, "ConfigApplied")
+	r := &VRouterConfigReconciler{Client: api, Scheme: api.Scheme()}
+
+	if err := reconcileOnLock(t, r, api, "older", prov); err != nil {
+		t.Fatal(err)
+	}
+	if prov.loadsOf(cfgOlder) != 0 {
+		t.Fatal("setup: the Failed config was retried before the conflict")
+	}
+	mustReconcileOnLock(t, r, api, "younger", prov)
+	for range 4 {
+		if err := reconcileOnLock(t, r, api, "older", prov); err != nil {
+			t.Fatal(err)
+		}
+		prov.finish()
+	}
+	if n := prov.loadsOf(cfgOlder); n != 1 {
+		t.Fatalf("older loaded %d times, want 1", n)
+	}
+	if got := fetchConfig(t, api, "older"); got.Status.Phase != vrouterv1.PhaseApplied {
+		t.Fatalf("older: phase %q, want Applied", got.Status.Phase)
+	}
+}
+
+// The re-apply request is written even when the cached copy of the active
+// config already shows observedGeneration 0, so that a stale copy is caught
+// by the resourceVersion check and not taken as a request already made.
+func TestTargetConflict_StaleZeroObservedGenerationIsChecked(t *testing.T) {
+	api, _ := newConflictFixture(t, conflictConfig("older", 0), conflictConfig("younger", 1))
+	stale := fetchConfig(t, api, "older") // observedGeneration 0, Pending
+	setConfigStatus(t, api, "older", vrouterv1.PhaseApplied, "ConfigApplied")
+	setConfigStatus(t, api, "younger", vrouterv1.PhaseApplied, "ConfigApplied")
+
+	r := &VRouterConfigReconciler{Client: &staleConfigCache{Client: api, stale: stale}, Scheme: api.Scheme()}
+	cfg := fetchConfig(t, api, "younger")
+	_, err := r.stopOnTargetConflict(t.Context(), cfg)
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("reconcile of younger on a stale copy of older = %v, want a conflict", err)
+	}
+	// The conflict is on the active config, not on the reconciled one.
+	logged := logConflict(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cfg)}, err)
+	if !strings.Contains(logged.Error(), "VRouterConfig default/older changed") {
+		t.Fatalf("returned error %q, want it to name default/older", logged)
+	}
+	if got := fetchConfig(t, api, "younger"); got.Status.Phase != vrouterv1.PhaseApplied {
+		t.Fatalf("younger: phase %q, want unchanged Applied", got.Status.Phase)
+	}
+	cfg = fetchConfig(t, api, "younger")
+	if done, err := r.stopOnTargetConflict(t.Context(), cfg); !done || err != nil {
+		t.Fatalf("second reconcile of younger = %v, %v; want true, nil", done, err)
+	}
+	if got := fetchConfig(t, api, "older"); got.Status.ObservedGeneration != 0 {
+		t.Fatalf("older: observedGeneration %d, want 0", got.Status.ObservedGeneration)
 	}
 }
