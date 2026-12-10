@@ -67,3 +67,8 @@ const LegacyScriptPath = "/tmp/vrouter-apply.sh"
 // file that no run removed. A provider starts its script within seconds of the
 // write, so a file this old belongs to a dispatch that never started.
 const StaleScriptMinutes = 60
+
+// ApplyLockPath is the lock file of the guest lock that keeps two apply runs
+// from overlapping on one router. /run is a tmpfs that only root can write,
+// so the lock file goes away on a reboot, with every run that held it.
+const ApplyLockPath = "/run/vrouter-apply.lock"

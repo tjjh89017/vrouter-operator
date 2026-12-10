@@ -825,10 +825,15 @@ The `internal/provider/qga` package (shared by the KubeVirt and Proxmox provider
 ```bash
 #!/bin/vbash
 if [ "$(id -g -n)" != 'vyattacfg' ] ; then
-    exec sg vyattacfg -c "/bin/vbash $(readlink -f $0) $@"
+    (umask 077 && : >> '/run/vrouter-apply.lock')
+    flock -n -o -E 75 '/run/vrouter-apply.lock' sg vyattacfg -c "/bin/vbash $(readlink -f $0) $@"
+    rc=$?
+    rm -f -- "$0"
+    exit $rc
 fi
 rm -f -- "$0"
 find '/root' '/tmp' -maxdepth 1 -type f \( -path '/root/vrouter-apply-*.sh' -o -path '/tmp/vrouter-apply.sh' \) -mmin +60 -delete 2>/dev/null
+(
 source /opt/vyatta/etc/functions/script-template
 configure
 
@@ -850,15 +855,20 @@ commit
 {{- if .Save }}
 save
 {{- end }}
+)
+rc=$?
+[ $rc -ne 75 ] || rc=1
+exit $rc
 ```
 
-- The leading `sg vyattacfg` re-exec guard ensures the script runs in the group required to use the `configure`/`commit` config-mode commands even when the QGA `guest-exec` session that launched it does not already carry that group membership.
+- The leading `sg vyattacfg` re-run guard ensures the script runs in the group required to use the `configure`/`commit` config-mode commands even when the QGA `guest-exec` session that launched it does not already carry that group membership.
 - `config`: loaded via `load /dev/stdin` as a config.boot fragment, terminated by a heredoc delimiter (`.Delimiter`)
 - **Heredoc delimiter randomization**: `.Delimiter` is not a fixed string. `config` is built from lower-privileged user `params`, so a fixed delimiter (e.g. a literal `VYOS_CONFIG_EOF`) would let a config line equal to that marker close the heredoc early and run the remainder of the file as arbitrary shell, as root, inside the router VM. Each render generates an unpredictable random token (`VROUTER_CONFIG_EOF_<hex>`, `crypto/rand`-backed) and checks it against every line of `config`, growing the random suffix and retrying (up to a bounded number of attempts) on the astronomically unlikely chance of a collision. Rendering fails outright if a collision-free delimiter cannot be produced within that bound, rather than falling back to an unsafe fixed marker.
 - `commands`: a single pre-joined block of `set` commands (already newline-joined by BindingController from one or more templates, or supplied directly on a hand-authored VRouterConfig) executed in configure mode — not a list iterated by the script template itself
 - `commit` is always appended; `save` is conditional (default: true), controlled by `spec.save`
 - **One script file per dispatch.** Each `ExecScript` call writes the script to a new file, `/root/vrouter-apply-<32 hex characters>.sh`, with the random part from `crypto/rand`, and starts that file. Two dispatches, of one config or of two configs on one router, never write or run the same file, so a run cannot execute the script of another dispatch (issue #82). The name exists only inside the call; it is not stored in the status.
 - **Directory `/root`.** `guest-file-open` (QEMU `qga/commands-posix.c`, `safe_open_or_create`; Proxmox `agent/file-write` calls it with mode `wb`) creates the file with `O_CREAT|O_EXCL` and then sets mode 0666 with `fchmod`, whatever the umask. The file itself is therefore readable and writable by every local user; only the directory keeps them out. In `/tmp` or `/run` any local user can list the directory, read the configuration (with its secrets) and change the script between the write and the start, and the script runs as root. `/root` is owned by root with mode 0700, so no other user can reach the file. If the path exists already, `guest-file-open` opens it without `O_CREAT` and follows a symlink; in `/root` no other user can create one.
+- **Guest lock.** The first run (as root) starts the `sg` re-run under `flock -n -o -E 75 /run/vrouter-apply.lock` (util-linux `flock`). Two apply runs never overlap on one router, whichever configs dispatched them: a run that starts while another holds the lock gives up at once with exit code 75 (`types.ApplyBusyExitCode`, `EX_TEMPFAIL`), before it loads anything, and the controller dispatches again (§7.2 step 4). The lock is released when the re-run ends, also when it is killed, because only the `flock` process holds the lock descriptor; with `-o` (`--close`) the re-run and every process it starts do not inherit it, so a service that the commit starts and that outlives the apply does not keep the lock. If the `flock` process itself is killed while the re-run goes on, the lock is free early. The lock file is created mode 0600 (`umask 077`) in `/run`, a tmpfs that only root can write, so no other local user can open the file to hold the lock or replace it; it is not written through the guest agent, whose files are mode 0666. The first run removes its own script file after `flock` returns, also when `flock` gave up. The apply runs in a subshell, and an exit code 75 of the subshell (an `exit 75` in `commands`) becomes 1, so 75 always means busy.
 - **Self-removal.** After the `sg` re-run, the script removes its own file (`rm -f -- "$0"`). The outer run has already handed the path to the inner run, and the shell reads the script through the descriptor it opened, so the run continues; the configuration leaves the disk before `configure`, also if the run is killed later.
 - **Stale files.** A file stays when the write succeeds but the start never happens. When the start (or the write) fails, the provider removes the file at once, best effort (`guest-exec /bin/rm`, or `agent/exec` on Proxmox). Each script run also removes, with `find`, apply script files older than 60 minutes, and the file `/tmp/vrouter-apply.sh` that releases before per-dispatch names wrote. The operator keeps no state for this.
 - **The guest exit code is not the sole success signal.** A `set` command that fails at set-time (e.g. an invalid interface address) prints an error to the output, but because the preceding `load` already left a committable diff, `commit` still exits 0 — so the exit code alone can mask the failure. The operator therefore also scans the combined apply output (stdout+stderr) for a curated list of router config validator failure markers (`Set failed`, `Commit failed`, `Delete failed`, matched case-insensitively) and reports `phase=Failed` on a match even when the exit code is 0. `set -e` in the apply script is not an option: the vyatta config-mode `set`/`load` functions return non-zero even on success, so it would abort valid configs.
@@ -904,12 +914,12 @@ POST /api2/json/nodes/{node}/qemu/{vmid}/agent/exec
 GET /api2/json/nodes/{node}/qemu/{vmid}/agent/exec-status?pid={pid}
 ```
 
-**Apply payload size limits.** Each provider sends the whole payload in one request, so each transport sets a maximum. The provider checks it before any guest call and returns `providertypes.ErrScriptTooLarge` (a `*ScriptTooLargeError` with size, limit and unit); the controller then fails the config with reason `ConfigTooLarge` (§7.2 step 7). The rendered script is the config plus the commands plus a fixed part of 536 bytes (531 without `save`, plus one newline when commands are set).
+**Apply payload size limits.** Each provider sends the whole payload in one request, so each transport sets a maximum. The provider checks it before any guest call and returns `providertypes.ErrScriptTooLarge` (a `*ScriptTooLargeError` with size, limit and unit); the controller then fails the config with reason `ConfigTooLarge` (§7.2 step 7). The rendered script is the config plus the commands plus a fixed part of 708 bytes (703 without `save`, plus one newline when commands are set).
 
 | Provider | Check | Limit | Largest config (no commands, `save: true`) | Source |
 |---|---|---|---|---|
-| KubeVirt | rendered script bytes | 98238 bytes | 97702 bytes (about 95.4 KiB) | The `guest-file-write` command (base64 script, fixed JSON, a handle of up to 20 characters) is one `virsh` argument in virt-launcher, so it must fit in Linux `MAX_ARG_STRLEN` (32 × 4 KiB pages, including the NUL) |
-| Proxmox VE | rendered script characters | 61440 characters | 60904 characters (about 59.5 KiB) | `maxLength` of the `content` parameter of `agent/file-write` (qemu-server `Agent.pm`) |
+| KubeVirt | rendered script bytes | 98238 bytes | 97530 bytes (about 95.2 KiB) | The `guest-file-write` command (base64 script, fixed JSON, a handle of up to 20 characters) is one `virsh` argument in virt-launcher, so it must fit in Linux `MAX_ARG_STRLEN` (32 × 4 KiB pages, including the NUL) |
+| Proxmox VE | rendered script characters | 61440 characters | 60732 characters (about 59.3 KiB) | `maxLength` of the `content` parameter of `agent/file-write` (qemu-server `Agent.pm`) |
 | Proxmox VE | `agent/file-write` JSON body bytes | 65536 bytes | lower for configs with many quotes, `<`, `>` or `&` (JSON escaping) | POST body limit of the PVE API before libpve-http-server-perl 5.2.1; checked on every PVE version |
 | vrouter-daemon | JSON config payload bytes | 4 MiB − 1 KiB | about 4 MiB after JSON escaping | default gRPC receive limit (4 MiB) of the vrouter-daemon server and agent; 1 KiB stays for the other message fields |
 
