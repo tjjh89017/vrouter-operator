@@ -57,6 +57,13 @@ type VRouterConfigReconciler struct {
 	// SkipVMIWatch turns off the local VirtualMachineInstance watch. Set it
 	// when the local cluster does not serve the KubeVirt VMI kind.
 	SkipVMIWatch bool
+	// Now returns the current time. Tests set it to a simulated clock; nil
+	// means time.Now.
+	Now func() time.Time
+
+	// dispatchHolds keeps a config from being dispatched again before its
+	// retry interval has passed.
+	dispatchHolds dispatchHolds
 }
 
 // +kubebuilder:rbac:groups=vrouter.kojuro.date,resources=vrouterconfigs,verbs=get;list;watch;create;update;patch;delete
@@ -67,7 +74,13 @@ type VRouterConfigReconciler struct {
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kubevirt.io,resources=virtualmachines;virtualmachineinstances,verbs=get;list;watch
 
-const requeueAfter = 3 * time.Second
+// execPollInterval is the time between two polls of a running apply script.
+const execPollInterval = 3 * time.Second
+
+// applyRetryInterval is the least time from an apply run that must be
+// retried (the router was busy, or its result was lost) to the next dispatch
+// of the same generation. dispatchWait enforces it.
+const applyRetryInterval = 3 * time.Second
 
 // execApplyTimeout bounds how long a dispatched apply script may run before
 // the controller gives up on it and fails the config, instead of polling
@@ -140,10 +153,14 @@ func (r *VRouterConfigReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	// running while the first one runs.
 	var cfg vrouterv1.VRouterConfig
 	if err := r.Get(ctx, req.NamespacedName, &cfg); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.dispatchHolds.release(req.NamespacedName)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
 	if !cfg.DeletionTimestamp.IsZero() {
+		r.dispatchHolds.release(req.NamespacedName)
 		return r.onDelete(ctx, req, &cfg)
 	}
 
@@ -156,7 +173,48 @@ func (r *VRouterConfigReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 	}
 
-	return r.onChange(ctx, req, &cfg)
+	result, err := r.onChange(ctx, req, &cfg)
+	if waitsForNoRetry(&cfg) {
+		r.dispatchHolds.release(req.NamespacedName)
+	}
+	return result, err
+}
+
+// waitsForNoRetry reports whether cfg has no apply to retry: it is Applied
+// or Failed, or another config of its target is the active one, so cfg is
+// not dispatched until that changes.
+func waitsForNoRetry(cfg *vrouterv1.VRouterConfig) bool {
+	if cfg.Status.Phase == vrouterv1.PhaseApplied || cfg.Status.Phase == vrouterv1.PhaseFailed {
+		return true
+	}
+	cond := meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionApplied)
+	return cond != nil && cond.Reason == vrouterv1.ReasonTargetConflict
+}
+
+func (r *VRouterConfigReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+// retryAfter makes the next dispatch of the generation that cfg last
+// dispatched wait for interval from now.
+func (r *VRouterConfigReconciler) retryAfter(cfg *vrouterv1.VRouterConfig, interval time.Duration) {
+	r.dispatchHolds.hold(client.ObjectKeyFromObject(cfg), cfg.Status.ObservedGeneration, r.now().Add(interval))
+}
+
+// dispatchWait returns how long cfg must still wait before it may be
+// dispatched again, or zero. A script in flight is polled without a wait,
+// and a config with no apply to retry is not held. A new generation is
+// dispatched without a wait: the spec change is the user's intent, and if
+// the router is still busy, that dispatch sets a new hold for the new
+// generation.
+func (r *VRouterConfigReconciler) dispatchWait(cfg *vrouterv1.VRouterConfig) time.Duration {
+	if cfg.Status.ExecPID > 0 || waitsForNoRetry(cfg) {
+		return 0
+	}
+	return r.dispatchHolds.remaining(client.ObjectKeyFromObject(cfg), cfg.Generation, r.now())
 }
 
 func (r *VRouterConfigReconciler) onChange(ctx context.Context, _ ctrl.Request, cfg *vrouterv1.VRouterConfig) (ctrl.Result, error) {
@@ -165,6 +223,15 @@ func (r *VRouterConfigReconciler) onChange(ctx context.Context, _ ctrl.Request, 
 	// A config in conflict makes no provider call.
 	if done, err := r.stopOnTargetConflict(ctx, cfg); done || err != nil {
 		return ctrl.Result{}, err
+	}
+
+	// An event can start a reconcile before the retry interval has passed:
+	// the config's own status write, or a write to its target. Such a
+	// reconcile makes no provider call and waits for the rest of the
+	// interval.
+	if remaining := r.dispatchWait(cfg); remaining > 0 {
+		log.V(1).Info("waiting for the retry interval before the next dispatch", "remaining", remaining)
+		return ctrl.Result{RequeueAfter: remaining}, nil
 	}
 
 	var target vrouterv1.VRouterTarget
@@ -543,7 +610,11 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 		if patchErr := r.updateStatus(ctx, cfg, "reset to Pending after a lost result"); patchErr != nil {
 			return ctrl.Result{}, patchErr
 		}
-		return ctrl.Result{RequeueAfter: requeueAfter}, nil
+		// The status write queues the config again at once. Without the
+		// hold, a provider that loses every result would be dispatched again
+		// at once, without end.
+		r.retryAfter(cfg, applyRetryInterval)
+		return ctrl.Result{RequeueAfter: applyRetryInterval}, nil
 	}
 
 	// Not yet a confirmed exit: either GetExecStatus itself failed (a
@@ -586,7 +657,7 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 				return ctrl.Result{}, err
 			}
 		}
-		return ctrl.Result{RequeueAfter: requeueAfter}, nil
+		return ctrl.Result{RequeueAfter: execPollInterval}, nil
 	}
 
 	if status.IsApplyBusy() {
@@ -724,8 +795,9 @@ const reasonApplyBusy = "ApplyBusy"
 // resetApplyBusy handles a dispatch whose script found another apply run on
 // the router and exited before it loaded anything. That is not a failed
 // configuration: back to Pending, so the generation check dispatches again
-// after a short requeue. The provider has released the busy result, so it is
-// recorded like any other exec result: a conflict must not drop it.
+// once applyRetryInterval has passed. The provider has released the busy
+// result, so it is recorded like any other exec result: a conflict must not
+// drop it.
 func (r *VRouterConfigReconciler) resetApplyBusy(ctx context.Context, cfg *vrouterv1.VRouterConfig) (ctrl.Result, error) {
 	pid := cfg.Status.ExecPID
 	if err := r.recordFact(ctx, cfg, "mark Pending after a busy router", func(c *vrouterv1.VRouterConfig, retry bool) bool {
@@ -737,10 +809,13 @@ func (r *VRouterConfigReconciler) resetApplyBusy(ctx context.Context, cfg *vrout
 	}); err != nil {
 		return ctrl.Result{}, err
 	}
+	// The status write queues the config again at once; the hold makes that
+	// reconcile wait instead of dispatching into the same busy router.
+	r.retryAfter(cfg, applyRetryInterval)
 	busy := meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionRouterBusy)
 	logf.FromContext(ctx).Info("another apply run holds the router, dispatching again later",
-		"pid", pid, "busySince", busy.LastTransitionTime.UTC().Format(time.RFC3339))
-	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+		"pid", pid, "busySince", busy.LastTransitionTime.UTC().Format(time.RFC3339), "retryAfter", applyRetryInterval)
+	return ctrl.Result{RequeueAfter: applyRetryInterval}, nil
 }
 
 // setApplyBusy writes a busy exec result into c.
@@ -814,7 +889,7 @@ func (r *VRouterConfigReconciler) applyConfig(ctx context.Context, cfg *vrouterv
 	}); err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+	return ctrl.Result{RequeueAfter: execPollInterval}, nil
 }
 
 // setDispatched writes the record of a dispatch of generation into c.

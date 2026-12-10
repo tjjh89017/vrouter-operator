@@ -670,7 +670,10 @@ onChange():
      this config's target → record the conflict (phase=Pending, execPID
      cleared, Applied=False reason=TargetConflict), ask the active config to
      apply again if this config has run on the router, return nil without
-     requeue and without any provider call
+     requeue and without any provider call.
+     Then, if execPID == 0 and a retry hold for this generation has not
+     passed (see "Retry interval" below) → requeue(rest of the hold), no
+     provider call and no write
   1. Fetch VRouterTarget, remove a TargetConflict report left from an
      earlier conflict, create provider
   2. IsVMRunning()
@@ -704,8 +707,10 @@ onChange():
          condition Applied=False (reason=ApplyTimeout), return nil (no retry)
        → exec result lost (operator restarted and lost its in-memory exec
          tracking, or the guest agent that owned the PID restarted and no
-         longer recognizes it) → clear execPID, set phase=Pending,
-         requeue(3s) so the next reconcile re-dispatches a fresh exec
+         longer recognizes it) → clear execPID, set phase=Pending, hold the
+         next dispatch of this generation for the retry interval (3s, see
+         "Retry interval" below), requeue(3s), so a later reconcile
+         re-dispatches a fresh exec
        → any other GetExecStatus error (not recognized as lost — e.g. the
          KubeVirt/Proxmox "unknown pid after guest agent restart" case that
          cannot yet be classified as lost, or a genuinely transient network
@@ -726,8 +731,9 @@ onChange():
          execPID, set phase=Pending, condition Applied=False (reason=ApplyBusy),
          condition RouterBusy=True (its lastTransitionTime, also named in
          status.message, stays from the first busy dispatch on, so a hung apply
-         run is visible), requeue(3s), so the next reconcile dispatches the same
-         generation again. The provider has released the busy result, so this
+         run is visible), hold the next dispatch of this generation for the
+         retry interval (3s, see "Retry interval" below), requeue(3s), so a
+         reconcile after the interval dispatches the same generation again. The provider has released the busy result, so this
          reset is a fact record, retried on a conflict like the exec result. This is not a failure, and there is no bound on the
          retries. An exit code 75 from the vrouter-daemon provider, which runs
          no apply script, is an ordinary exit code. A recorded result removes
@@ -771,7 +777,7 @@ onChange():
        → any other error → return the error (controller requeues with backoff)
      record dispatch time; set execPID=pid, observedGeneration=generation,
      "last reboot handled" = target.status.lastRebootTime, phase=Applying
-     return requeue(3s)
+     return requeue(3s) (the poll interval of a running script)
 
 onDelete():
   remove finalizer → unblock deletion
@@ -786,6 +792,14 @@ onDelete():
 - If the previously dispatched exec's result can no longer be retrieved, the controller does not treat this as a normal error to retry indefinitely — it clears the exec handle and re-dispatches a fresh `ExecScript` call, since retrying the same (now-meaningless) handle can never succeed.
 - `Applied` is set to `False` the moment a new generation (or a reboot-forced re-apply) is dispatched — not only on failure — so `kubectl wait --for=condition=Applied` cannot return early against a stale `True` left over from a previous generation while a new apply is in flight. The condition's `observedGeneration` reflects the generation the exec was actually dispatched for, not necessarily the object's current `.metadata.generation` (which may have moved on while the script was still running).
 - `Applied` is also flipped to `False` (reason=`RouterNotReady`) the moment step 3's `CheckReady` fails on a config that was previously `Applied` — otherwise a stale `True` would let `kubectl wait --for=condition=Applied` report success for the entire window the router is unreachable, even though the controller no longer trusts that result. If the config was not previously `Applied` (already `Pending`/`Applying`/`Failed`), a `CheckReady` failure leaves status untouched — there is no stale `True` to clear.
+
+**Retry interval:** after a busy result, or a lost result, the next dispatch of the same generation comes no sooner than 3 seconds later. A `RequeueAfter` alone does not enforce this: every write to the config queues it again at once (the status write of the busy record is one), and so does every event of a watched object (a VRouterTarget status write, a VMI event, a Secret event). Without a check, such a reconcile dispatched again at once: on a real router about one busy dispatch every 0.65 s. So the controller keeps, per config, a "not before" time and the generation it holds, and checks it first in `onChange`. A reconcile before that time, with no script in flight, returns a requeue for the rest of the interval and makes no provider call and no write.
+
+- The time is kept in memory, not in the status: a reconcile that starts right after the write that set it sees it even when the cache does not show that write yet, and no CRD field is needed. An operator restart loses it, which costs at most one early dispatch per config.
+- A new generation is not held: the spec change is dispatched at once. If the router is still busy, that dispatch sets a new hold for the new generation, so spec changes add at most one dispatch each.
+- A config that is Applied or Failed, or that is in a target conflict (another config of its target is the active one), is not held, and its hold is removed. The hold is also removed when the config is being deleted or is gone, and when a reconcile finds that it has passed or is for an older generation. The requeue at the end of every wait finds that, so a hold does not outlive its wait also when the config leaves the retry in another way (router not ready, VM stopped, target deleted).
+- A predicate that drops status-only update events was not used: the controller depends on update events of the config that are not generation changes (the finalizer write and the deletion timestamp, the status write of the dispatch record, which starts the first poll at once, and a reset of `observedGeneration` by another writer to make the config apply again), and events of other objects would still start early reconciles.
+- The other requeues of this controller have no such hold: the poll of a running script (3s) and the not-ready requeue (10s) write the status at most once per state change, so a write starts at most one early poll or readiness check, not a loop.
 
 **Condition (for `kubectl wait`):**
 
