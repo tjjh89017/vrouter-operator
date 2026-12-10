@@ -1030,7 +1030,7 @@ KubeVirt and Proxmox both implement `ExecScript` as the same pattern internally 
 1. Check the size of the rendered script against `qga.MaxScriptBytes` (256 KiB) before any guest call.
 2. Compress the script with gzip and compute the sha256 of the uncompressed script.
 3. Write the compressed data to part files next to the script file: KubeVirt writes one part file in as many `guest-file-write` calls on one handle as it needs; Proxmox writes one part file per `agent/file-write`.
-4. Start the fixed start program with one guest command: `/bin/sh -c <program> sh <script path> <sha256> <part paths in order>`. It joins the parts, decompresses them into the script file, removes the parts, and runs `exec /bin/vbash <script path>` only when `sha256sum -c` accepts the script. On a mismatch (a part that is missing, out of order or changed, or a short write) it removes the script, prints `the apply script rebuilt in the guest does not match the sha256 of the script the operator sent; it was removed and did not run` to stderr and exits 97 (`qga.ScriptMismatchExitCode`); the controller reports that as phase Failed with the exit code and the message, as any failed run. `exec` keeps the process ID that the provider polls, so the exit status is the one of the apply script, and the busy code 75 still reaches the controller.
+4. Start the fixed start program with one guest command: `/bin/sh -c <program> sh <script path> <sha256> <part paths in order>`. It joins the parts, decompresses them into the script file, removes the parts, and runs `exec /bin/vbash <script path>` only when `sha256sum -c` accepts the script. On a mismatch (a part that is missing, written twice, out of order or changed) it removes the script, prints `the apply script rebuilt in the guest does not match the sha256 of the script the operator sent; it was removed and did not run` to stderr and exits 97 (`qga.ScriptMismatchExitCode`); the controller reports that as phase Failed with the exit code and the message, as any failed run. `exec` keeps the process ID that the provider polls, so the exit status is the one of the apply script, and the busy code 75 still reaches the controller.
 
 The check costs no extra guest call: it runs in the start command. The start program is a constant and holds no data from the configuration; the paths and the sum are its arguments. It needs `sh`, `cat`, `gzip`, `sha256sum` and `rm` in the guest (Debian essential packages `dash`, `coreutils` and `gzip`). A small script takes the same calls as before the transfer: KubeVirt open, one write, close and the start (4 pod execs); Proxmox one `agent/file-write` and the start (2 requests).
 
@@ -1061,7 +1061,7 @@ statusCmd := fmt.Sprintf(`{"execute":"guest-exec-status","arguments":{"pid":%d}}
 - **Local cluster:** 98238 bytes, the largest piece whose `guest-file-write` command (base64, fixed JSON, a handle of up to 20 characters) fits in one `virsh` argument, Linux `MAX_ARG_STRLEN` (32 × 4 KiB pages, including the NUL).
 - **Remote cluster:** 4096 bytes (`kubevirt.RemoteWriteChunk`). The pod exec carries the command in the URL query, and a reverse proxy in front of a remote API server can limit the request line (nginx: 8 KiB by default). With 4096 bytes the request line stays below 7 KiB with the longest namespace (63), pod (253) and VM (63) names.
 
-When a write fails, the provider closes the handle (best effort) so the guest agent does not keep it open, removes the part file and the script file, and starts nothing.
+When a write fails, or the guest agent reports fewer bytes written than the write carried (`count` of the `guest-file-write` reply), the provider closes the handle (best effort) so the guest agent does not keep it open, removes the part file and the script file, and starts nothing. The dispatch then fails as an exec error and the controller retries it.
 
 **Proxmox VE** (REST API):
 
@@ -1108,7 +1108,7 @@ Other bounds apply to every provider: one VRouterConfig object must fit in the e
 | KubeVirt, remote | open + 65 writes + close + start = 68 pod execs | open + 2–11 writes + close + start |
 | Proxmox VE | 6 `agent/file-write` + start = 7 requests | 1–2 `agent/file-write` + start |
 
-One pod exec of a QGA command took about 0.15 s in CI (`kubectl exec` from the runner, process start included), so the worst case is about 1 s on a local cluster and about 10 s on a remote cluster with the same latency; each remote pod exec is bounded by 30 s. The transfer time does not count against the apply timeout: `status.execStartedTime` is stamped after `ExecScript` returns.
+One pod exec of a QGA command took about 0.15 s in CI (`kubectl exec` from the runner, process start included), so the worst case is about 1 s on a local cluster and about 10 s on a remote cluster with the same latency; each remote pod exec is bounded by 30 s. The whole transfer, from the first write to the start (and on Proxmox the node lookup), is bounded by `qga.TransferTimeout` (60 s); a transfer that passes it fails as an exec error, its files are removed, and the controller retries with backoff. The removal after a failed transfer runs with its own bound of 10 s (`qga.CleanupTimeout`) per removal call, also after the transfer bound has passed. So one dispatch holds the reconcile worker for at most about 80 s (60 s transfer, 10 s handle close, 10 s removal on KubeVirt). The transfer is not spread over several reconciles: a part written in one reconcile would have to be found again by the next one, which needs state in the status, and the worst case on a LAN is only about 10 s. The bound also keeps a transfer far below the 60 minutes after which the stale-file sweep of another run removes part files. The transfer time does not count against the apply timeout: `status.execStartedTime` is stamped after `ExecScript` returns.
 
 ### 7.6 VRouterTargetController
 
@@ -1713,8 +1713,10 @@ const (
     // Part files of the transfer: ScriptDir/ScriptPrefix<hex>.<NNNN>PartSuffix (Transfer.PartPath)
     PartSuffix = ".part"
 
-    MaxScriptBytes         = 1 << 20 // size limit of a rendered apply script
-    ScriptMismatchExitCode = 97      // the rebuilt script did not match its sha256
+    MaxScriptBytes         = 256 << 10        // size limit of a rendered apply script
+    ScriptMismatchExitCode = 97               // the rebuilt script did not match its sha256
+    TransferTimeout        = 60 * time.Second // bound of the guest calls of one transfer
+    CleanupTimeout         = 10 * time.Second // bound of each removal after a failed transfer
 
     LegacyScriptPath   = "/tmp/vrouter-apply.sh" // removed by the stale-file sweep
     StaleScriptMinutes = 60
