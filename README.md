@@ -561,7 +561,13 @@ The `Applied` condition is set for `kubectl wait` support:
 kubectl wait vrc/<name> --for=condition=Applied --timeout=120s
 ```
 
-The size of `config` plus `commands` is limited: about 255 KiB on KubeVirt and Proxmox VE (the rendered apply script must stay within 256 KiB), and about 4 MiB on vrouter-daemon. KubeVirt and Proxmox VE send the script gzip-compressed in as many guest agent calls as it needs, and the router runs it only after its sha256 matches. The limit comes from the commit time of the router: in CI a configuration of 200 KB took about 2.5 minutes to commit and one of 500 KB passed the apply timeout of 5 minutes. A larger config fails at once with `Applied=False`, reason `ConfigTooLarge`. See `docs/SPEC.md` §7.5 and [issue #70](https://github.com/tjjh89017/vrouter-operator/issues/70).
+The size of `config` plus `commands` is limited: about 255 KiB on KubeVirt and Proxmox VE (the rendered apply script must stay within 256 KiB), and about 4 MiB on vrouter-daemon. A larger config fails at once with `Applied=False`, reason `ConfigTooLarge`. The limit comes from the commit time of the router: in CI a configuration of 200 KB took about 2.5 minutes to commit and one of 500 KB passed the apply timeout of 5 minutes. See `docs/SPEC.md` §7.5 and [issue #70](https://github.com/tjjh89017/vrouter-operator/issues/70).
+
+How the script reaches the router:
+
+- **KubeVirt** sends every script gzip-compressed in as many guest agent calls as it needs, and a start command in the guest runs it only after its sha256 matches. The guest needs `sh`, `cat`, `gzip`, `sha256sum` and `rm` (GNU coreutils or busybox). A remote KubeVirt cluster gets writes of 4 KiB, so that a request line stays below 7 KiB for a reverse proxy with the nginx default of 8 KiB; that bound is computed, not observed through a real proxy.
+- **Proxmox VE** sends a script of up to 61440 characters (about 59.3 KiB of config) in one `agent/file-write`, unchanged from earlier releases. Only a larger script goes compressed in parts, with the same start command and the same tools in the guest. The part transfer has not been run on a real Proxmox VE host.
+- If the start command cannot rebuild the script, or the rebuilt script does not match its sha256, the script does not run, and the config fails with `Applied=False`, reason `TransferFailed`; the message names the case and the error of the tool. It is not retried.
 
 ---
 
