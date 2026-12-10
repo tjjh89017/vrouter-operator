@@ -157,6 +157,14 @@ var _ = Describe("KubeVirt provider data path", Ordered, Label("kubevirt-e2e"), 
 		_, _ = utils.Run(exec.Command("kubectl", "-n", kvNamespace, "delete", "vm", vmName, "--ignore-not-found"))
 	})
 
+	// Runs first and deletes its own VRouterConfig at the end, so each later
+	// spec finds the target without a config.
+	It("dispatches an apply again while the router is busy and applies it once the guest lock is free", func() {
+		checkApplyRetriedWhileRouterBusy(busyRouterGuest{
+			ns: kvNamespace, target: targetName, vmName: vmName, launcher: launcherPod, domain: qgaDomain,
+		})
+	})
+
 	It("drives the guest to Applied/Ready and applies the config in-guest", func() {
 		By("creating the VRouterTarget that identifies the VM by name")
 		Expect(applyManifest(vrouterTargetManifest(targetName, kvNamespace, vmName))).
