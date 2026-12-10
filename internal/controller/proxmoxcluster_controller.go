@@ -19,7 +19,6 @@ package controller
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -40,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
+	"github.com/tjjh89017/vrouter-operator/internal/provider/proxmox"
 )
 
 // ProxmoxClusterReconciler reconciles a ProxmoxCluster object
@@ -286,9 +286,7 @@ func nextRebootTime(now time.Time, uptime time.Duration, current *metav1.Time) *
 
 // fetchClusterResources calls /api2/json/cluster/resources?type=vm and returns a map of VMID → vmInfo.
 func (r *ProxmoxClusterReconciler) fetchClusterResources(ctx context.Context, cluster *vrouterv1.ProxmoxCluster, tokenID, tokenSecret string) (map[int]vmInfo, error) {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: cluster.Spec.InsecureSkipTLSVerify} //nolint:gosec
-	httpClient := &http.Client{Transport: transport, Timeout: 30 * time.Second}
+	httpClient := proxmox.HTTPClient(cluster.Spec.InsecureSkipTLSVerify)
 	authHeader := fmt.Sprintf("PVEAPIToken=%s=%s", tokenID, tokenSecret)
 
 	var lastErr error
@@ -338,9 +336,7 @@ func (r *ProxmoxClusterReconciler) fetchClusterResources(ctx context.Context, cl
 // fetchGuestUptime queries the guest OS uptime (seconds) via QEMU Guest Agent
 // by reading /proc/uptime inside the VM. Returns 0 on any error.
 func (r *ProxmoxClusterReconciler) fetchGuestUptime(ctx context.Context, cluster *vrouterv1.ProxmoxCluster, node string, vmid int, tokenID, tokenSecret string) (float64, error) {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: cluster.Spec.InsecureSkipTLSVerify} //nolint:gosec
-	httpClient := &http.Client{Transport: transport, Timeout: 30 * time.Second}
+	httpClient := proxmox.HTTPClient(cluster.Spec.InsecureSkipTLSVerify)
 	authHeader := fmt.Sprintf("PVEAPIToken=%s=%s", tokenID, tokenSecret)
 
 	// Start async exec: cat /proc/uptime
