@@ -75,9 +75,7 @@ FAKE_GROUP=vyattacfg exec bash ${3#/bin/vbash }
 // and the legacy fixed file, but leave fresh files of other dispatches and
 // unrelated files alone.
 func TestRenderScript_FrameRemovesOwnAndStaleFiles(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("bash not available in test environment")
-	}
+	requireTools(t, "bash")
 	root := t.TempDir()
 	scriptDir := filepath.Join(root, "root")
 	legacyDir := filepath.Join(root, "tmp")

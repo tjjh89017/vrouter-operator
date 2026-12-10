@@ -577,37 +577,50 @@ const reasonApplyBusy = "ApplyBusy"
 // resetApplyBusy handles a dispatch whose script found another apply run on
 // the router and exited before it loaded anything. That is not a failed
 // configuration: back to Pending, so the generation check dispatches again
-// after a short requeue.
+// after a short requeue. The provider has released the busy result, so it is
+// recorded like any other exec result: a conflict must not drop it.
 func (r *VRouterConfigReconciler) resetApplyBusy(ctx context.Context, cfg *vrouterv1.VRouterConfig) (ctrl.Result, error) {
-	cfg.Status.ExecPID = 0
-	cfg.Status.ExecStartedTime = nil
-	cfg.Status.Phase = vrouterv1.PhasePending
+	pid := cfg.Status.ExecPID
+	if err := r.recordFact(ctx, cfg, "mark Pending after a busy router", func(c *vrouterv1.VRouterConfig, retry bool) bool {
+		if retry && c.Status.ExecPID != pid {
+			return false
+		}
+		setApplyBusy(c)
+		return true
+	}); err != nil {
+		return ctrl.Result{}, err
+	}
+	busy := meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionRouterBusy)
+	logf.FromContext(ctx).Info("another apply run holds the router, dispatching again later",
+		"pid", pid, "busySince", busy.LastTransitionTime.UTC().Format(time.RFC3339))
+	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+// setApplyBusy writes a busy exec result into c.
+func setApplyBusy(c *vrouterv1.VRouterConfig) {
+	c.Status.ExecPID = 0
+	c.Status.ExecStartedTime = nil
+	c.Status.Phase = vrouterv1.PhasePending
 	// The RouterBusy condition stays True from one busy dispatch to the next,
 	// so its lastTransitionTime shows since when the router is busy, and a
 	// hung apply run that holds the lock is visible.
-	meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
+	meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
 		Type:               vrouterv1.ConditionRouterBusy,
 		Status:             metav1.ConditionTrue,
 		Reason:             reasonApplyBusy,
 		Message:            "another apply run holds the guest lock on the router",
-		ObservedGeneration: cfg.Status.ObservedGeneration,
+		ObservedGeneration: c.Status.ObservedGeneration,
 	})
-	since := meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionRouterBusy).LastTransitionTime
-	cfg.Status.Message = fmt.Sprintf("another apply run has held the router since %s; generation %d is dispatched again",
-		since.UTC().Format(time.RFC3339), cfg.Status.ObservedGeneration)
-	logf.FromContext(ctx).Info("another apply run holds the router, dispatching again later",
-		"pid", cfg.Status.ExecPID, "busySince", since.UTC().Format(time.RFC3339))
-	meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
+	since := meta.FindStatusCondition(c.Status.Conditions, vrouterv1.ConditionRouterBusy).LastTransitionTime
+	c.Status.Message = fmt.Sprintf("another apply run has held the router since %s; generation %d is dispatched again",
+		since.UTC().Format(time.RFC3339), c.Status.ObservedGeneration)
+	meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
 		Type:               vrouterv1.ConditionApplied,
 		Status:             metav1.ConditionFalse,
 		Reason:             reasonApplyBusy,
-		Message:            cfg.Status.Message,
-		ObservedGeneration: cfg.Status.ObservedGeneration,
+		Message:            c.Status.Message,
+		ObservedGeneration: c.Status.ObservedGeneration,
 	})
-	if err := r.updateStatus(ctx, cfg, "mark Pending after a busy router"); err != nil {
-		return ctrl.Result{}, err
-	}
-	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
 // statusMessage bounds a status.message or condition message, which can carry
