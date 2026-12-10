@@ -46,26 +46,37 @@ const heredocDelimiterAttempts = 8
 // the run does not hold the lock; flock releases it when the re-run ends,
 // also when the re-run is killed. The lock file is created mode 0600 in a
 // directory that only root can write, so no other local user can open it to
-// hold the lock or replace it. The first run removes its own file after the
-// re-run, also when flock gave up.
+// hold the lock or replace it.
+//
+// The re-run removes the script file when it starts, so after flock returns
+// the first run tells the two meanings of BusyExitCode apart: a file that is
+// still there means the re-run never started and flock gave up, and the first
+// run removes the file; a removed file means the re-run exited with
+// BusyExitCode itself, for example through exit in the commands section, and
+// the first run turns that into 1. The config commands stay at the top level
+// of the re-run: the script framework defines them as aliases when it is
+// sourced, and the shell expands an alias only in a command it parses after
+// that, so a compound command around them would not find them.
 //
 // The re-run removes its own file first: the shell reads the script through
 // the descriptor it opened, so the run goes on, and the configuration in the
 // file leaves the disk even if the run is killed later. It then removes script
 // files of dispatches that never started, and the legacy fixed file, once
-// they are StaleScriptMinutes old. The apply runs in a subshell, so that an
-// exit in the commands section cannot end the script with BusyExitCode.
+// they are StaleScriptMinutes old.
 var applyScriptTmpl = template.Must(template.New("apply").Parse(`#!/bin/vbash
 if [ "$(id -g -n)" != 'vyattacfg' ] ; then
     (umask 077 && : >> '{{ .LockPath }}')
     flock -n -o -E {{ .BusyExitCode }} '{{ .LockPath }}' sg vyattacfg -c "/bin/vbash $(readlink -f $0) $@"
     rc=$?
-    rm -f -- "$0"
+    if [ -e "$0" ] ; then
+        rm -f -- "$0"
+    elif [ $rc -eq {{ .BusyExitCode }} ] ; then
+        rc=1
+    fi
     exit $rc
 fi
 rm -f -- "$0"
 find '{{ .ScriptDir }}' '{{ .LegacyDir }}' -maxdepth 1 -type f \( -path '{{ .ScriptGlob }}' -o -path '{{ .LegacyPath }}' \) -mmin +{{ .StaleMinutes }} -delete 2>/dev/null
-(
 source /opt/vyatta/etc/functions/script-template
 configure
 
@@ -87,10 +98,6 @@ commit
 {{- if .Save }}
 save
 {{- end }}
-)
-rc=$?
-[ $rc -ne {{ .BusyExitCode }} ] || rc=1
-exit $rc
 `))
 
 type scriptData struct {

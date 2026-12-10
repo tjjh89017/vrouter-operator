@@ -241,3 +241,24 @@ func TestRenderScript_CommandsCannotExitWithBusyCode(t *testing.T) {
 		t.Fatal("the configuration was not loaded")
 	}
 }
+
+// aliasStubs define the config commands the way the router's script
+// framework does: as aliases that sourcing the framework creates. Bash
+// expands an alias only in a command that it parses after the alias exists.
+const aliasStubs = `_load() { cat > "$OUT/loaded"; }
+_commit() { : > "$OUT/committed"; }
+source() { shopt -s expand_aliases; alias configure=: load=_load commit=_commit save=:; }
+`
+
+// should run configure, load and commit when the framework defines them as
+// aliases: the script must not parse them before it sources the framework,
+// for example inside a compound command that starts before the source.
+func TestRenderScript_RunsFrameworkAliases(t *testing.T) {
+	f := newLockFrame(t, aliasStubs)
+	if code, _ := f.run("one", ""); code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
+	}
+	if !f.exists("loaded") || !f.exists("committed") {
+		t.Fatalf("loaded %v, committed %v; want both", f.exists("loaded"), f.exists("committed"))
+	}
+}
