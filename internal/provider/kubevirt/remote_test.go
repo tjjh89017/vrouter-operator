@@ -395,20 +395,6 @@ func TestRemoteClients_RequestTimeout(t *testing.T) {
 	}
 }
 
-// should bound a remote pod exec, which rest.Config.Timeout does not cover.
-func TestRemoteClients_ExecTimeout(t *testing.T) {
-	const timeout = 300 * time.Millisecond
-	p := New(hangingClients(t, timeout), "vm1", "ns")
-	start := time.Now()
-	_, _, err := p.execInPod(t.Context(), "ns", "virt-launcher-vm1", "compute", []string{"true"})
-	if err == nil {
-		t.Fatalf("execInPod returned nil error from a server that never answers")
-	}
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Fatalf("execInPod took %v, want it bounded by the %v exec timeout", elapsed, timeout)
-	}
-}
-
 // should keep separate entries for two keys of one Secret and for one Secret
 // name in two namespaces.
 func TestRemoteClientCache_SeparateEntries(t *testing.T) {

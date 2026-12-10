@@ -128,7 +128,10 @@ func (c *RemoteClientCache) build(data []byte) (Clients, error) {
 	if err != nil {
 		return Clients{}, fmt.Errorf("build remote clientset: %w", err)
 	}
-	return Clients{Reader: cl, Clientset: cs, RestConfig: restCfg, ExecTimeout: c.execTimeout}, nil
+	return Clients{
+		Reader: cl, Clientset: cs, RestConfig: restCfg,
+		ExecTimeout: c.execTimeout,
+	}, nil
 }
 
 // RESTConfigFromKubeconfig parses kubeconfig bytes and returns the rest.Config

@@ -71,11 +71,17 @@ There is no separate `WriteFile` step on the interface: each provider's `ExecScr
 
 ### 2.3 KubeVirt Provider (Default)
 
-Uses client-go SPDY exec into the virt-launcher pod to run QGA commands. No libvirt TCP API required.
+Uses a client-go pod exec into the virt-launcher pod to run QGA commands. No libvirt TCP API required.
+
+**Exec transport.** The exec uses only the WebSocket remote-command protocol `v5.channel.k8s.io` (`remotecommand.NewWebSocketExecutor`, an HTTP `GET` upgrade), on the local and the remote path. There is no SPDY fallback: the SPDY upgrade reads the server's answer without honoring the context deadline, and a server could force the fallback with an upgrade failure.
+
+- **Minimum Kubernetes version: 1.30**, for the operator's own cluster (local KubeVirt targets) and for every remote cluster. The API server serves the v5 protocol through the feature gate `TranslateStreamCloseWebsocketRequests`: alpha and off by default in 1.29, beta and on by default in 1.30, GA and locked on in 1.38 (source: `test/compatibility_lifecycle/reference/versioned_feature_list.yaml` in kubernetes/kubernetes, tags v1.35.0 and v1.37.0 for alpha/beta, the master branch and the v1.38.0 release candidates for GA). A cluster that is older, or that turns the gate off, fails every exec.
+- **Unsupported protocol error**: such a server rejects the upgrade with 400 Bad Request, or completes it with an older subprotocol. The provider wraps that error so it says that pod exec needs the v5 WebSocket exec protocol (Kubernetes 1.30 or later, `TranslateStreamCloseWebsocketRequests` on). Other API statuses, such as 403 Forbidden, are returned unchanged so an RBAC denial is not mistaken for an old cluster.
+- **Deadline**: the local exec has no deadline of its own. The remote exec is bounded by `kubevirt.RemoteExecTimeout` (§9.6.1).
 
 The VM can run in the operator's own cluster (the default) or in a remote KubeVirt cluster that `spec.provider.kubevirt.kubeconfig` selects (§9.6). Both cases share one code path: `provider.New` builds a `kubevirt.Clients` set (a reader for the VMI Get and the virt-launcher Pod List, plus a clientset and `rest.Config` for the pod exec) and passes it to `kubevirt.New`.
 
-- **Local** (`kubeconfig` omitted): the reader is the manager's cached client and the exec uses the manager's `rest.Config`, as before.
+- **Local** (`kubeconfig` omitted): the reader is the manager's cached client and the exec uses the manager's `rest.Config`.
 - **Remote** (`kubeconfig` set): the clients come from a remote client cache (§9.6.1). The VMI Get, the Pod List and the pod exec all go to the remote cluster; the reader is an uncached controller-runtime client. Nothing falls back to the local cluster: a missing or rejected kubeconfig is a provider build error.
 
 ```go
@@ -818,7 +824,7 @@ save
 
 KubeVirt and Proxmox both implement `ExecScript` as the same two-step pattern internally — render the script (§7.4), write it, then execute it — rather than exposing write and execute as separate interface calls; the caller only ever calls `ExecScript(config, commands, save)` followed by polling `GetExecStatus`.
 
-**KubeVirt** (SPDY exec into virt-launcher pod):
+**KubeVirt** (WebSocket pod exec into virt-launcher pod, §2.3):
 
 ```go
 // WriteFile: guest-file-open → guest-file-write → guest-file-close
@@ -905,7 +911,7 @@ GET /api2/json/nodes/{node}/qemu/{vmid}/agent/exec-status?pid={pid}
 rules:
 - apiGroups: [""]
   resources: ["pods/exec"]
-  verbs: ["create"]
+  verbs: ["get", "create"]
 - apiGroups: [""]
   resources: ["pods"]
   verbs: ["get", "list", "watch"]
@@ -929,6 +935,8 @@ rules:
   verbs: ["update"]
 ```
 
+**`pods/exec` verbs.** A WebSocket exec is an HTTP `GET` upgrade. The API server authorizes the request as `get` on `pods/exec` on every supported version. Since Kubernetes 1.35, the exec handler also checks `create` on `pods/exec` when the feature gate `AuthorizePodWebsocketUpgradeCreatePermission` is on: beta and on by default in 1.35, GA and locked on in 1.38 (source: `ExecREST.Connect` in `pkg/registry/core/pod/rest/subresources.go` at kubernetes/kubernetes v1.35.0, `versioned_feature_list.yaml`, issue kubernetes/kubernetes#133515). So Kubernetes 1.30 to 1.34 need `get`, and 1.35 and later need `get` and `create`. The operator ClusterRole and the remote identity therefore both carry `get` and `create` on `pods/exec`.
+
 The operator's own cluster needs no extra rule for remote KubeVirt targets: the existing `secrets` get/list/watch rule covers reading the kubeconfig Secret and the metadata-only Secret watch.
 
 **Remote KubeVirt identity**: the identity in a `kubevirt.kubeconfig` Secret (§9.6) needs these permissions in the remote cluster, in each namespace that holds a managed VM (a Role per namespace, or a ClusterRole):
@@ -943,7 +951,7 @@ rules:
   verbs: ["list"]           # find the virt-launcher pod by label vm.kubevirt.io/name
 - apiGroups: [""]
   resources: ["pods/exec"]
-  verbs: ["create"]         # virsh qemu-agent-command in the compute container
+  verbs: ["get", "create"]  # virsh qemu-agent-command in the compute container
 ```
 
 The first request to the remote cluster also runs API discovery (the controller-runtime REST mapper), which every authenticated identity may do by default.
@@ -1249,7 +1257,7 @@ type KubeconfigRef struct {
 **Remote timeouts.** The tenant chooses the remote server, and each controller runs one reconcile at a time, so a server that accepts a connection and never answers must not block a controller for every namespace. The remote clients therefore carry two bounds (the local path has neither, as before):
 
 - `rest.Config.Timeout` = 30s (`kubevirt.RemoteRequestTimeout`) bounds each API request, including the REST mapper's discovery requests, the VMI Get and the virt-launcher Pod List. It matches the Proxmox per-request HTTP timeout.
-- 30s (`kubevirt.RemoteExecTimeout`) bounds each pod exec. `rest.Config.Timeout` does not apply to the SPDY exec stream, and client-go reads the SPDY upgrade response without a deadline and without checking the context. So the provider runs the exec in a goroutine and returns a timeout error when the deadline passes. That goroutine and its connection stay until the server answers or closes the connection; the reconcile itself is no longer blocked. Each exec runs one short QGA command (one `virsh qemu-agent-command`), so 30s, the same bound as one Proxmox QGA API call, leaves ample margin. Moving exec to the WebSocket protocol (issue #10) would let the handshake honor the deadline and remove the stray goroutine.
+- 30s (`kubevirt.RemoteExecTimeout`) bounds each pod exec through a context deadline. `rest.Config.Timeout` does not apply to the exec stream. The exec uses WebSocket only (§2.3), and the deadline cancels it cleanly in every phase: the WebSocket dialer applies the deadline to the connect and the handshake, and after the upgrade the executor returns on the deadline and closes the connection. client-go's WebSocket heartbeat goroutine notices the closed connection at its next ping and exits within 5s; no goroutine stays behind. Each exec runs one short QGA command (one `virsh qemu-agent-command`), so 30s, the same bound as one Proxmox QGA API call, leaves ample margin.
 
 `kubevirt.namespace` is optional and defaults to the VRouterTarget's own namespace when omitted (applied consistently by `provider.New`, and by the VMI-watch mapping functions in VRouterTargetController and VRouterConfigController). Unlike `proxmox.clusterRef` (§9.7), this is not a same-namespace-restricted reference to another CRD in this cluster — it identifies where the remote VMI itself lives, optionally in a different cluster via `kubeconfig` — so an explicit cross-namespace value is accepted and not rejected by the validating webhook.
 
@@ -1418,7 +1426,7 @@ Controller                    render per router
                               ┌──────────┴──────────┐
                               ▼                     ▼
                         KubeVirt Provider     Proxmox Provider
-                        SPDY exec → QGA      REST API → QGA
+                   pod exec (WebSocket) → QGA  REST API → QGA
                               │                     │
                               ▼                     ▼
                         VirtualMachine        Proxmox VM
@@ -1451,7 +1459,7 @@ spec:
 
 | Package | Purpose |
 |---------|---------|
-| `k8s.io/client-go` | SPDY exec, Kubernetes API |
+| `k8s.io/client-go` | Pod exec (WebSocket), Kubernetes API |
 | `kubevirt.io/api` | VMI type definitions (KubeVirt provider) |
 | `k8s.io/apimachinery` | ObjectMeta |
 | `k8s.io/apiextensions-apiserver` | apiextensionsv1.JSON |

@@ -21,16 +21,21 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	k8sscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
+	"k8s.io/streaming/pkg/httpstream"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -41,13 +46,13 @@ import (
 
 // Clients holds the Kubernetes clients the provider uses to reach the cluster
 // that runs the VM. Reader serves the VMI Get and the virt-launcher Pod List;
-// Clientset and RestConfig serve the pod exec. ExecTimeout bounds each pod
-// exec, because rest.Config.Timeout does not apply to the SPDY stream; zero
-// means no bound.
+// Clientset and RestConfig serve the pod exec.
 type Clients struct {
-	Reader      client.Reader
-	Clientset   kubernetes.Interface
-	RestConfig  *rest.Config
+	Reader     client.Reader
+	Clientset  kubernetes.Interface
+	RestConfig *rest.Config
+	// ExecTimeout bounds each pod exec; rest.Config.Timeout does not apply
+	// to the exec stream. Zero means no bound.
 	ExecTimeout time.Duration
 }
 
@@ -61,7 +66,7 @@ func LocalClients(reader client.Reader, restCfg *rest.Config) (Clients, error) {
 	return Clients{Reader: reader, Clientset: cs, RestConfig: restCfg}, nil
 }
 
-// Provider implements provider.Provider for KubeVirt via SPDY exec into virt-launcher + QGA.
+// Provider implements provider.Provider for KubeVirt via WebSocket pod exec into virt-launcher + QGA.
 type Provider struct {
 	clients   Clients
 	vmName    string
@@ -246,7 +251,7 @@ func (p *Provider) ExecScript(ctx context.Context, config, commands string, save
 // Known limitation: if the guest agent restarted (e.g. after a VM reboot) and
 // no longer knows about pid, guest-exec-status returns a QGA error here that
 // is surfaced as a plain error, not providertypes.ErrExecResultLost. The QGA
-// "unknown pid" error is not reliably distinguishable from other QGA/SPDY
+// "unknown pid" error is not reliably distinguishable from other QGA/exec
 // failures (e.g. a transient exec-into-pod hiccup) from runQGA's error
 // string alone, and misclassifying a transient failure as "lost" would cause
 // the controller to needlessly re-run the apply script. See
@@ -286,7 +291,7 @@ func (p *Provider) runQGA(ctx context.Context, agentCmd string) (string, error) 
 		return "", err
 	}
 	domain := p.namespace + "_" + p.vmName
-	stdout, stderr, err := p.execInPod(ctx, pod.Namespace, pod.Name, "compute",
+	stdout, stderr, err := p.execInPod(ctx, pod.Namespace, pod.Name,
 		[]string{"virsh", "qemu-agent-command", domain, agentCmd})
 	if err != nil {
 		return "", fmt.Errorf("virsh exec failed (stderr: %s): %w", stderr, err)
@@ -322,58 +327,82 @@ func (p *Provider) findVirtLauncherPod(ctx context.Context) (*corev1.Pod, error)
 	return &podList.Items[0], nil
 }
 
-// execInPod runs a command inside a pod container via SPDY exec and returns stdout + stderr.
-func (p *Provider) execInPod(ctx context.Context, namespace, podName, container string, command []string) (string, string, error) {
-	if p.clients.ExecTimeout <= 0 {
-		return p.streamExec(ctx, namespace, podName, container, command)
-	}
-	// The SPDY upgrade reads the server's response without a deadline and
-	// ignores ctx until it arrives, so wait on ctx here. On timeout the
-	// stream goroutine stays blocked until the server answers or closes the
-	// connection.
-	ctx, cancel := context.WithTimeout(ctx, p.clients.ExecTimeout)
-	defer cancel()
-	type result struct {
-		stdout, stderr string
-		err            error
-	}
-	done := make(chan result, 1)
-	go func() {
-		stdout, stderr, err := p.streamExec(ctx, namespace, podName, container, command)
-		done <- result{stdout: stdout, stderr: stderr, err: err}
-	}()
-	select {
-	case r := <-done:
-		return r.stdout, r.stderr, r.err
-	case <-ctx.Done():
-		return "", "", fmt.Errorf("pod exec: %w", ctx.Err())
-	}
-}
+// MinKubernetesVersion is the first Kubernetes version whose API server
+// serves the v5 WebSocket exec protocol by default.
+const MinKubernetesVersion = "1.30"
 
-// streamExec runs one SPDY exec and returns stdout + stderr.
-func (p *Provider) streamExec(ctx context.Context, namespace, podName, container string, command []string) (string, string, error) {
+// virtLauncherContainer is the virt-launcher container that runs virsh.
+const virtLauncherContainer = "compute"
+
+// execInPod runs a command in the virt-launcher container over the WebSocket
+// exec protocol and returns stdout + stderr.
+func (p *Provider) execInPod(ctx context.Context, namespace, podName string, command []string) (string, string, error) {
+	if p.clients.ExecTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, p.clients.ExecTimeout)
+		defer cancel()
+	}
 	req := p.clients.Clientset.CoreV1().RESTClient().Post().
 		Resource("pods").
 		Name(podName).
 		Namespace(namespace).
 		SubResource("exec").
 		VersionedParams(&corev1.PodExecOptions{
-			Container: container,
+			Container: virtLauncherContainer,
 			Command:   command,
 			Stdout:    true,
 			Stderr:    true,
 		}, k8sscheme.ParameterCodec)
 
-	exec, err := remotecommand.NewSPDYExecutor(p.clients.RestConfig, "POST", req.URL())
+	exec, err := remotecommand.NewWebSocketExecutor(p.clients.RestConfig, "GET", req.URL().String())
 	if err != nil {
-		return "", "", fmt.Errorf("SPDY executor: %w", err)
+		return "", "", fmt.Errorf("WebSocket executor: %w", err)
 	}
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr lockedBuffer
 	err = exec.StreamWithContext(ctx, remotecommand.StreamOptions{
 		Stdout: &stdout,
 		Stderr: &stderr,
 	})
-	return stdout.String(), stderr.String(), err
+	return stdout.String(), stderr.String(), explainUpgradeFailure(err)
+}
+
+// lockedBuffer is a bytes.Buffer safe for concurrent use. When the context
+// ends, StreamWithContext returns while client-go's copy goroutines may still
+// write the last bytes.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// explainUpgradeFailure adds the version requirement to a WebSocket upgrade
+// failure that an API server without the v5 exec protocol gives: a 400 Bad
+// Request, or a handshake with an older subprotocol. client-go turns a plain
+// text 400 body into an empty status (code 0), so that counts too. Other API
+// statuses, for example Forbidden, are returned as is.
+func explainUpgradeFailure(err error) error {
+	var upgradeErr *httpstream.UpgradeFailureError
+	if !errors.As(err, &upgradeErr) {
+		return err
+	}
+	var statusErr *apierrors.StatusError
+	if errors.As(upgradeErr.Cause, &statusErr) && statusErr.ErrStatus.Code != 0 &&
+		statusErr.ErrStatus.Code != http.StatusBadRequest {
+		return err
+	}
+	return fmt.Errorf("pod exec needs the v5 WebSocket exec protocol (Kubernetes %s or later, "+
+		"API server feature gate TranslateStreamCloseWebsocketRequests on): %w", MinKubernetesVersion, err)
 }
 
 func decodeBase64OrEmpty(s string) (string, error) {
