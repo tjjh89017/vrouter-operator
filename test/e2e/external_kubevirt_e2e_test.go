@@ -289,7 +289,123 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 		Expect(err).To(HaveOccurred(), "the webhook accepted an empty secretRef.key")
 		Expect(err.Error()).To(ContainSubstring("provider.kubevirt.kubeconfig.secretRef.key must be set"))
 	})
+
+	// A reboot from inside the guest keeps the VMI and its virt-launcher pod,
+	// so vmRunning never changes and only the boot ID poll can see it. With
+	// save: false the guest boots with the host-name an earlier spec saved,
+	// so the host-name of this config is back only if the operator applied
+	// the config again.
+	It("applies a save: false config again after the remote guest reboots", func() {
+		const (
+			secretName = "ext-reboot"
+			targetName = "ext-reboot"
+			configName = "ext-reboot-config"
+			hostname   = "vre2ereboot"
+		)
+		DeferCleanup(func() {
+			deleteLocal("vrouterconfig", configName)
+			deleteLocal("vroutertarget", targetName)
+			deleteLocal("secret", secretName)
+		})
+
+		Expect(applyManifest(kubeconfigSecretManifest(secretName, validKubeconfig))).
+			To(Succeed(), "Failed to create the kubeconfig Secret")
+		Expect(applyManifest(externalTargetManifest(targetName, secretName, extKubeconfigKey))).
+			To(Succeed(), "Failed to create the VRouterTarget")
+		Expect(applyManifest(unsavedConfigManifest(configName, targetName, hostname))).
+			To(Succeed(), "Failed to create the VRouterConfig")
+
+		By("waiting for the VRouterConfig to be Applied")
+		expectApplied(configName)
+		expectGuestHostnameOnRemote(hostname)
+
+		By("waiting for the VRouterTarget to record the guest boot ID")
+		var bootBefore string
+		Eventually(func(g Gomega) {
+			bootBefore = getTargetField(g, targetName, "{.status.bootID}")
+			g.Expect(bootBefore).NotTo(BeEmpty(), "status.bootID is not recorded yet")
+		}, 3*time.Minute, 5*time.Second).Should(Succeed())
+		Expect(getTargetField(Default, targetName, "{.status.lastRebootTime}")).To(BeEmpty(),
+			"the first boot ID must not count as a reboot")
+		appliedBefore := appliedTransitionTime(Default, configName)
+		vmiUID, err := utils.Run(remoteKubectl("-n", extRemoteNS, "get", "vmi", extVMName,
+			"-o", "jsonpath={.metadata.uid}"))
+		Expect(err).NotTo(HaveOccurred())
+
+		By("rebooting the guest from inside through the guest agent")
+		_, err = virshQGAOn(remoteKubeconfig, extRemoteNS, launcherPod, qgaDomain,
+			`{"execute":"guest-exec","arguments":{"path":"/usr/bin/systemctl","arg":["reboot"]}}`)
+		Expect(err).NotTo(HaveOccurred(), "Failed to start the guest reboot")
+
+		By("waiting for a new boot ID and a lastRebootTime on the VRouterTarget")
+		Eventually(func(g Gomega) {
+			g.Expect(getTargetField(g, targetName, "{.status.bootID}")).NotTo(Equal(bootBefore),
+				"the target has not seen the new boot yet")
+			g.Expect(getTargetField(g, targetName, "{.status.lastRebootTime}")).NotTo(BeEmpty())
+		}, applyTimeout, 5*time.Second).Should(Succeed())
+
+		By("waiting for the VRouterConfig to be applied again")
+		Eventually(func(g Gomega) {
+			g.Expect(getJSONPath(g, configName, `{.status.conditions[?(@.type=="Applied")].status}`)).
+				To(Equal("True"))
+			g.Expect(appliedTransitionTime(g, configName).After(appliedBefore)).To(BeTrue(),
+				"the Applied condition did not change after the reboot")
+		}, applyTimeout, 5*time.Second).Should(Succeed())
+
+		vmiUIDAfter, err := utils.Run(remoteKubectl("-n", extRemoteNS, "get", "vmi", extVMName,
+			"-o", "jsonpath={.metadata.uid}"))
+		Expect(err).NotTo(HaveOccurred())
+		_, _ = fmt.Fprintf(GinkgoWriter, "VMI UID before the reboot %s, after %s\n", vmiUID, vmiUIDAfter)
+		if vmiUIDAfter != vmiUID {
+			launcherPod = runningLauncherPod(remoteKubeconfig, extRemoteNS, extVMName)
+		}
+
+		By("verifying the host-name of the config in the rebooted guest")
+		expectGuestHostnameOnRemote(hostname)
+	})
 })
+
+// unsavedConfigManifest renders a VRouterConfig in extLocalNS with save:
+// false that sets the host-name.
+func unsavedConfigManifest(name, targetName, hostname string) string {
+	return fmt.Sprintf(`apiVersion: vrouter.kojuro.date/v1
+kind: VRouterConfig
+metadata:
+  name: %[1]s
+  namespace: %[2]s
+spec:
+  targetRef:
+    name: %[3]s
+  save: false
+  commands: |
+    set system host-name '%[4]s'
+`, name, extLocalNS, targetName, hostname)
+}
+
+// appliedTransitionTime returns the lastTransitionTime of the Applied
+// condition of the named VRouterConfig.
+func appliedTransitionTime(g Gomega, configName string) time.Time {
+	ts := getJSONPath(g, configName, `{.status.conditions[?(@.type=="Applied")].lastTransitionTime}`)
+	parsed, err := time.Parse(time.RFC3339, ts)
+	g.Expect(err).NotTo(HaveOccurred(), "Applied condition has no lastTransitionTime")
+	return parsed
+}
+
+// runningLauncherPod returns the one Running virt-launcher pod of vmName.
+func runningLauncherPod(kubeconfig, ns, vmName string) string {
+	var pod string
+	Eventually(func(g Gomega) {
+		out, err := utils.Run(kubectlCmd(kubeconfig, "-n", ns, "get", "pod",
+			"-l", fmt.Sprintf("vm.kubevirt.io/name=%s", vmName),
+			"--field-selector", "status.phase=Running",
+			"-o", "jsonpath={.items[*].metadata.name}"))
+		g.Expect(err).NotTo(HaveOccurred())
+		names := strings.Fields(out)
+		g.Expect(names).To(HaveLen(1), "want one Running virt-launcher pod")
+		pod = names[0]
+	}, vmReadyTimeout, 5*time.Second).Should(Succeed())
+	return pod
+}
 
 // remoteClusterCA returns the certificate-authority-data of the current
 // context's cluster in the kubeconfig file at path.
