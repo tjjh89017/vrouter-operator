@@ -70,6 +70,19 @@ type ExecStatus struct {
 
 `ExecStatus.Succeeded()` is true only for a normal exit with code 0 (`Exited`, `Signal == 0`, `ExitCode == 0`). A QGA `guest-exec-status` reply for a process that a signal ended has `signal` and no `exitcode` (QEMU `qga/commands.c`, `WIFSIGNALED`). The KubeVirt and Proxmox providers read `exitcode` as optional: a missing `exitcode` gives `ExitCode = -1`, never 0, and `signal` fills `Signal`. The vrouter-daemon agent reports a signal death as exit code -1 (Go `exec.ExitError.ExitCode()`), so the daemon provider needs no signal field. The readiness probes (`CheckReady`, flavor detection) use the same rule: a probe command that a signal ended fails the probe even if its partial output looks ready.
 
+An optional interface, `types.BootIdentifier`, lets a provider read an identity of the current guest boot:
+
+```go
+type BootIdentifier interface {
+    // BootID returns an ID that changes on every boot of the guest and the
+    // time that boot started, on the operator clock. An error means that
+    // the guest did not answer; it says nothing about a reboot.
+    BootID(ctx context.Context) (id string, bootTime time.Time, err error)
+}
+```
+
+Only the KubeVirt provider implements it, and only VRouterTargetController uses it, for a VM in a remote KubeVirt cluster (§7.6, experimental).
+
 There is no separate `WriteFile` step on the interface: each provider's `ExecScript` renders the internal script (§7.4) from the raw `config`/`commands`/`save` it is given, then writes and executes it via QGA (KubeVirt, Proxmox) or hands the raw config to the remote agent to render and run (vrouter-daemon, §9.8) — script rendering is a provider-internal concern, not something the controller does upfront. The script file (a new `/root/vrouter-apply-<random>.sh` per dispatch, §7.4) and the execution command (`/bin/vbash`) are chosen inside the KubeVirt/Proxmox providers.
 
 ### 2.3 KubeVirt Provider (Default)
@@ -754,6 +767,9 @@ onChange():
      than the last reboot this config has already dispatched an attempt for.
      A single reboot forces at most one re-apply attempt — even if that
      attempt fails — instead of re-dispatching on every reconcile.
+     target.status.lastRebootTime is set by ProxmoxClusterController (§7.3)
+     and, for a VM in a remote KubeVirt cluster, by VRouterTargetController
+     (§7.6). Local KubeVirt and vrouter-daemon targets never set it.
 
   6. if generation == observedGeneration and phase is Applied/Failed and no
      reboot force-apply is pending (step 5):
@@ -776,7 +792,11 @@ onChange():
          WaitForApplied rollout halts on it)
        → any other error → return the error (controller requeues with backoff)
      record dispatch time; set execPID=pid, observedGeneration=generation,
-     "last reboot handled" = target.status.lastRebootTime, phase=Applying
+     "last reboot handled" = target.status.lastRebootTime, phase=Applying.
+     For a remote KubeVirt target with a status.bootID, "last reboot handled"
+     is the later of target.status.lastRebootTime and the dispatch time: the
+     dispatch runs in the boot that is current then, so it handles every boot
+     that started before it (§7.6)
      return requeue(3s) (the poll interval of a running script)
 
 onDelete():
@@ -787,7 +807,7 @@ onDelete():
 - `generation == observedGeneration` → exec for this spec version has been dispatched (running or finished)
 - `generation > observedGeneration` → new spec available, dispatch exec
 - A target reboot newer than the last reboot this config has already attempted forces exactly one re-apply for the current generation, regardless of `observedGeneration`
-- Failed phase has no auto-retry; the config only re-dispatches when the user updates spec (new generation) or the target reboots again. One exception: when a younger VRouterConfig of the same target that ran on the router stops because of the one-config-per-target rule, it resets `observedGeneration` of the active config, and a `Failed` active config dispatches once more (see "One VRouterConfig per target"). A reboot-forced apply that fails does **not** get re-dispatched again for the same reboot — this closes the hot-loop that a permanently-failing render (e.g. a bad `set` command) combined with a stale reboot timestamp used to cause.
+- Failed phase has no auto-retry; the config only re-dispatches when the user updates spec (new generation) or a reboot of the target is detected. Reboot detection exists for Proxmox (§7.3) and for a VM in a remote KubeVirt cluster (§7.6). A local KubeVirt target has none: its restart resets only an `Applied` config to Pending (step 3), so a `Failed` config stays Failed after a restart. One exception: when a younger VRouterConfig of the same target that ran on the router stops because of the one-config-per-target rule, it resets `observedGeneration` of the active config, and a `Failed` active config dispatches once more (see "One VRouterConfig per target"). A reboot-forced apply that fails does **not** get re-dispatched again for the same reboot — this closes the hot-loop that a permanently-failing render (e.g. a bad `set` command) combined with a stale reboot timestamp used to cause.
 - A dispatched apply that never exits is bounded by a fixed apply timeout; once exceeded, the config is marked Failed instead of being polled forever. There is currently no CRD field to tune this timeout per config. The timeout bounds "GetExecStatus keeps succeeding but reports still running", "GetExecStatus keeps failing with a non-lost error" (a provider that cannot reliably tell a stale/unknown-pid error apart from a transient one, see KubeVirt/Proxmox GetExecStatus doc comments, would otherwise retry the error indefinitely without ever reaching Applied, Failed, or a fresh dispatch), and — as of the CheckReady-failure fix above — "CheckReady itself keeps failing", so a router that goes unreachable while an exec is in flight cannot pin the config in Applying forever just because step 4 (which normally evaluates this timeout) is never reached.
 - If the previously dispatched exec's result can no longer be retrieved, the controller does not treat this as a normal error to retry indefinitely — it clears the exec handle and re-dispatches a fresh `ExecScript` call, since retrying the same (now-meaningless) handle can never succeed.
 - `Applied` is set to `False` the moment a new generation (or a reboot-forced re-apply) is dispatched — not only on failure — so `kubectl wait --for=condition=Applied` cannot return early against a stale `True` left over from a previous generation while a new apply is in flight. The condition's `observedGeneration` reflects the generation the exec was actually dispatched for, not necessarily the object's current `.metadata.generation` (which may have moved on while the script was still running).
@@ -1012,7 +1032,7 @@ Other bounds apply to every provider: one VRouterConfig object must fit in the e
 | Item | Description |
 |------|-------------|
 | Watch | VRouterTarget (primary); VirtualMachineInstance (local KubeVirt only, mapped by name+namespace; registered only when the local cluster serves the kind at startup, see "Clusters without KubeVirt" below); Secret metadata (mapped to the targets whose `kubevirt.kubeconfig.secretRef` names it) |
-| Output | Updates `VRouterTarget.status.vmRunning` |
+| Output | Updates `VRouterTarget.status.vmRunning`; for a running VM in a remote KubeVirt cluster also `status.bootID` and `status.lastRebootTime` |
 | Requeue | `RequeueAfter(60s)` on every path (poll interval), regardless of outcome |
 | Finalizer | None — this controller only reports status on an object other controllers reference; it does not own external resources to clean up |
 
@@ -1032,16 +1052,39 @@ Other bounds apply to every provider: one VRouterConfig object must fit in the e
      VirtualMachineInstance is missing, and Proxmox reports false when the
      VMID is absent from the cluster (VM destroyed) or the node returns 404
 
-4. if running != status.vmRunning:
-     patch status.vmRunning = running (client.MergeFrom on a deep copy)
+4. if running != status.vmRunning: set status.vmRunning = running
+
+5. if running and the target is a remote KubeVirt target (kubevirt.kubeconfig
+   set): read the guest boot ID (see "Restart of a remote KubeVirt VM" below)
+   → error → change nothing (log at debug level)
+   → status.bootID empty → set status.bootID only
+   → same as status.bootID → change nothing
+   → different → set status.bootID and
+     status.lastRebootTime = max(bootTime, previous lastRebootTime + 1s),
+     both in whole seconds
+
+6. if step 4 or 5 changed the status: one patch (client.MergeFrom on a deep
+   copy)
      — VRouterConfigController watches VRouterTarget via configsForTarget,
        so this status patch alone re-triggers reconciles of every
        VRouterConfig referencing this target; no explicit enqueue needed
 
-5. return requeue(60s)
+7. return requeue(60s)
 ```
 
 **VMI watch mapping** (`vmiToVRouterTargets`, KubeVirt only): on any VirtualMachineInstance event, lists all VRouterTargets and enqueues the ones whose `spec.provider.kubevirt.name` and resolved namespace (defaulting to the target's own namespace, the same rule the provider factory applies, §2.2) match the VMI's name and namespace. This makes a VM start/stop transition visible immediately instead of waiting up to 60s for the next poll. A target with `kubevirt.kubeconfig` set never matches: the VMI watch sees only the local cluster, and a local VMI with the same name and namespace is a different VM. Remote KubeVirt targets therefore rely on the 60s poll here, and VRouterConfigController requeues a config whose remote VM is not running (§7.2 step 2). VRouterConfigController's `vmiToVRouterConfigs` applies the same skip. Proxmox targets have no equivalent watch and rely solely on the 60s interval here; `status.proxmoxNode` and reboot detection for Proxmox are instead driven by ProxmoxClusterController's own poll (§7.3).
+
+**Restart of a remote KubeVirt VM (experimental)**: no VMI event reaches the operator from a remote cluster, and a VM that restarts between two polls is running at both, so `vmRunning` does not change, and a config that is `Applied` is not reconciled again. With `save: false` the router then runs its saved configuration. Step 5 detects the restart by a guest boot ID instead:
+
+- The read is one guest call: `guest-exec` of `/bin/cat /proc/sys/kernel/random/boot_id /proc/uptime` and its `guest-exec-status` (`qga.CmdExecBootID`), bounded to 10s. The boot ID is a random UUID that the guest kernel makes at each boot. The boot time is the operator time after the read minus the uptime (the first field of `/proc/uptime`, `CLOCK_BOOTTIME`), so the guest clock is not used; the value lies at most the read's duration after the real boot.
+- A changed ID sets `lastRebootTime`, and VRouterConfigController applies each config of the target once (§7.2 step 5). A config that already applied in the new boot on its own — its `CheckReady` failed while the guest booted, which resets an `Applied` config to Pending — is not applied a second time, because its dispatch stamped the dispatch time (§7.2 step 7). The result is one apply per detected boot.
+- Delay: up to one poll interval (60s) after the guest agent answers again, plus `CheckReady` and the apply. Several restarts between two polls count as one.
+- No false reboot: a guest clock step changes neither the boot ID nor `CLOCK_BOOTTIME`; a live migration moves the running kernel to another pod, so the ID stays (a read during the handover fails and changes nothing); a restart of the guest agent does not restart the kernel; `status.bootID` survives a restart of the operator; a failed read (agent not up yet, a timeout, output that is not a UUID and an uptime) changes nothing and is not a reconcile error. A stopped VM is not read, and it keeps its recorded ID, so the next boot shows as a change.
+- First observation: the first ID a target records (a new target, or the first poll after an upgrade from a version without `bootID`) sets only `bootID`. The apply of the current generation covers the current boot, so an `Applied` config does not run again. A restart between the last poll of the old operator version and the first poll of the new one is not detected.
+- A change of `kubevirt.name`, `kubevirt.namespace` or the kubeconfig to another VM reads another ID, and the configs apply once more.
+- Not covered: a guest without `/bin/cat` or the boot ID file fails every read, so detection stays off for it (the guest images in use are Linux and have both).
+- Cost: one guest call per poll of a running remote VM, which is two pod execs (`guest-exec`, `guest-exec-status`; more if `cat` has not exited at the first status call) and one virt-launcher pod List, next to the VMI Get of `IsVMRunning`. Before this change a poll made the VMI Get only.
+- Local KubeVirt targets make no boot ID read: the VMI watch re-runs the config reconcile when the VMI changes, and step 3 of §7.2 re-applies an `Applied` config after its router was not ready.
 
 **Error handling and staleness**: a persistent `IsVMRunning` error (as distinct from a clean "not found") leaves `status.vmRunning` at its last observed value with no signal that the value may now be stale — there is no `lastProbeTime`/`Unknown` state today. `status.vmRunning` is display-only (a printer column, §9.2); no controller gates behavior on it, so this is a documented gap rather than a live bug. See the "VRouterTarget Health Probe" item in `docs/TODO.md` for the proposed fix and why it has not been implemented yet.
 
@@ -1157,10 +1200,16 @@ type VRouterTargetStatus struct {
     // Populated and kept up-to-date by ProxmoxClusterController.
     // +optional
     ProxmoxNode string `json:"proxmoxNode,omitempty"`
-    // LastRebootTime is set when ProxmoxClusterController detects guest uptime
-    // is within 1.5× syncInterval (recently rebooted).
+    // LastRebootTime is the start of the latest detected reboot, on the
+    // operator clock. ProxmoxClusterController sets it when the guest uptime
+    // is within 1.5× syncInterval; VRouterTargetController sets it when the
+    // BootID of a remote KubeVirt VM changes (§7.6).
     // +optional
     LastRebootTime *metav1.Time `json:"lastRebootTime,omitempty"`
+    // BootID is the guest boot ID read at the last successful poll. It is
+    // set only for a VM in a remote KubeVirt cluster (experimental).
+    // +optional
+    BootID string `json:"bootID,omitempty"`
     // VMRunning reflects whether the target VM was observed as running during
     // the most recent poll by VRouterTargetController (§7.6; polls every 60s
     // via the provider's IsVMRunning, for any provider type), and is exposed
@@ -1312,7 +1361,8 @@ type VRouterConfigStatus struct {
     // LastRebootHandledTime records the VRouterTarget.Status.LastRebootTime
     // value this config has already dispatched a reboot-forced apply attempt
     // for, so a single reboot forces at most one re-apply (§7.2) instead of
-    // hot-looping when that attempt fails.
+    // hot-looping when that attempt fails. For a remote KubeVirt target with
+    // a BootID, the later of that value and the dispatch time (§7.2 step 7).
     // +optional
     LastRebootHandledTime *metav1.Time `json:"lastRebootHandledTime,omitempty"`
     // +optional
@@ -1389,7 +1439,7 @@ type KubeconfigRef struct {
 
 `kubeconfig` is optional. When it is omitted, the VM runs in the operator's own cluster, exactly as before the field was implemented. When it is set, the provider reaches the VM through the remote cluster that the kubeconfig names (§2.3), and `kubevirt.namespace` names a namespace in that remote cluster. `secretRef.name` and `secretRef.key` are both required (CRD schema and validating webhook, §6.2). The Secret is read through the manager client from the VRouterTarget's own namespace; there is no way to name a Secret in another namespace.
 
-**Experimental.** Managing VMs in a remote KubeVirt cluster through `kubevirt.kubeconfig` is an experimental feature. The field and its behavior can change in a later release without a deprecation period. Known limit: [#73](https://github.com/tjjh89017/vrouter-operator/issues/73).
+**Experimental.** KubeVirt in the same cluster as the operator is the main supported setup. Managing VMs in a remote KubeVirt cluster through `kubevirt.kubeconfig` is an experimental feature. The field and its behavior, including the restart detection by `status.bootID` (§7.6), can change in a later release without a deprecation period. Known limits: a restart of a remote VM is detected only by the 60s poll, so a config applies again up to one poll interval after the guest agent answers, and a guest without `/bin/cat` or `/proc/sys/kernel/random/boot_id` gets no restart detection.
 
 **Kubeconfig rules.** The kubeconfig comes from a Secret that a namespace tenant controls, and the operator uses it inside its own pod. The provider therefore:
 
@@ -1543,7 +1593,7 @@ const (
 )
 ```
 
-QGA command templates: `CmdPing`, `CmdFileOpen`, `CmdFileWrite`, `CmdFileClose`, `CmdExecServiceSubState`, `CmdExecScript`, `CmdExecRemoveFile`, `CmdExecStatus`.
+QGA command templates: `CmdPing`, `CmdFileOpen`, `CmdFileWrite`, `CmdFileClose`, `CmdExecServiceSubState`, `CmdExecScript`, `CmdExecRemoveFile`, `CmdExecStatus`, `CmdExecBootID` (reads `BootIDPath` and `/proc/uptime`; `ParseBootID` parses its output).
 
 ### 9.12 VRouterParams Types
 

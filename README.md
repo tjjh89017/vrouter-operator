@@ -187,7 +187,9 @@ spec:
     hostname: "my-router"
 ```
 
-> **Experimental.** Managing VMs in a remote KubeVirt cluster through `kubevirt.kubeconfig` is an experimental feature. The field and its behavior can change in a later release without a deprecation period. Known limit: [#73](https://github.com/tjjh89017/vrouter-operator/issues/73).
+> **Experimental.** KubeVirt in the same cluster as the operator is the main supported setup. Managing VMs in a remote KubeVirt cluster through `kubevirt.kubeconfig` is an experimental feature: the field and its behavior, including the restart detection below, can change in a later release without a deprecation period.
+>
+> **Restart of a remote VM.** No VMI event reaches the operator from a remote cluster, so the `VRouterTarget` controller polls. On each 60-second poll of a running remote VM it reads the guest boot ID (`/proc/sys/kernel/random/boot_id`) with one guest call, and records it in `status.bootID`. When the ID changes, it sets `status.lastRebootTime`, and each `VRouterConfig` of the target is applied once again, unless it already applied in the new boot. This matters for `save: false`, where the router boots with its saved configuration. The delay is up to one poll interval after the guest agent answers again. The first boot ID that a target records (a new target, or the first poll after an upgrade) causes no apply. The in-cluster KubeVirt path does not read the boot ID, because it watches the VMIs. Not covered: a guest without `/bin/cat` or the boot ID file (detection stays off), and several restarts between two polls count as one.
 
 **KubeVirt in another cluster:** set `kubevirt.kubeconfig.secretRef` to a Secret in the VRouterTarget's namespace that holds a kubeconfig for the remote cluster. `kubevirt.namespace` then names a namespace in the remote cluster. The operator uses the kubeconfig's `current-context` and accepts inline credentials only (`token`, `client-certificate-data`, `client-key-data`, `certificate-authority-data`); `exec`, `auth-provider` and file-path fields are rejected. The remote identity needs `get` on `virtualmachineinstances`, `list` on `pods` and `get` plus `create` on `pods/exec` in the VM's namespace. Like the local cluster, the remote cluster must run Kubernetes 1.30 or later (see Prerequisites). See [docs/SPEC.md §9.6](docs/SPEC.md) and §8.
 
@@ -351,6 +353,8 @@ stringData:
 | Proxmox stop → start (hard restart) | Proxmox uptime resets → detected automatically |
 | Guest `reboot` command (soft reboot) | Detected via `checkGuestUptime: true` (default); reads `/proc/uptime` via QGA |
 
+For KubeVirt in a remote cluster (experimental), see the restart detection note in the KubeVirt section.
+
 When a reboot is detected, `VRouterTarget.status.lastRebootTime` is updated and the `VRouterConfig` controller forces a re-apply on the next reconcile.
 
 ### Check sync status
@@ -482,7 +486,8 @@ The `VRouterTarget` controller polls `IsVMRunning` every 60 seconds and updates 
 |-------|-------------|
 | `status.vmRunning` | Whether the VM was observed as running in the last poll |
 | `status.proxmoxNode` | Proxmox node hosting the VM (Proxmox provider only) |
-| `status.lastRebootTime` | Timestamp of last detected reboot (Proxmox provider only) |
+| `status.lastRebootTime` | Start of the last detected reboot (Proxmox, and KubeVirt in a remote cluster) |
+| `status.bootID` | Guest boot ID read at the last successful poll (KubeVirt in a remote cluster only; experimental) |
 
 When `vmRunning` changes from `false` to `true`, all referencing `VRouterConfig` resources are automatically re-enqueued for reconcile.
 
@@ -569,7 +574,7 @@ The KubeVirt provider auto-detects the guest flavor by reading `/etc/os-release`
 
 | Provider | Status | Notes |
 |----------|--------|-------|
-| KubeVirt | ✅ Supported | Same-cluster or remote KubeVirt (experimental; kubeconfig Secret, remote Kubernetes 1.30+); pod exec into virt-launcher pod |
+| KubeVirt | ✅ Supported | Same-cluster KubeVirt is the main supported setup. Remote KubeVirt is experimental and can change (kubeconfig Secret, remote Kubernetes 1.30+; restart detection by a 60s boot ID poll); pod exec into virt-launcher pod |
 | Proxmox VE | ✅ Supported | REST API + QGA; credentials via ProxmoxCluster |
 | vrouter-daemon (gRPC) | ✅ Supported | Standalone daemon; bare metal or any VM |
 
