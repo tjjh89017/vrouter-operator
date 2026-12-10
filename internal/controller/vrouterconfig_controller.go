@@ -332,7 +332,7 @@ func (r *VRouterConfigReconciler) dispatchOrPoll(ctx context.Context, cfg *vrout
 	}
 
 	// Step 3: phase is Pending or spec changed — render and apply.
-	return r.applyConfig(ctx, cfg, prov, rebootHandledTime(target, time.Now()))
+	return r.applyConfig(ctx, cfg, prov, rebootHandledTime(target, r.now()))
 }
 
 // confirmTargetFree runs just before a dispatch and decides the conflict rule
