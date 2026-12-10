@@ -242,7 +242,9 @@ func TestRemoteClientCache_StartSweeps(t *testing.T) {
 	go func() { done <- cache.Start(ctx) }()
 	defer func() {
 		cancel()
-		<-done
+		if err := <-done; err != nil {
+			t.Errorf("Start() = %v after cancel, want nil", err)
+		}
 	}()
 
 	deadline := time.Now().Add(5 * time.Second)
