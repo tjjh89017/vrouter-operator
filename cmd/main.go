@@ -211,6 +211,18 @@ func main() {
 	// one client set per remote KubeVirt kubeconfig Secret.
 	kubeVirtClients := provider.NewKubeVirtClientCache(mgr.GetScheme())
 
+	// A watch on a kind the cluster does not serve never syncs and stops the
+	// manager, so the local VMI watch depends on KubeVirt being installed.
+	localKubeVirt, err := controller.LocalKubeVirtServed(mgr.GetRESTMapper())
+	if err != nil {
+		setupLog.Error(err, "unable to check for the KubeVirt VirtualMachineInstance kind")
+		os.Exit(1)
+	}
+	if !localKubeVirt {
+		setupLog.Info("KubeVirt VirtualMachineInstance kind is not served by this cluster: " +
+			"the local VMI watch is off; restart the operator after KubeVirt is installed")
+	}
+
 	if err := (&controller.VRouterTemplateReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
@@ -230,6 +242,7 @@ func main() {
 		Scheme:          mgr.GetScheme(),
 		RestConfig:      mgr.GetConfig(),
 		KubeVirtClients: kubeVirtClients,
+		SkipVMIWatch:    !localKubeVirt,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "VRouterTarget")
 		os.Exit(1)
@@ -246,6 +259,7 @@ func main() {
 		Scheme:          mgr.GetScheme(),
 		RestConfig:      mgr.GetConfig(),
 		KubeVirtClients: kubeVirtClients,
+		SkipVMIWatch:    !localKubeVirt,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "VRouterConfig")
 		os.Exit(1)
