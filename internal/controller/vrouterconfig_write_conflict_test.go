@@ -404,7 +404,7 @@ func TestStaleDispatchWhileFirstRuns_KeepsFirstPID(t *testing.T) {
 
 // Another config's apply run holds the guest lock. Each dispatch of this
 // config exits busy, which is no failure: the config goes back to Pending,
-// and the RouterBusy condition keeps the time since when the router is busy
+// and the ApplyDeferred condition keeps the time since when the router is busy
 // across the retries. Once the other run ends, the apply loads and the
 // condition goes away.
 func TestBusyRouter_ShowsSinceAndRetriesUntilFree(t *testing.T) {
@@ -424,10 +424,10 @@ func TestBusyRouter_ShowsSinceAndRetriesUntilFree(t *testing.T) {
 		}
 		got := readC1(t, api)
 		applied := findAppliedCondition(got.Status.Conditions)
-		busy := meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionRouterBusy)
+		busy := meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionApplyDeferred)
 		if got.Status.Phase != vrouterv1.PhasePending || applied == nil || applied.Reason != reasonApplyBusy ||
 			busy == nil || busy.Status != metav1.ConditionTrue {
-			t.Fatalf("round %d: phase %q, Applied %+v, RouterBusy %+v; want Pending, ApplyBusy, True",
+			t.Fatalf("round %d: phase %q, Applied %+v, ApplyDeferred %+v; want Pending, ApplyBusy, True",
 				round+1, got.Status.Phase, applied, busy)
 		}
 		if !strings.Contains(got.Status.Message, "since "+busy.LastTransitionTime.UTC().Format(time.RFC3339)) {
@@ -456,8 +456,8 @@ func TestBusyRouter_ShowsSinceAndRetriesUntilFree(t *testing.T) {
 	}
 	got := readC1(t, api)
 	if got.Status.Phase != vrouterv1.PhaseApplied || prov.totalLoads() != 1 ||
-		meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionRouterBusy) != nil {
-		t.Fatalf("final = phase %q, %d loads, conditions %+v; want Applied, 1, no RouterBusy",
+		meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionApplyDeferred) != nil {
+		t.Fatalf("final = phase %q, %d loads, conditions %+v; want Applied, 1, no ApplyDeferred",
 			got.Status.Phase, prov.totalLoads(), got.Status.Conditions)
 	}
 }
@@ -526,8 +526,8 @@ func TestBusyRecord_DroppedWhenNewerCopyShowsNoExec(t *testing.T) {
 	}
 	got := readC1(t, api)
 	if got.Status.Phase != vrouterv1.PhaseApplied ||
-		meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionRouterBusy) != nil {
-		t.Fatalf("phase = %q, conditions %+v; want Applied and no RouterBusy (no busy result on a copy without the exec)",
+		meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionApplyDeferred) != nil {
+		t.Fatalf("phase = %q, conditions %+v; want Applied and no ApplyDeferred (no busy result on a copy without the exec)",
 			got.Status.Phase, got.Status.Conditions)
 	}
 }

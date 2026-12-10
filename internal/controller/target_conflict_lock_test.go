@@ -91,8 +91,8 @@ func TestTargetConflict_TieLoserDispatchesFirst_ActiveLoadsLast(t *testing.T) {
 	mustReconcileOnLock(t, r, api, "a", prov)
 	mustReconcileOnLock(t, r, api, "a", prov)
 	gotA := fetchConfig(t, api, "a")
-	if busy := meta.FindStatusCondition(gotA.Status.Conditions, vrouterv1.ConditionRouterBusy); busy == nil {
-		t.Fatalf("a while b runs: phase %q, message %q; want RouterBusy", gotA.Status.Phase, gotA.Status.Message)
+	if busy := meta.FindStatusCondition(gotA.Status.Conditions, vrouterv1.ConditionApplyDeferred); busy == nil {
+		t.Fatalf("a while b runs: phase %q, message %q; want ApplyDeferred", gotA.Status.Phase, gotA.Status.Message)
 	}
 	if prov.loadsOf(cfgA) != 0 {
 		t.Fatal("a loaded while the run of b held the router")
@@ -119,7 +119,7 @@ func TestTargetConflict_TieLoserDispatchesFirst_ActiveLoadsLast(t *testing.T) {
 }
 
 // A config in a busy retry that learns it is in conflict stops: the conflict
-// wins over the busy requeue, the RouterBusy condition goes, and no dispatch
+// wins over the busy requeue, the ApplyDeferred condition goes, and no dispatch
 // follows.
 func TestTargetConflict_BusyRetryEndsInConflict(t *testing.T) {
 	api, _ := newConflictFixture(t, conflictConfig("a", 0), conflictConfig("b", 0))
@@ -130,7 +130,7 @@ func TestTargetConflict_BusyRetryEndsInConflict(t *testing.T) {
 	mustReconcileOnLock(t, early, api, "b", prov) // dispatch, busy
 	mustReconcileOnLock(t, early, api, "b", prov) // poll: busy, Pending
 	gotB := fetchConfig(t, api, "b")
-	if meta.FindStatusCondition(gotB.Status.Conditions, vrouterv1.ConditionRouterBusy) == nil {
+	if meta.FindStatusCondition(gotB.Status.Conditions, vrouterv1.ConditionApplyDeferred) == nil {
 		t.Fatalf("setup: b phase %q, message %q; want a busy retry", gotB.Status.Phase, gotB.Status.Message)
 	}
 
@@ -142,8 +142,8 @@ func TestTargetConflict_BusyRetryEndsInConflict(t *testing.T) {
 	}
 	gotB = fetchConfig(t, api, "b")
 	expectTargetConflict(t, gotB, "a")
-	if meta.FindStatusCondition(gotB.Status.Conditions, vrouterv1.ConditionRouterBusy) != nil {
-		t.Fatal("b kept the RouterBusy condition in conflict")
+	if meta.FindStatusCondition(gotB.Status.Conditions, vrouterv1.ConditionApplyDeferred) != nil {
+		t.Fatal("b kept the ApplyDeferred condition in conflict")
 	}
 }
 

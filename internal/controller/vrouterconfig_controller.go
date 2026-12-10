@@ -416,7 +416,7 @@ func (r *VRouterConfigReconciler) stopOnTargetConflict(ctx context.Context, cfg 
 	if cfg.Status.Phase == vrouterv1.PhasePending && cfg.Status.ExecPID == 0 && cfg.Status.Message == msg &&
 		cond != nil && cond.Reason == vrouterv1.ReasonTargetConflict && cond.Message == msg &&
 		cond.ObservedGeneration == cfg.Generation &&
-		meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionRouterBusy) == nil {
+		meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionApplyDeferred) == nil {
 		return true, nil
 	}
 	logf.FromContext(ctx).Info("not applying: an older VRouterConfig uses the same target",
@@ -427,14 +427,14 @@ func (r *VRouterConfigReconciler) stopOnTargetConflict(ctx context.Context, cfg 
 		}
 	}
 	// A busy retry of cfg ends here too: the conflict wins, and the
-	// RouterBusy condition no longer applies to a config that is not
+	// ApplyDeferred condition no longer applies to a config that is not
 	// dispatched. Its count of unconfirmed dispatches ends with it.
 	r.unconfirmed.forget(cfg)
 	cfg.Status.Phase = vrouterv1.PhasePending
 	cfg.Status.ExecPID = 0
 	cfg.Status.ExecStartedTime = nil
 	cfg.Status.Message = msg
-	meta.RemoveStatusCondition(&cfg.Status.Conditions, vrouterv1.ConditionRouterBusy)
+	meta.RemoveStatusCondition(&cfg.Status.Conditions, vrouterv1.ConditionApplyDeferred)
 	meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
 		Type:               vrouterv1.ConditionApplied,
 		Status:             metav1.ConditionFalse,
@@ -598,7 +598,7 @@ func (r *VRouterConfigReconciler) onDelete(ctx context.Context, _ ctrl.Request, 
 // both timeout triggers converge on identical status/condition semantics.
 func (r *VRouterConfigReconciler) failApplyTimeout(ctx context.Context, cfg *vrouterv1.VRouterConfig, msg string) (ctrl.Result, error) {
 	r.unconfirmed.forget(cfg)
-	meta.RemoveStatusCondition(&cfg.Status.Conditions, vrouterv1.ConditionRouterBusy)
+	meta.RemoveStatusCondition(&cfg.Status.Conditions, vrouterv1.ConditionApplyDeferred)
 	cfg.Status.ExecPID = 0
 	cfg.Status.ExecStartedTime = nil
 	cfg.Status.Phase = vrouterv1.PhaseFailed
@@ -724,7 +724,7 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 func setExecResult(c *vrouterv1.VRouterConfig, status *providertypes.ExecStatus, marker string, markerFailed bool) {
 	c.Status.ExecPID = 0
 	c.Status.ExecStartedTime = nil
-	meta.RemoveStatusCondition(&c.Status.Conditions, vrouterv1.ConditionRouterBusy)
+	meta.RemoveStatusCondition(&c.Status.Conditions, vrouterv1.ConditionApplyDeferred)
 	// Stamp the condition with status.ObservedGeneration -- the generation
 	// this exec was dispatched for in applyConfig -- rather than the current
 	// Generation. If the spec changed while the script was running,
@@ -849,7 +849,7 @@ func (r *VRouterConfigReconciler) resetApplyBusy(ctx context.Context, cfg *vrout
 	// The status write queues the config again at once; the hold makes that
 	// reconcile wait instead of dispatching into the same busy router.
 	r.retryAfter(cfg, applyRetryInterval)
-	busy := meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionRouterBusy)
+	busy := meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionApplyDeferred)
 	logf.FromContext(ctx).Info("another apply run holds the router, dispatching again later",
 		"pid", pid, "busySince", busy.LastTransitionTime.UTC().Format(time.RFC3339), "retryAfter", applyRetryInterval)
 	return ctrl.Result{RequeueAfter: applyRetryInterval}, nil
@@ -860,17 +860,17 @@ func setApplyBusy(c *vrouterv1.VRouterConfig) {
 	c.Status.ExecPID = 0
 	c.Status.ExecStartedTime = nil
 	c.Status.Phase = vrouterv1.PhasePending
-	// The RouterBusy condition stays True from one busy dispatch to the next,
+	// The ApplyDeferred condition stays True from one busy dispatch to the next,
 	// so its lastTransitionTime shows since when the router is busy, and a
 	// hung apply run that holds the lock is visible.
 	meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
-		Type:               vrouterv1.ConditionRouterBusy,
+		Type:               vrouterv1.ConditionApplyDeferred,
 		Status:             metav1.ConditionTrue,
 		Reason:             reasonApplyBusy,
 		Message:            "another apply run holds the guest lock on the router",
 		ObservedGeneration: c.Status.ObservedGeneration,
 	})
-	since := meta.FindStatusCondition(c.Status.Conditions, vrouterv1.ConditionRouterBusy).LastTransitionTime
+	since := meta.FindStatusCondition(c.Status.Conditions, vrouterv1.ConditionApplyDeferred).LastTransitionTime
 	c.Status.Message = fmt.Sprintf("another apply run has held the router since %s; generation %d is dispatched again",
 		since.UTC().Format(time.RFC3339), c.Generation)
 	meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
@@ -889,10 +889,10 @@ const (
 	// reasonApplyTimeout is the Applied=False reason for an apply that did
 	// not finish within its time bound.
 	reasonApplyTimeout = "ApplyTimeout"
-	// reasonDaemonUnavailable is the Applied=False and RouterBusy reason while
+	// reasonDaemonUnavailable is the Applied=False and ApplyDeferred reason while
 	// the vrouter-daemon or its connection to the agent is not available.
 	reasonDaemonUnavailable = "DaemonUnavailable"
-	// reasonApplyUnconfirmed is the Applied=False and RouterBusy reason for an
+	// reasonApplyUnconfirmed is the Applied=False and ApplyDeferred reason for an
 	// apply whose outcome is unknown: the router may have applied it.
 	reasonApplyUnconfirmed = "ApplyUnconfirmed"
 )
@@ -921,7 +921,7 @@ func (r *VRouterConfigReconciler) failExecError(ctx context.Context, cfg *vroute
 	logf.FromContext(ctx).Info("apply failed, marking failed", "pid", cfg.Status.ExecPID, "reason", reason, "error", execErr.Error())
 	r.unconfirmed.forget(cfg)
 	return ctrl.Result{}, r.recordExecFact(ctx, cfg, "mark Failed on a final apply error", func(c *vrouterv1.VRouterConfig) {
-		meta.RemoveStatusCondition(&c.Status.Conditions, vrouterv1.ConditionRouterBusy)
+		meta.RemoveStatusCondition(&c.Status.Conditions, vrouterv1.ConditionApplyDeferred)
 		c.Status.ExecPID = 0
 		c.Status.ExecStartedTime = nil
 		c.Status.Phase = vrouterv1.PhaseFailed
@@ -953,7 +953,7 @@ func (r *VRouterConfigReconciler) retryUnconfirmed(ctx context.Context, cfg *vro
 // router because the vrouter-daemon or its connection was not available, or
 // its outcome is unconfirmed. Back to Pending, so the generation check
 // dispatches the current generation again after daemonRetryInterval. The
-// RouterBusy condition keeps the last error and, in its lastTransitionTime,
+// ApplyDeferred condition keeps the last error and, in its lastTransitionTime,
 // since when the dispatches fail, across the dispatches that follow.
 func (r *VRouterConfigReconciler) resetForRetry(ctx context.Context, cfg *vrouterv1.VRouterConfig,
 	reason string, execErr error) (ctrl.Result, error) {
@@ -970,13 +970,13 @@ func (r *VRouterConfigReconciler) resetForRetry(ctx context.Context, cfg *vroute
 		c.Status.ExecStartedTime = nil
 		c.Status.Phase = vrouterv1.PhasePending
 		meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
-			Type:               vrouterv1.ConditionRouterBusy,
+			Type:               vrouterv1.ConditionApplyDeferred,
 			Status:             metav1.ConditionTrue,
 			Reason:             reason,
 			Message:            cause,
 			ObservedGeneration: c.Status.ObservedGeneration,
 		})
-		since := meta.FindStatusCondition(c.Status.Conditions, vrouterv1.ConditionRouterBusy).LastTransitionTime
+		since := meta.FindStatusCondition(c.Status.Conditions, vrouterv1.ConditionApplyDeferred).LastTransitionTime
 		c.Status.Message = statusMessage(fmt.Sprintf("applies have failed since %s; generation %d is dispatched next; last error: %s",
 			since.UTC().Format(time.RFC3339), c.Generation, cause))
 		meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
@@ -1073,7 +1073,7 @@ func (r *VRouterConfigReconciler) failConfigTooLarge(ctx context.Context, cfg *v
 	targetRebootTime *metav1.Time, tooLarge error) (ctrl.Result, error) {
 	logf.FromContext(ctx).Info("apply script too large, marking failed", "reason", tooLarge.Error())
 	r.unconfirmed.forget(cfg)
-	meta.RemoveStatusCondition(&cfg.Status.Conditions, vrouterv1.ConditionRouterBusy)
+	meta.RemoveStatusCondition(&cfg.Status.Conditions, vrouterv1.ConditionApplyDeferred)
 	cfg.Status.ExecPID = 0
 	cfg.Status.ExecStartedTime = nil
 	cfg.Status.ObservedGeneration = cfg.Generation

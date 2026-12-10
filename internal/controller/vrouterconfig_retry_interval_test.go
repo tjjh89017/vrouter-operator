@@ -286,7 +286,7 @@ func busyRecorded(m *simManager) func() bool {
 	return func() bool {
 		got := readC1(m.t, m.api)
 		return got.Status.ExecPID == 0 && got.Status.Phase == vrouterv1.PhasePending &&
-			meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionRouterBusy) != nil
+			meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionApplyDeferred) != nil
 	}
 }
 
@@ -409,8 +409,8 @@ func TestBusyRouter_AppliesAtNextAllowedTimeOnceFree(t *testing.T) {
 	}
 	got := readC1(t, m.api)
 	if got.Status.Phase != vrouterv1.PhaseApplied || pve.runs() != 1 ||
-		meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionRouterBusy) != nil {
-		t.Fatalf("final = phase %q, %d loads, conditions %+v; want Applied, 1, no RouterBusy",
+		meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionApplyDeferred) != nil {
+		t.Fatalf("final = phase %q, %d loads, conditions %+v; want Applied, 1, no ApplyDeferred",
 			got.Status.Phase, pve.runs(), got.Status.Conditions)
 	}
 }

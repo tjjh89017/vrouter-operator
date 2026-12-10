@@ -68,7 +68,7 @@ type busyRouterGuest struct {
 	domain   string
 }
 
-// checkApplyRetriedWhileRouterBusy proves on the real router image that an
+// checkApplyRetriedWhileGuestLocked proves on the real router image that an
 // apply that finds the guest lock held exits busy, that the controller keeps
 // the config Pending and dispatches it again, and that the config is applied
 // without any user action once the lock is free.
@@ -77,7 +77,7 @@ type busyRouterGuest struct {
 // not depend on the timing of two apply runs. The spec uses one VRouterConfig
 // for the target and deletes it at the end, so the next spec finds the target
 // without a config.
-func checkApplyRetriedWhileRouterBusy(guest busyRouterGuest) {
+func checkApplyRetriedWhileGuestLocked(guest busyRouterGuest) {
 	const (
 		configName  = "vrouter-e2e-kubevirt-busy"
 		oldHostname = "vre2ebusyold"
@@ -132,7 +132,7 @@ func checkApplyRetriedWhileRouterBusy(guest busyRouterGuest) {
 		g.Expect(generation).To(BeNumerically(">", 1), "the update did not create a new generation")
 	}).Should(Succeed())
 
-	busySince := observeRouterBusy(guest, configName, generation, oldHostname, watch, holder)
+	busySince := observeApplyDeferred(guest, configName, generation, oldHostname, watch, holder)
 
 	By("waiting for the holder to end by itself, so that nothing but the controller retry applies the config")
 	Eventually(func(g Gomega) {
@@ -147,8 +147,8 @@ func checkApplyRetriedWhileRouterBusy(guest busyRouterGuest) {
 		g.Expect(cfg.Status.Phase).To(Equal(vrouterv1.PhaseApplied), "phase; %s", diag)
 		g.Expect(apimeta.IsStatusConditionTrue(cfg.Status.Conditions, vrouterv1.ConditionApplied)).
 			To(BeTrue(), "Applied condition; %s", diag)
-		g.Expect(apimeta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionRouterBusy)).
-			To(BeNil(), "the RouterBusy condition remains; %s", diag)
+		g.Expect(apimeta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionApplyDeferred)).
+			To(BeNil(), "the ApplyDeferred condition remains; %s", diag)
 	}, applyTimeout, 2*time.Second).Should(Succeed())
 	_, _ = fmt.Fprintf(GinkgoWriter, "applied generation %d after the router was busy since %s\n",
 		generation, busySince.UTC().Format(time.RFC3339))
@@ -172,14 +172,14 @@ func checkApplyRetriedWhileRouterBusy(guest busyRouterGuest) {
 	Expect(watch.sawFailed()).To(BeFalse(), "phase history: %s", watch.history())
 }
 
-// observeRouterBusy asserts the busy state of generation while the test holder
+// observeApplyDeferred asserts the busy state of generation while the test holder
 // keeps the lock, and returns the time since when the router is busy.
-func observeRouterBusy(guest busyRouterGuest, configName string, generation int64, oldHostname string,
+func observeApplyDeferred(guest busyRouterGuest, configName string, generation int64, oldHostname string,
 	watch *phaseWatch, holder *guestLockHolder) time.Time {
-	By("waiting for the dispatch to find the router busy: Applied=False/ApplyBusy and RouterBusy=True")
+	By("waiting for the dispatch to find the router busy: Applied=False/ApplyBusy and ApplyDeferred=True")
 	var first time.Time
 	Eventually(func(g Gomega) {
-		first = expectRouterBusy(g, guest.ns, configName, generation)
+		first = expectApplyDeferred(g, guest.ns, configName, generation)
 	}, 30*time.Second, busyPoll).Should(Succeed())
 	// The window starts before the first log read and ends after the second,
 	// so every counted log line falls inside it.
@@ -191,7 +191,7 @@ func observeRouterBusy(guest busyRouterGuest, configName string, generation int6
 		g.Expect(watch.sawFailed()).To(BeFalse(), "phase history: %s", watch.history())
 		g.Expect(guestHostname(g, guest)).To(Equal(oldHostname), "the guest applied the config while the lock was held")
 		cfg := readConfig(g, guest.ns, configName)
-		if busy := apimeta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionRouterBusy); busy != nil {
+		if busy := apimeta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionApplyDeferred); busy != nil {
 			g.Expect(busy.LastTransitionTime.Time).To(BeTemporally("==", first),
 				"the busy-since time moved; %s", configStatusText(cfg))
 		}
@@ -199,7 +199,7 @@ func observeRouterBusy(guest busyRouterGuest, configName string, generation int6
 
 	By("observing the busy state again, more than one retry later, with the same busy-since time")
 	Eventually(func(g Gomega) {
-		since := expectRouterBusy(g, guest.ns, configName, generation)
+		since := expectApplyDeferred(g, guest.ns, configName, generation)
 		g.Expect(since).To(BeTemporally("==", first), "the busy-since time moved")
 	}, 15*time.Second, busyPoll).Should(Succeed())
 	Expect(time.Since(firstAt)).To(BeNumerically(">=", busyObservationGap))
@@ -230,9 +230,9 @@ func observeRouterBusy(guest busyRouterGuest, configName string, generation int6
 	return first
 }
 
-// expectRouterBusy asserts one read of the config: generation was dispatched
-// and found the router busy. It returns the RouterBusy lastTransitionTime.
-func expectRouterBusy(g Gomega, ns, configName string, generation int64) time.Time {
+// expectApplyDeferred asserts one read of the config: generation was dispatched
+// and found the router busy. It returns the ApplyDeferred lastTransitionTime.
+func expectApplyDeferred(g Gomega, ns, configName string, generation int64) time.Time {
 	cfg := readConfig(g, ns, configName)
 	diag := configStatusText(cfg)
 	g.Expect(cfg.Status.Phase).NotTo(Equal(vrouterv1.PhaseFailed), "phase; %s", diag)
@@ -241,9 +241,9 @@ func expectRouterBusy(g Gomega, ns, configName string, generation int64) time.Ti
 	g.Expect(applied).NotTo(BeNil(), "no Applied condition; %s", diag)
 	g.Expect(applied.Status).To(BeEquivalentTo("False"), "Applied status; %s", diag)
 	g.Expect(applied.Reason).To(Equal("ApplyBusy"), "Applied reason; %s", diag)
-	busy := apimeta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionRouterBusy)
-	g.Expect(busy).NotTo(BeNil(), "no RouterBusy condition; %s", diag)
-	g.Expect(busy.Status).To(BeEquivalentTo("True"), "RouterBusy status; %s", diag)
+	busy := apimeta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionApplyDeferred)
+	g.Expect(busy).NotTo(BeNil(), "no ApplyDeferred condition; %s", diag)
+	g.Expect(busy.Status).To(BeEquivalentTo("True"), "ApplyDeferred status; %s", diag)
 	g.Expect(cfg.Status.Message).To(HavePrefix("another apply run has held the router since "), diag)
 	g.Expect(cfg.Status.ExecPID).To(BeZero(), "execPID of a busy result; %s", diag)
 	return busy.LastTransitionTime.Time
