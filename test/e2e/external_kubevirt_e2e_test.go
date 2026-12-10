@@ -75,6 +75,11 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 		remoteKubeconfig = os.Getenv("E2E_REMOTE_KUBECONFIG")
 		remoteServer = os.Getenv("E2E_REMOTE_API_SERVER")
 		if remoteKubeconfig == "" || remoteServer == "" {
+			// The k3d job exists only to run this suite, so a missing remote
+			// cluster there is a failure, not a skip that leaves CI green.
+			if e2eCluster == "k3d" {
+				Fail("E2E_CLUSTER=k3d requires E2E_REMOTE_KUBECONFIG and E2E_REMOTE_API_SERVER")
+			}
 			Skip("external KubeVirt e2e requires E2E_REMOTE_KUBECONFIG and E2E_REMOTE_API_SERVER")
 		}
 

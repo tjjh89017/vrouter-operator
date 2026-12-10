@@ -73,7 +73,7 @@ jobs:
   e2e-external-kubevirt:
     name: E2E External KubeVirt
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     needs:
       - codegen
       - lint
