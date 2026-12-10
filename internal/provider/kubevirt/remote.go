@@ -107,53 +107,83 @@ func (c *RemoteClientCache) build(data []byte) (Clients, error) {
 }
 
 // RESTConfigFromKubeconfig parses kubeconfig bytes and returns the rest.Config
-// of its current-context. It reads no files and no environment variables, and
-// rejects any credential source other than inline data (see validateKubeconfig).
+// of its current-context. It uses no loading rules, so it reads no kubeconfig
+// file and no KUBECONFIG or in-cluster settings. It builds the rest.Config from
+// a copy that holds only the current context, its cluster and its user, and
+// rejects any credential source other than inline data.
 func RESTConfigFromKubeconfig(data []byte) (*rest.Config, error) {
 	cfg, err := clientcmd.Load(data)
 	if err != nil {
 		return nil, fmt.Errorf("parse kubeconfig: %w", err)
 	}
-	if err := validateKubeconfig(cfg); err != nil {
+	minimal, err := currentContextOnly(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateKubeconfig(minimal); err != nil {
 		return nil, err
 	}
 	restCfg, err := clientcmd.NewNonInteractiveClientConfig(
-		*cfg, cfg.CurrentContext, &clientcmd.ConfigOverrides{}, nil,
+		*minimal, minimal.CurrentContext, &clientcmd.ConfigOverrides{}, nil,
 	).ClientConfig()
 	if err != nil {
 		return nil, fmt.Errorf("build rest config from kubeconfig: %w", err)
 	}
+	if err := assertInlineCredentials(restCfg); err != nil {
+		return nil, err
+	}
 	return restCfg, nil
 }
 
-// validateKubeconfig checks the cluster and user of the current-context. The
-// operator reads the kubeconfig from a tenant Secret, so a credential source
-// that runs a binary or reads a file inside the operator pod is rejected.
-func validateKubeconfig(cfg *clientcmdapi.Config) error {
-	if cfg.CurrentContext == "" {
-		return fmt.Errorf("kubeconfig has no current-context")
+// currentContextOnly returns a new Config that holds only the current
+// context, its cluster and its user. Each must be named and exist, so
+// clientcmd cannot merge in an entry with an empty name.
+func currentContextOnly(cfg *clientcmdapi.Config) (*clientcmdapi.Config, error) {
+	name := cfg.CurrentContext
+	if name == "" {
+		return nil, fmt.Errorf("kubeconfig has no current-context")
 	}
-	kctx, ok := cfg.Contexts[cfg.CurrentContext]
+	kctx, ok := cfg.Contexts[name]
 	if !ok || kctx == nil {
-		return fmt.Errorf("kubeconfig current-context %q not found in contexts", cfg.CurrentContext)
+		return nil, fmt.Errorf("kubeconfig current-context %q not found in contexts", name)
+	}
+	if kctx.Cluster == "" {
+		return nil, fmt.Errorf("kubeconfig context %q has no cluster", name)
 	}
 	cluster, ok := cfg.Clusters[kctx.Cluster]
 	if !ok || cluster == nil {
-		return fmt.Errorf("kubeconfig cluster %q of current-context not found", kctx.Cluster)
+		return nil, fmt.Errorf("kubeconfig cluster %q of context %q not found", kctx.Cluster, name)
 	}
+	if kctx.AuthInfo == "" {
+		return nil, fmt.Errorf("kubeconfig context %q has no user", name)
+	}
+	user, ok := cfg.AuthInfos[kctx.AuthInfo]
+	if !ok || user == nil {
+		return nil, fmt.Errorf("kubeconfig user %q of context %q not found", kctx.AuthInfo, name)
+	}
+
+	out := clientcmdapi.NewConfig()
+	out.CurrentContext = name
+	out.Contexts[name] = kctx.DeepCopy()
+	out.Clusters[kctx.Cluster] = cluster.DeepCopy()
+	out.AuthInfos[kctx.AuthInfo] = user.DeepCopy()
+	return out, nil
+}
+
+// validateKubeconfig checks the cluster and user of a Config built by
+// currentContextOnly. The operator reads the kubeconfig from a tenant Secret,
+// so a credential source that runs a binary or reads a file inside the
+// operator pod is rejected.
+func validateKubeconfig(cfg *clientcmdapi.Config) error {
+	kctx := cfg.Contexts[cfg.CurrentContext]
+	cluster := cfg.Clusters[kctx.Cluster]
 	if cluster.Server == "" {
 		return fmt.Errorf("kubeconfig cluster %q has no server", kctx.Cluster)
 	}
 	if cluster.CertificateAuthority != "" {
 		return rejected("clusters", kctx.Cluster, "certificate-authority", "use certificate-authority-data")
 	}
-	if kctx.AuthInfo == "" {
-		return nil
-	}
-	user, ok := cfg.AuthInfos[kctx.AuthInfo]
-	if !ok || user == nil {
-		return fmt.Errorf("kubeconfig user %q of current-context not found", kctx.AuthInfo)
-	}
+	user := cfg.AuthInfos[kctx.AuthInfo]
 	switch {
 	case user.Exec != nil:
 		return rejected("users", kctx.AuthInfo, "exec", "use inline credentials")
@@ -165,6 +195,26 @@ func validateKubeconfig(cfg *clientcmdapi.Config) error {
 		return rejected("users", kctx.AuthInfo, "client-certificate", "use client-certificate-data")
 	case user.ClientKey != "":
 		return rejected("users", kctx.AuthInfo, "client-key", "use client-key-data")
+	}
+	return nil
+}
+
+// assertInlineCredentials checks the built rest.Config, so a credential source
+// that validateKubeconfig missed still cannot reach the transport.
+func assertInlineCredentials(cfg *rest.Config) error {
+	switch {
+	case cfg.ExecProvider != nil:
+		return fmt.Errorf("built rest config has an exec provider")
+	case cfg.AuthProvider != nil:
+		return fmt.Errorf("built rest config has an auth provider")
+	case cfg.BearerTokenFile != "":
+		return fmt.Errorf("built rest config has a bearer token file")
+	case cfg.CertFile != "":
+		return fmt.Errorf("built rest config has a client certificate file")
+	case cfg.KeyFile != "":
+		return fmt.Errorf("built rest config has a client key file")
+	case cfg.CAFile != "":
+		return fmt.Errorf("built rest config has a certificate authority file")
 	}
 	return nil
 }
