@@ -43,5 +43,27 @@ const (
 // VyOSService is the systemd service that must be active before config can be applied.
 const VyOSService = "vyos-router.service"
 
-// ScriptPath is the fixed path where the apply script is written on the router.
-const ScriptPath = "/tmp/vrouter-apply.sh"
+// CmdExecRemoveFile removes one guest file with rm, without capturing output.
+const CmdExecRemoveFile = `{"execute":"guest-exec","arguments":{"path":"/bin/rm","arg":["-f","--",%q]}}`
+
+// Apply script files on the router. Each dispatch writes its own file,
+// ScriptDir/ScriptPrefix<random hex>.sh, and the script removes it when it starts.
+//
+// guest-file-open creates a file with mode 0666 whatever the umask, so only
+// the directory keeps other local users from reading the configuration in the
+// file or changing the script before it runs. /root is owned by root with
+// mode 0700; /tmp and /run let every user reach the file.
+const (
+	ScriptDir    = "/root"
+	ScriptPrefix = "vrouter-apply-"
+	ScriptSuffix = ".sh"
+)
+
+// LegacyScriptPath is the fixed file that releases before per-dispatch names
+// wrote. The stale-file sweep of the apply script removes it.
+const LegacyScriptPath = "/tmp/vrouter-apply.sh"
+
+// StaleScriptMinutes is the age after which the apply script removes a script
+// file that no run removed. A provider starts its script within seconds of the
+// write, so a file this old belongs to a dispatch that never started.
+const StaleScriptMinutes = 60

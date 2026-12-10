@@ -98,8 +98,8 @@ func TestExecScript_TooLargeMakesNoGuestCall(t *testing.T) {
 	}
 }
 
-// should close the guest file handle when the write fails, so a failed
-// apply does not leak a QGA handle.
+// should close the guest file handle and remove the file when the write
+// fails, so a failed apply leaks neither a QGA handle nor a script file.
 func TestExecScript_ClosesHandleWhenWriteFails(t *testing.T) {
 	f := &fakeQGA{reply: func(execute string) string {
 		if execute == "guest-file-write" {
@@ -111,7 +111,7 @@ func TestExecScript_ClosesHandleWhenWriteFails(t *testing.T) {
 	if _, err := p.ExecScript(t.Context(), "set system host-name r1", "", true); err == nil {
 		t.Fatal("ExecScript returned nil error, want the write error")
 	}
-	want := []string{"guest-file-open", "guest-file-write", "guest-file-close"}
+	want := []string{"guest-file-open", "guest-file-write", "guest-file-close", "guest-exec"}
 	if got := f.executed(); !slices.Equal(got, want) {
 		t.Fatalf("guest calls = %v, want %v", got, want)
 	}

@@ -21,6 +21,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"path"
 	"strings"
 	"text/template"
 )
@@ -34,10 +35,18 @@ const heredocDelimiterPrefix = "VROUTER_CONFIG_EOF_"
 // while trying to find a delimiter that does not collide with the config.
 const heredocDelimiterAttempts = 8
 
+// applyScriptTmpl renders the apply script. After the sg re-run, the script
+// removes its own file: the shell reads the script through the descriptor it
+// opened, so the run goes on, and the configuration in the file leaves the
+// disk even if the run is killed later. It then removes script files of
+// dispatches that never started, and the legacy fixed file, once they are
+// StaleScriptMinutes old.
 var applyScriptTmpl = template.Must(template.New("apply").Parse(`#!/bin/vbash
 if [ "$(id -g -n)" != 'vyattacfg' ] ; then
     exec sg vyattacfg -c "/bin/vbash $(readlink -f $0) $@"
 fi
+rm -f -- "$0"
+find '{{ .ScriptDir }}' '{{ .LegacyDir }}' -maxdepth 1 -type f \( -path '{{ .ScriptGlob }}' -o -path '{{ .LegacyPath }}' \) -mmin +{{ .StaleMinutes }} -delete 2>/dev/null
 source /opt/vyatta/etc/functions/script-template
 configure
 
@@ -66,6 +75,36 @@ type scriptData struct {
 	Commands  string
 	Save      bool
 	Delimiter string
+	scriptFiles
+}
+
+// scriptFiles names the guest files that the script removes when it starts.
+type scriptFiles struct {
+	ScriptDir    string
+	ScriptGlob   string
+	LegacyDir    string
+	LegacyPath   string
+	StaleMinutes int
+}
+
+// guestScriptFiles are the script files on the router.
+var guestScriptFiles = scriptFiles{
+	ScriptDir:    ScriptDir,
+	ScriptGlob:   path.Join(ScriptDir, ScriptPrefix+"*"+ScriptSuffix),
+	LegacyDir:    path.Dir(LegacyScriptPath),
+	LegacyPath:   LegacyScriptPath,
+	StaleMinutes: StaleScriptMinutes,
+}
+
+// NewScriptPath returns a new guest path for the apply script of one dispatch.
+// The random part keeps two dispatches, of one config or of two configs on one
+// router, from writing or running the same file.
+func NewScriptPath() (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("generating script file name: %w", err)
+	}
+	return path.Join(ScriptDir, ScriptPrefix+hex.EncodeToString(buf)+ScriptSuffix), nil
 }
 
 // heredocDelimiter returns a random, unpredictable delimiter that is guaranteed
@@ -98,6 +137,10 @@ func heredocDelimiter(config string) (string, error) {
 
 // RenderScript renders a vbash apply script for the given VyOS config params.
 func RenderScript(config, commands string, save bool) ([]byte, error) {
+	return renderScript(config, commands, save, guestScriptFiles)
+}
+
+func renderScript(config, commands string, save bool, files scriptFiles) ([]byte, error) {
 	delimiter, err := heredocDelimiter(config)
 	if err != nil {
 		return nil, err
@@ -105,10 +148,11 @@ func RenderScript(config, commands string, save bool) ([]byte, error) {
 
 	var buf bytes.Buffer
 	if err := applyScriptTmpl.Execute(&buf, scriptData{
-		Config:    config,
-		Commands:  commands,
-		Save:      save,
-		Delimiter: delimiter,
+		Config:      config,
+		Commands:    commands,
+		Save:        save,
+		Delimiter:   delimiter,
+		scriptFiles: files,
 	}); err != nil {
 		return nil, err
 	}
