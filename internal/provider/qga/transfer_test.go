@@ -326,6 +326,24 @@ func TestGuestExec_RoundTrip(t *testing.T) {
 	}
 }
 
+// should say that the transfer ended and keep the cause, also when the
+// transport reported the end only as an I/O timeout, and keep an error of a
+// transfer that did not end as it is.
+func TestTransferError_NamesTheEnd(t *testing.T) {
+	ioTimeout := errors.New("read tcp: i/o timeout")
+	if err := TransferError(t.Context(), ioTimeout); err != ioTimeout { //nolint:errorlint // same value expected
+		t.Fatalf("TransferError of a live transfer = %v, want the error as it is", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Nanosecond)
+	defer cancel()
+	<-ctx.Done()
+	err := TransferError(ctx, ioTimeout)
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ioTimeout) ||
+		!strings.Contains(err.Error(), "apply transfer ended") {
+		t.Fatalf("TransferError = %v, want the end of the transfer and the I/O error", err)
+	}
+}
+
 // should give the removal after a failed transfer a context that does not
 // end with the context of the transfer, and that ends after CleanupTimeout.
 func TestCleanupContext_OutlivesCallerAndEnds(t *testing.T) {

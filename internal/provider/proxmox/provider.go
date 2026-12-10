@@ -304,7 +304,7 @@ func (p *Provider) ExecScript(ctx context.Context, config, commands string, save
 
 	node, err := p.resolveNode(tctx)
 	if err != nil {
-		return 0, err
+		return 0, qga.TransferError(tctx, err)
 	}
 	chunks := tr.Chunks(partBytes)
 	parts := make([]string, 0, len(chunks))
@@ -312,13 +312,13 @@ func (p *Provider) ExecScript(ctx context.Context, config, commands string, save
 		parts = append(parts, tr.PartPath(i))
 		if err := p.agentFileWrite(tctx, node, parts[i], chunk); err != nil {
 			p.removeFiles(ctx, node, tr.CleanupArgs(parts))
-			return 0, fmt.Errorf("agent/file-write part %d of %d: %w", i+1, len(chunks), err)
+			return 0, qga.TransferError(tctx, fmt.Errorf("agent/file-write part %d of %d: %w", i+1, len(chunks), err))
 		}
 	}
 	pid, err := p.agentExec(tctx, node, tr.StartArgs(parts))
 	if err != nil {
 		p.removeFiles(ctx, node, tr.CleanupArgs(parts))
-		return 0, err
+		return 0, qga.TransferError(tctx, err)
 	}
 	return pid, nil
 }
