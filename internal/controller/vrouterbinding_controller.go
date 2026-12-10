@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -464,22 +465,83 @@ func (r *VRouterBindingReconciler) stampRolloutFrontier(ctx context.Context, bin
 // any other write, gated by gateRemaining exactly as usual -- if it happens
 // to be the current frontier, gateRemaining's "first mismatch IS the
 // frontier itself" case lets it through immediately.
-func (r *VRouterBindingReconciler) firstHaltingFailedConfig(ctx context.Context, binding *vrouterv1.VRouterBinding, desired []desiredConfig) (*vrouterv1.VRouterConfig, error) {
+//
+// A config in conflict with an older config of the same target halts the
+// walk in the same way: it is never applied, so waiting for it is useless.
+// The returned message says why the walk halts.
+func (r *VRouterBindingReconciler) firstHaltingFailedConfig(ctx context.Context, binding *vrouterv1.VRouterBinding, desired []desiredConfig) (*vrouterv1.VRouterConfig, string, error) {
+	configs, err := listAllConfigs(ctx, r.Client)
+	if err != nil {
+		return nil, "", err
+	}
 	for _, d := range desired {
 		existing, err := r.getExistingConfig(ctx, binding, d.Name)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
-		if existing == nil || existing.Status.Phase != vrouterv1.PhaseFailed {
+		if existing == nil {
 			continue
 		}
 		if !equality.Semantic.DeepEqual(existing.Spec, d.Spec) {
-			// Spec changed for this Failed config: resume path, not a halt.
+			// Spec changed for this config: resume path, not a halt.
 			continue
 		}
-		return existing, nil
+		if existing.Status.Phase == vrouterv1.PhaseFailed {
+			return existing, fmt.Sprintf("VRouterConfig %q is Failed", existing.Name), nil
+		}
+		if active := activeConfigOtherThan(existing, configs); active != nil {
+			return existing, fmt.Sprintf("VRouterConfig %q is not applied: %s", existing.Name,
+				targetConflictMessage(existing, active)), nil
+		}
 	}
-	return nil, nil
+	return nil, "", nil
+}
+
+// firstTargetConflict returns a message for the first desired config that is
+// in conflict with an older VRouterConfig of the same target, or "" when there
+// is none. It reads the cache; a config that is not in the cache yet is
+// skipped, and its create event queues the binding again.
+func (r *VRouterBindingReconciler) firstTargetConflict(ctx context.Context, binding *vrouterv1.VRouterBinding, desired []desiredConfig) (string, error) {
+	configs, err := listAllConfigs(ctx, r.Client)
+	if err != nil {
+		return "", err
+	}
+	for _, d := range desired {
+		for i := range configs {
+			own := &configs[i]
+			if own.Namespace != binding.Namespace || own.Name != d.Name {
+				continue
+			}
+			if active := activeConfigOtherThan(own, configs); active != nil {
+				return fmt.Sprintf("VRouterConfig %q is not applied: %s", own.Name,
+					targetConflictMessage(own, active)), nil
+			}
+		}
+	}
+	return "", nil
+}
+
+// setReadyUnlessConflict sets Ready=True with message, or Ready=False with
+// reason TargetConflict when one of the binding's configs is in conflict. The
+// conflict report is an update of the binding as read in this reconcile; when
+// the binding changed since, the update fails with a conflict.
+func (r *VRouterBindingReconciler) setReadyUnlessConflict(ctx context.Context, binding *vrouterv1.VRouterBinding,
+	desired []desiredConfig, message string) error {
+	conflict, err := r.firstTargetConflict(ctx, binding, desired)
+	if err != nil {
+		return err
+	}
+	if conflict == "" {
+		return r.setReadyCondition(ctx, binding, metav1.ConditionTrue, "ReconcileSucceeded", message)
+	}
+	meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{
+		Type:               vrouterv1.ConditionReady,
+		Status:             metav1.ConditionFalse,
+		Reason:             vrouterv1.ReasonTargetConflict,
+		Message:            conflict,
+		ObservedGeneration: binding.Generation,
+	})
+	return r.updateBindingStatus(ctx, binding, "record target conflict")
 }
 
 // firstNotAppliedConfig scans desired in targetRefs order and returns the
@@ -526,7 +588,7 @@ func (r *VRouterBindingReconciler) runRollout(ctx context.Context, binding *vrou
 	// ignores Failed by definition -- a failed target does not stop that mode's
 	// rollout, so this check is skipped entirely there.
 	if mode == vrouterv1.RolloutModeWaitForApplied {
-		failed, err := r.firstHaltingFailedConfig(ctx, binding, desired)
+		failed, message, err := r.firstHaltingFailedConfig(ctx, binding, desired)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -535,7 +597,6 @@ func (r *VRouterBindingReconciler) runRollout(ctx context.Context, binding *vrou
 			// Requeue at pollInterval purely to observe recovery -- config-level
 			// Failed has no auto-retry, so this never re-dispatches the failed
 			// apply itself.
-			message := fmt.Sprintf("VRouterConfig %q is Failed", failed.Name)
 			// Patch error ignored: the scheduled RequeueAfter below re-attempts
 			// this same Ready write on the next poll regardless.
 			_ = r.setReadyCondition(ctx, binding, metav1.ConditionFalse, ReasonRolloutHalted, message)
@@ -613,10 +674,7 @@ func (r *VRouterBindingReconciler) runRollout(ctx context.Context, binding *vrou
 	}
 
 	// Terminal path with no other scheduled requeue: same rationale as above.
-	if err := r.setReadyCondition(ctx, binding, metav1.ConditionTrue, "ReconcileSucceeded", "All VRouterConfigs reconciled successfully."); err != nil {
-		return ctrl.Result{}, err
-	}
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, r.setReadyUnlessConflict(ctx, binding, desired, "All VRouterConfigs reconciled successfully.")
 }
 
 func (r *VRouterBindingReconciler) onChange(ctx context.Context, _ ctrl.Request, binding *vrouterv1.VRouterBinding) (ctrl.Result, error) {
@@ -655,10 +713,7 @@ func (r *VRouterBindingReconciler) onChange(ctx context.Context, _ ctrl.Request,
 	// everything in one pass, same as the rollout walk's completion above):
 	// propagate a failed patch instead of reporting success with the write
 	// lost.
-	if err := r.setReadyCondition(ctx, binding, metav1.ConditionTrue, "ReconcileSucceeded", "All VRouterConfigs reconciled successfully."); err != nil {
-		return ctrl.Result{}, err
-	}
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, r.setReadyUnlessConflict(ctx, binding, desired, "All VRouterConfigs reconciled successfully.")
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -671,6 +726,11 @@ func (r *VRouterBindingReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&vrouterv1.VRouterTarget{}, handler.EnqueueRequestsFromMapFunc(r.bindingsForTarget)).
 		// Re-reconcile bindings when a VRouterParams they reference changes.
 		Watches(&vrouterv1.VRouterParams{}, handler.EnqueueRequestsFromMapFunc(r.bindingsForParams)).
+		// Re-reconcile the bindings whose configs share a target with a
+		// config that was created, deleted or retargeted, so that their
+		// Ready condition reports a target conflict, or its end.
+		Watches(&vrouterv1.VRouterConfig{}, handler.EnqueueRequestsFromMapFunc(r.bindingsOnSameTarget),
+			builder.WithPredicates(targetUseChanged)).
 		Named("vrouterbinding").
 		Complete(r)
 }
@@ -710,6 +770,46 @@ func (r *VRouterBindingReconciler) bindingsForTarget(ctx context.Context, obj cl
 				reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
 				break
 			}
+		}
+	}
+	return reqs
+}
+
+// updateBindingStatus writes the status of binding, as read in this
+// reconcile, with Update, so that a write decided from a stale copy fails
+// with a conflict. A conflict is logged with the object and the rejected
+// write, and returned, so that the manager queues the binding again.
+func (r *VRouterBindingReconciler) updateBindingStatus(ctx context.Context, binding *vrouterv1.VRouterBinding, write string) error {
+	err := r.Status().Update(ctx, binding)
+	if err == nil {
+		return nil
+	}
+	if apierrors.IsConflict(err) {
+		logf.FromContext(ctx).Info("write rejected because the VRouterBinding changed since it was read; reconcile queued again",
+			"kind", "VRouterBinding", "object", client.ObjectKeyFromObject(binding).String(), "write", write)
+	}
+	return fmt.Errorf("%s on VRouterBinding %s: %w", write, client.ObjectKeyFromObject(binding), err)
+}
+
+// bindingsOnSameTarget returns reconcile requests for the bindings that own
+// obj or another VRouterConfig of the same target.
+func (r *VRouterBindingReconciler) bindingsOnSameTarget(ctx context.Context, obj client.Object) []reconcile.Request {
+	cfg, ok := obj.(*vrouterv1.VRouterConfig)
+	if !ok {
+		return nil
+	}
+	configs := append(configsSharingTarget(ctx, r.Client, obj), *cfg)
+	seen := map[client.ObjectKey]bool{}
+	var reqs []reconcile.Request
+	for i := range configs {
+		owner := metav1.GetControllerOf(&configs[i])
+		if owner == nil || owner.Kind != "VRouterBinding" {
+			continue
+		}
+		key := client.ObjectKey{Namespace: configs[i].Namespace, Name: owner.Name}
+		if !seen[key] {
+			seen[key] = true
+			reqs = append(reqs, reconcile.Request{NamespacedName: key})
 		}
 	}
 	return reqs
