@@ -61,8 +61,8 @@ const heredocDelimiterAttempts = 8
 // The re-run removes its own file first: the shell reads the script through
 // the descriptor it opened, so the run goes on, and the configuration in the
 // file leaves the disk even if the run is killed later. It then removes script
-// files of dispatches that never started, and the legacy fixed file, once
-// they are StaleScriptMinutes old.
+// files and part files of dispatches that never started, and the legacy fixed
+// file, once they are StaleScriptMinutes old.
 var applyScriptTmpl = template.Must(template.New("apply").Parse(`#!/bin/vbash
 if [ "$(id -g -n)" != 'vyattacfg' ] ; then
     (umask 077 && : >> '{{ .LockPath }}')
@@ -76,7 +76,7 @@ if [ "$(id -g -n)" != 'vyattacfg' ] ; then
     exit $rc
 fi
 rm -f -- "$0"
-find '{{ .ScriptDir }}' '{{ .LegacyDir }}' -maxdepth 1 -type f \( -path '{{ .ScriptGlob }}' -o -path '{{ .LegacyPath }}' \) -mmin +{{ .StaleMinutes }} -delete 2>/dev/null
+find '{{ .ScriptDir }}' '{{ .LegacyDir }}' -maxdepth 1 -type f \( -path '{{ .ScriptGlob }}' -o -path '{{ .PartGlob }}' -o -path '{{ .LegacyPath }}' \) -mmin +{{ .StaleMinutes }} -delete 2>/dev/null
 source /opt/vyatta/etc/functions/script-template
 configure
 
@@ -115,6 +115,7 @@ type scriptFiles struct {
 	BusyExitCode int
 	ScriptDir    string
 	ScriptGlob   string
+	PartGlob     string
 	LegacyDir    string
 	LegacyPath   string
 	StaleMinutes int
@@ -126,6 +127,7 @@ var guestScriptFiles = scriptFiles{
 	BusyExitCode: providertypes.ApplyBusyExitCode,
 	ScriptDir:    ScriptDir,
 	ScriptGlob:   path.Join(ScriptDir, ScriptPrefix+"*"+ScriptSuffix),
+	PartGlob:     path.Join(ScriptDir, ScriptPrefix+"*"+PartSuffix),
 	LegacyDir:    path.Dir(LegacyScriptPath),
 	LegacyPath:   LegacyScriptPath,
 	StaleMinutes: StaleScriptMinutes,

@@ -1,0 +1,173 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package qga
+
+import (
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
+)
+
+// A provider sends the apply script to the router as a transfer: the script
+// is gzip-compressed and written in one or more part files next to the script
+// file. One guest command, StartArgs, then rebuilds the script from the parts,
+// checks its sha256 and runs it. A guest agent call carries a bounded amount
+// of data, so a large script needs several calls; the check makes sure that a
+// script the calls did not deliver whole never runs.
+
+// MaxScriptBytes is the largest rendered apply script that the providers
+// which write the script through the guest agent accept. The transfer itself
+// carries more, but the router must commit the configuration within the
+// apply timeout of 5 minutes, and its commit time grows faster than the
+// size: on a 2-vCPU KVM guest a configuration of 200 KB of firewall network
+// groups or rules took 150 to 160 seconds, and one of 500 KB took 300 to 350
+// seconds.
+const MaxScriptBytes = 256 << 10
+
+// PartSuffix ends the name of a part file of a transfer. The stale-file sweep
+// of the apply script removes part files that no start removed.
+const PartSuffix = ".part"
+
+// ScriptMismatchExitCode is the exit code of a start whose rebuilt script
+// does not match the sha256 of the script the operator sent. The start
+// removes the script and runs nothing. Neither the shell nor the router's
+// configuration commands exit with it.
+const ScriptMismatchExitCode = 97
+
+// ScriptMismatchMessage is the text that such a start writes to stderr.
+const ScriptMismatchMessage = "the apply script rebuilt in the guest does not match the sha256 of the script " +
+	"the operator sent; it was removed and did not run"
+
+// vbashPath is the shell that runs the apply script on the router.
+const vbashPath = "/bin/vbash"
+
+// startShell returns the fixed shell program that StartArgs runs. Its
+// arguments are the script path, the sha256 of the script and the part paths
+// in order. It joins and decompresses the parts into the script file, removes
+// the parts, and runs the script with vbash only when the sha256 matches;
+// otherwise it removes the script and exits with ScriptMismatchExitCode. exec
+// keeps the process ID that the provider polls, so its exit status is the
+// exit status of the apply script. The program has no data from the
+// configuration in it.
+func startShell(vbash string) string {
+	return `f=$1; sum=$2; shift 2
+cat -- "$@" | gzip -dc > "$f"
+rm -f -- "$@"
+if ! printf '%s  %s\n' "$sum" "$f" | sha256sum -c --status; then
+  rm -f -- "$f"
+  echo '` + ScriptMismatchMessage + `' >&2
+  exit ` + fmt.Sprint(ScriptMismatchExitCode) + `
+fi
+exec ` + vbash + ` "$f"
+`
+}
+
+// Transfer is the apply script of one dispatch, prepared for the guest.
+type Transfer struct {
+	// ScriptPath is the guest file that the start rebuilds and runs.
+	ScriptPath string
+	// Sum is the hex sha256 of the script.
+	Sum string
+	// Data is the gzip-compressed script, the content of the part files.
+	Data []byte
+}
+
+// NewTransfer prepares script for a new script file of its own. It returns
+// a *ScriptTooLargeError for provider when the script passes MaxScriptBytes,
+// before any guest call.
+func NewTransfer(provider string, script []byte) (*Transfer, error) {
+	if len(script) > MaxScriptBytes {
+		return nil, &providertypes.ScriptTooLargeError{
+			Provider: provider,
+			Payload:  "rendered apply script",
+			Reason:   "size limit of an apply script that the guest agent transfers",
+			Size:     len(script),
+			Limit:    MaxScriptBytes,
+			Unit:     "bytes",
+		}
+	}
+	scriptPath, err := NewScriptPath()
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := zw.Write(script); err != nil {
+		return nil, fmt.Errorf("compress apply script: %w", err)
+	}
+	if err := zw.Close(); err != nil {
+		return nil, fmt.Errorf("compress apply script: %w", err)
+	}
+	sum := sha256.Sum256(script)
+	return &Transfer{ScriptPath: scriptPath, Sum: hex.EncodeToString(sum[:]), Data: buf.Bytes()}, nil
+}
+
+// PartPath returns the guest path of part i. Part names sort in part order.
+func (t *Transfer) PartPath(i int) string {
+	return strings.TrimSuffix(t.ScriptPath, ScriptSuffix) + fmt.Sprintf(".%04d", i) + PartSuffix
+}
+
+// Chunks splits Data into pieces of at most size bytes, in order.
+func (t *Transfer) Chunks(size int) [][]byte {
+	chunks := make([][]byte, 0, (len(t.Data)+size-1)/size)
+	for off := 0; off < len(t.Data); off += size {
+		chunks = append(chunks, t.Data[off:min(off+size, len(t.Data))])
+	}
+	return chunks
+}
+
+// StartArgs returns the guest command, program and arguments, that rebuilds
+// the script from the parts, checks it and runs it.
+func (t *Transfer) StartArgs(parts []string) []string {
+	return append([]string{"/bin/sh", "-c", startShell(vbashPath), "sh", t.ScriptPath, t.Sum}, parts...)
+}
+
+// CleanupArgs returns the guest command that removes the script file and the
+// parts of a dispatch that will not start.
+func (t *Transfer) CleanupArgs(parts []string) []string {
+	return append([]string{"/bin/rm", "-f", "--", t.ScriptPath}, parts...)
+}
+
+// GuestExec returns the QGA guest-exec command that runs argv[0] with the
+// other elements as arguments.
+func GuestExec(argv []string, captureOutput bool) string {
+	cmd := struct {
+		Execute   string `json:"execute"`
+		Arguments struct {
+			Path          string   `json:"path"`
+			Arg           []string `json:"arg"`
+			CaptureOutput bool     `json:"capture-output"`
+		} `json:"arguments"`
+	}{Execute: "guest-exec"}
+	cmd.Arguments.Path = argv[0]
+	cmd.Arguments.Arg = argv[1:]
+	cmd.Arguments.CaptureOutput = captureOutput
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(cmd) // a struct of strings and a bool always encodes
+	return strings.TrimSuffix(b.String(), "\n")
+}

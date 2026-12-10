@@ -71,9 +71,9 @@ FAKE_GROUP=vyattacfg exec bash ${3#/bin/vbash }
 `
 
 // should run the whole script after it removes its own file, also through the
-// sg re-run that opens the file by path; and should remove stale script files
-// and the legacy fixed file, but leave fresh files of other dispatches and
-// unrelated files alone.
+// sg re-run that opens the file by path; and should remove stale script files,
+// stale part files and the legacy fixed file, but leave fresh files of other
+// dispatches and unrelated files alone.
 func TestRenderScript_FrameRemovesOwnAndStaleFiles(t *testing.T) {
 	requireTools(t, "bash")
 	root := t.TempDir()
@@ -109,6 +109,7 @@ func TestRenderScript_FrameRemovesOwnAndStaleFiles(t *testing.T) {
 		BusyExitCode: 75,
 		ScriptDir:    scriptDir,
 		ScriptGlob:   filepath.Join(scriptDir, ScriptPrefix+"*"+ScriptSuffix),
+		PartGlob:     filepath.Join(scriptDir, ScriptPrefix+"*"+PartSuffix),
 		LegacyDir:    legacyDir,
 		LegacyPath:   legacy,
 		StaleMinutes: 60,
@@ -124,6 +125,8 @@ func TestRenderScript_FrameRemovesOwnAndStaleFiles(t *testing.T) {
 	own := writeFile(filepath.Join(scriptDir, ScriptPrefix+"own"+ScriptSuffix), string(script), 0o600, 0)
 	stale := writeFile(filepath.Join(scriptDir, ScriptPrefix+"stale"+ScriptSuffix), "", 0o600, 2*time.Hour)
 	fresh := writeFile(filepath.Join(scriptDir, ScriptPrefix+"fresh"+ScriptSuffix), "", 0o600, 30*time.Minute)
+	stalePart := writeFile(filepath.Join(scriptDir, ScriptPrefix+"stale.0000"+PartSuffix), "", 0o600, 2*time.Hour)
+	freshPart := writeFile(filepath.Join(scriptDir, ScriptPrefix+"fresh.0000"+PartSuffix), "", 0o600, 30*time.Minute)
 	unrelated := writeFile(filepath.Join(scriptDir, "other.sh"), "", 0o600, 2*time.Hour)
 	writeFile(legacy, "", 0o600, 2*time.Hour)
 	unrelatedTmp := writeFile(filepath.Join(legacyDir, "vrouter-apply-x.sh"), "", 0o600, 2*time.Hour)
@@ -152,12 +155,12 @@ func TestRenderScript_FrameRemovesOwnAndStaleFiles(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(out, "saved")); err != nil {
 		t.Errorf("save did not run: %v", err)
 	}
-	for _, p := range []string{own, stale, legacy} {
+	for _, p := range []string{own, stale, stalePart, legacy} {
 		if _, err := os.Lstat(p); !os.IsNotExist(err) {
 			t.Errorf("%s still exists (err %v), want it removed", p, err)
 		}
 	}
-	for _, p := range []string{fresh, unrelated, unrelatedTmp} {
+	for _, p := range []string{fresh, freshPart, unrelated, unrelatedTmp} {
 		if _, err := os.Lstat(p); err != nil {
 			t.Errorf("%s was removed (err %v), want it kept", p, err)
 		}
