@@ -18,8 +18,11 @@ package kubevirt
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -337,5 +340,71 @@ func TestAssertInlineCredentials(t *testing.T) {
 	}
 	if err := assertInlineCredentials(&rest.Config{BearerToken: "abc"}); err != nil {
 		t.Fatalf("assertInlineCredentials(inline token) = %v, want nil", err)
+	}
+}
+
+// hangingServer returns a TLS server that accepts each request and never
+// answers until the test ends.
+func hangingServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	release := make(chan struct{})
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() {
+		close(release)
+		ts.Close()
+	})
+	return ts
+}
+
+func hangingClients(t *testing.T, timeout time.Duration) Clients {
+	t.Helper()
+	ts := hangingServer(t)
+	scheme := newRemoteTestScheme(t)
+	secret := kubeconfigSecret(ts.URL)
+	secret.Data["kubeconfig"] = []byte(kubeconfigYAML(ts.URL, "    insecure-skip-tls-verify: true", ""))
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
+	cache := NewRemoteClientCache(scheme)
+	cache.requestTimeout = timeout
+	cache.execTimeout = timeout
+	clients, err := cache.Get(t.Context(), cl, "tenant", remoteRef)
+	if err != nil {
+		t.Fatalf("cache.Get() error = %v", err)
+	}
+	return clients
+}
+
+// should bound a remote API request when the server never answers.
+func TestRemoteClients_RequestTimeout(t *testing.T) {
+	const timeout = 300 * time.Millisecond
+	clients := hangingClients(t, timeout)
+	if clients.RestConfig.Timeout != timeout {
+		t.Fatalf("RestConfig.Timeout = %v, want %v", clients.RestConfig.Timeout, timeout)
+	}
+	start := time.Now()
+	err := clients.Reader.Get(t.Context(), client.ObjectKey{Namespace: "ns", Name: "vm1"}, &kubevirtv1.VirtualMachineInstance{})
+	if err == nil {
+		t.Fatalf("VMI Get returned nil error from a server that never answers")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("VMI Get took %v, want it bounded by the %v request timeout", elapsed, timeout)
+	}
+}
+
+// should bound a remote pod exec, which rest.Config.Timeout does not cover.
+func TestRemoteClients_ExecTimeout(t *testing.T) {
+	const timeout = 300 * time.Millisecond
+	p := New(hangingClients(t, timeout), "vm1", "ns")
+	start := time.Now()
+	_, _, err := p.execInPod(t.Context(), "ns", "virt-launcher-vm1", "compute", []string{"true"})
+	if err == nil {
+		t.Fatalf("execInPod returned nil error from a server that never answers")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("execInPod took %v, want it bounded by the %v exec timeout", elapsed, timeout)
 	}
 }
