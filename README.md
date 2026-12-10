@@ -187,6 +187,8 @@ spec:
     hostname: "my-router"
 ```
 
+> **Experimental.** Managing VMs in a remote KubeVirt cluster through `kubevirt.kubeconfig` is an experimental feature. The field and its behavior can change in a later release without a deprecation period. Known limits: [#73](https://github.com/tjjh89017/vrouter-operator/issues/73), [#74](https://github.com/tjjh89017/vrouter-operator/issues/74).
+
 **KubeVirt in another cluster:** set `kubevirt.kubeconfig.secretRef` to a Secret in the VRouterTarget's namespace that holds a kubeconfig for the remote cluster. `kubevirt.namespace` then names a namespace in the remote cluster. The operator uses the kubeconfig's `current-context` and accepts inline credentials only (`token`, `client-certificate-data`, `client-key-data`, `certificate-authority-data`); `exec`, `auth-provider` and file-path fields are rejected. The remote identity needs `get` on `virtualmachineinstances`, `list` on `pods` and `get` plus `create` on `pods/exec` in the VM's namespace. Like the local cluster, the remote cluster must run Kubernetes 1.30 or later (see Prerequisites). See [docs/SPEC.md §9.6](docs/SPEC.md) and §8.
 
 ```yaml
@@ -563,7 +565,7 @@ The KubeVirt provider auto-detects the guest flavor by reading `/etc/os-release`
 
 | Provider | Status | Notes |
 |----------|--------|-------|
-| KubeVirt | ✅ Supported | Same-cluster or remote KubeVirt (kubeconfig Secret, remote Kubernetes 1.30+); pod exec into virt-launcher pod |
+| KubeVirt | ✅ Supported | Same-cluster or remote KubeVirt (experimental; kubeconfig Secret, remote Kubernetes 1.30+); pod exec into virt-launcher pod |
 | Proxmox VE | ✅ Supported | REST API + QGA; credentials via ProxmoxCluster |
 | vrouter-daemon (gRPC) | ✅ Supported | Standalone daemon; bare metal or any VM |
 

@@ -35,6 +35,8 @@ type KubeVirtConfig struct {
 	// the VMI lookup, the virt-launcher Pod lookup and the pod exec all go to
 	// the cluster in the kubeconfig's current-context, and Namespace names a
 	// namespace in that cluster.
+	//
+	// Experimental: this field and its behavior can change in a later release without a deprecation period.
 	// +optional
 	Kubeconfig *KubeconfigRef `json:"kubeconfig,omitempty"`
 }
