@@ -107,6 +107,8 @@ func TestRenderScript_FrameRemovesOwnAndStaleFiles(t *testing.T) {
 
 	legacy := filepath.Join(legacyDir, "vrouter-apply.sh")
 	files := scriptFiles{
+		LockPath:     filepath.Join(root, "apply.lock"),
+		BusyExitCode: 75,
 		ScriptDir:    scriptDir,
 		ScriptGlob:   filepath.Join(scriptDir, ScriptPrefix+"*"+ScriptSuffix),
 		LegacyDir:    legacyDir,

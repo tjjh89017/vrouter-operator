@@ -24,6 +24,8 @@ import (
 	"path"
 	"strings"
 	"text/template"
+
+	providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
 )
 
 // heredocDelimiterPrefix is the stable, human-readable prefix for the config
@@ -35,18 +37,35 @@ const heredocDelimiterPrefix = "VROUTER_CONFIG_EOF_"
 // while trying to find a delimiter that does not collide with the config.
 const heredocDelimiterAttempts = 8
 
-// applyScriptTmpl renders the apply script. After the sg re-run, the script
-// removes its own file: the shell reads the script through the descriptor it
-// opened, so the run goes on, and the configuration in the file leaves the
-// disk even if the run is killed later. It then removes script files of
-// dispatches that never started, and the legacy fixed file, once they are
-// StaleScriptMinutes old.
+// applyScriptTmpl renders the apply script.
+//
+// The first run, as root, re-runs the script as the group vyattacfg under the
+// guest lock: flock -n gives up at once with BusyExitCode when another apply
+// run holds the lock, so that run loads nothing. With -o flock keeps the lock
+// descriptor to itself, so a process that the commit starts and that outlives
+// the run does not hold the lock; flock releases it when the re-run ends,
+// also when the re-run is killed. The lock file is created mode 0600 in a
+// directory that only root can write, so no other local user can open it to
+// hold the lock or replace it. The first run removes its own file after the
+// re-run, also when flock gave up.
+//
+// The re-run removes its own file first: the shell reads the script through
+// the descriptor it opened, so the run goes on, and the configuration in the
+// file leaves the disk even if the run is killed later. It then removes script
+// files of dispatches that never started, and the legacy fixed file, once
+// they are StaleScriptMinutes old. The apply runs in a subshell, so that an
+// exit in the commands section cannot end the script with BusyExitCode.
 var applyScriptTmpl = template.Must(template.New("apply").Parse(`#!/bin/vbash
 if [ "$(id -g -n)" != 'vyattacfg' ] ; then
-    exec sg vyattacfg -c "/bin/vbash $(readlink -f $0) $@"
+    (umask 077 && : >> '{{ .LockPath }}')
+    flock -n -o -E {{ .BusyExitCode }} '{{ .LockPath }}' sg vyattacfg -c "/bin/vbash $(readlink -f $0) $@"
+    rc=$?
+    rm -f -- "$0"
+    exit $rc
 fi
 rm -f -- "$0"
 find '{{ .ScriptDir }}' '{{ .LegacyDir }}' -maxdepth 1 -type f \( -path '{{ .ScriptGlob }}' -o -path '{{ .LegacyPath }}' \) -mmin +{{ .StaleMinutes }} -delete 2>/dev/null
+(
 source /opt/vyatta/etc/functions/script-template
 configure
 
@@ -68,6 +87,10 @@ commit
 {{- if .Save }}
 save
 {{- end }}
+)
+rc=$?
+[ $rc -ne {{ .BusyExitCode }} ] || rc=1
+exit $rc
 `))
 
 type scriptData struct {
@@ -78,8 +101,11 @@ type scriptData struct {
 	scriptFiles
 }
 
-// scriptFiles names the guest files that the script removes when it starts.
+// scriptFiles names the guest files that the script removes when it starts,
+// and the lock file of its guest lock.
 type scriptFiles struct {
+	LockPath     string
+	BusyExitCode int
 	ScriptDir    string
 	ScriptGlob   string
 	LegacyDir    string
@@ -89,6 +115,8 @@ type scriptFiles struct {
 
 // guestScriptFiles are the script files on the router.
 var guestScriptFiles = scriptFiles{
+	LockPath:     ApplyLockPath,
+	BusyExitCode: providertypes.ApplyBusyExitCode,
 	ScriptDir:    ScriptDir,
 	ScriptGlob:   path.Join(ScriptDir, ScriptPrefix+"*"+ScriptSuffix),
 	LegacyDir:    path.Dir(LegacyScriptPath),

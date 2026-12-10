@@ -548,7 +548,7 @@ The `Applied` condition is set for `kubectl wait` support:
 kubectl wait vrc/<name> --for=condition=Applied --timeout=120s
 ```
 
-Each provider sends the whole apply payload in one request, so the size of `config` plus `commands` is limited: about 95.4 KiB on KubeVirt, about 59.5 KiB on Proxmox VE, and about 4 MiB on vrouter-daemon. A larger config fails at once with `Applied=False`, reason `ConfigTooLarge`. A proxy in front of a remote KubeVirt API server can set a lower limit. See `docs/SPEC.md` §7.5 and [issue #70](https://github.com/tjjh89017/vrouter-operator/issues/70).
+Each provider sends the whole apply payload in one request, so the size of `config` plus `commands` is limited: about 95.2 KiB on KubeVirt, about 59.3 KiB on Proxmox VE, and about 4 MiB on vrouter-daemon. A larger config fails at once with `Applied=False`, reason `ConfigTooLarge`. A proxy in front of a remote KubeVirt API server can set a lower limit. See `docs/SPEC.md` §7.5 and [issue #70](https://github.com/tjjh89017/vrouter-operator/issues/70).
 
 ---
 
