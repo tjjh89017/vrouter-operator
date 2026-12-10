@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -46,6 +47,9 @@ import (
 type ProxmoxClusterReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+	// Now returns the current time. Tests set it to a simulated clock; nil
+	// means time.Now.
+	Now func() time.Time
 }
 
 // +kubebuilder:rbac:groups=vrouter.kojuro.date,resources=proxmoxclusters,verbs=get;list;watch;create;update;patch;delete
@@ -67,7 +71,7 @@ func (r *ProxmoxClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	if !controllerutil.ContainsFinalizer(&cluster, vrouterv1.FinalizerName) {
 		controllerutil.AddFinalizer(&cluster, vrouterv1.FinalizerName)
-		if err := r.Update(ctx, &cluster); err != nil {
+		if err := writeObject(ctx, r.Client, &cluster, "add finalizer"); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{RequeueAfter: time.Millisecond}, nil
@@ -76,9 +80,44 @@ func (r *ProxmoxClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	return r.onChange(ctx, req, &cluster)
 }
 
+// now returns r.Now() when set, else time.Now().
+func (r *ProxmoxClusterReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
 func (r *ProxmoxClusterReconciler) onDelete(ctx context.Context, _ ctrl.Request, cluster *vrouterv1.ProxmoxCluster) (ctrl.Result, error) {
 	controllerutil.RemoveFinalizer(cluster, vrouterv1.FinalizerName)
-	return ctrl.Result{}, r.Update(ctx, cluster)
+	return ctrl.Result{}, writeObject(ctx, r.Client, cluster, "remove finalizer")
+}
+
+// conditionSynced is the condition type that reports the result of the
+// last poll of the Proxmox cluster.
+const conditionSynced = "Synced"
+
+// syncWait returns how long the next poll must still wait: syncInterval
+// after the later of the last attempt and the last successful poll. Every
+// status write of a sync, on the cluster or on a target, queues this
+// cluster again at once; only this check keeps those reconciles from
+// polling Proxmox again. A time more than one interval in the future (a
+// clock that was set back) does not hold the poll back.
+func syncWait(status *vrouterv1.ProxmoxClusterStatus, syncInterval time.Duration, now time.Time) time.Duration {
+	var last time.Time
+	for _, t := range []*metav1.Time{status.LastSyncTime, status.LastAttemptTime} {
+		if t != nil && t.After(last) {
+			last = t.Time
+		}
+	}
+	if last.IsZero() {
+		return 0
+	}
+	elapsed := now.Sub(last)
+	if elapsed >= syncInterval || elapsed <= -syncInterval {
+		return 0
+	}
+	return min(syncInterval-elapsed, syncInterval)
 }
 
 func (r *ProxmoxClusterReconciler) onChange(ctx context.Context, _ ctrl.Request, cluster *vrouterv1.ProxmoxCluster) (ctrl.Result, error) {
@@ -89,12 +128,8 @@ func (r *ProxmoxClusterReconciler) onChange(ctx context.Context, _ ctrl.Request,
 		syncInterval = 60 * time.Second
 	}
 
-	// Check if it is time to sync.
-	if cluster.Status.LastSyncTime != nil {
-		elapsed := time.Since(cluster.Status.LastSyncTime.Time)
-		if elapsed < syncInterval {
-			return ctrl.Result{RequeueAfter: syncInterval - elapsed}, nil
-		}
+	if wait := syncWait(&cluster.Status, syncInterval, r.now()); wait > 0 {
+		return ctrl.Result{RequeueAfter: wait}, nil
 	}
 
 	// Read credentials secret.
@@ -103,23 +138,40 @@ func (r *ProxmoxClusterReconciler) onChange(ctx context.Context, _ ctrl.Request,
 		Name:      cluster.Spec.CredentialsRef.Name,
 		Namespace: cluster.Namespace,
 	}, secret); err != nil {
-		r.setSyncedCondition(ctx, cluster, metav1.ConditionFalse, "CredentialsNotFound", err.Error())
-		return ctrl.Result{}, fmt.Errorf("read credentials secret: %w", err)
+		err = fmt.Errorf("read credentials secret: %w", err)
+		return ctrl.Result{}, errors.Join(err, r.setSyncedCondition(ctx, cluster, metav1.ConditionFalse, "CredentialsNotFound", err.Error()))
 	}
 	tokenID := strings.TrimSpace(string(secret.Data["api-token-id"]))
 	tokenSecret := strings.TrimSpace(string(secret.Data["api-token-secret"]))
 	if tokenID == "" || tokenSecret == "" {
 		msg := fmt.Sprintf("secret %q must contain api-token-id and api-token-secret keys", cluster.Spec.CredentialsRef.Name)
-		r.setSyncedCondition(ctx, cluster, metav1.ConditionFalse, "InvalidCredentials", msg)
-		return ctrl.Result{}, fmt.Errorf("%s", msg)
+		return ctrl.Result{}, errors.Join(errors.New(msg), r.setSyncedCondition(ctx, cluster, metav1.ConditionFalse, "InvalidCredentials", msg))
+	}
+
+	// Record the attempt before the poll. The write carries the
+	// resourceVersion of the cluster copy read in this reconcile, so a
+	// reconcile that read a copy from before the last attempt gets a
+	// conflict here and does not poll; the reconciles queued by the writes
+	// below find the attempt time and wait.
+	attempt := metav1.NewTime(r.now()).Rfc3339Copy()
+	cluster.Status.LastAttemptTime = &attempt
+	if err := writeStatus(ctx, r.Client, cluster, "record sync attempt"); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// Query Proxmox cluster resources.
 	vmMap, err := r.fetchClusterResources(ctx, cluster, tokenID, tokenSecret)
 	if err != nil {
 		log.Info("Proxmox unreachable, marking all targets as stopped", "reason", err.Error())
-		r.setSyncedCondition(ctx, cluster, metav1.ConditionFalse, "FetchFailed", err.Error())
-		r.markTargetsStopped(ctx, cluster)
+		resultErr := r.recordSyncResult(ctx, cluster, attempt, "record failed sync", metav1.Condition{
+			Type:    conditionSynced,
+			Status:  metav1.ConditionFalse,
+			Reason:  "FetchFailed",
+			Message: statusMessage(err.Error()),
+		}, nil)
+		if err := errors.Join(resultErr, r.markTargetsStopped(ctx, cluster)); err != nil {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{RequeueAfter: syncInterval}, nil
 	}
 
@@ -130,43 +182,29 @@ func (r *ProxmoxClusterReconciler) onChange(ctx context.Context, _ ctrl.Request,
 	}
 
 	threshold := 1.5 * syncInterval.Seconds()
-	now := metav1.Now()
+	now := metav1.NewTime(r.now())
 
+	// A write conflict on one target does not stop the others; the errors
+	// are returned together after every target is written.
+	var targetErrs []error
 	for i := range targetList.Items {
 		t := &targetList.Items[i]
-		if t.Spec.Provider.Type != vrouterv1.ProviderProxmox {
+		if !targetOfCluster(t, cluster) {
 			continue
 		}
-		px := t.Spec.Provider.Proxmox
-		if px == nil {
-			continue
-		}
-		ref := px.ClusterRef
-		refNS := ref.Namespace
-		if refNS == "" {
-			refNS = t.Namespace
-		}
-		if refNS != cluster.Namespace || ref.Name != cluster.Name {
-			continue
-		}
+		vmid := t.Spec.Provider.Proxmox.VMID
 
 		// info is the zero value (node == "") when the VMID is absent from
 		// the freshly fetched resource list, e.g. the VM was destroyed. found
 		// distinguishes that case from an actual match, since reboot
 		// detection below only makes sense for a VM that is currently listed.
-		info, found := vmMap[px.VMID]
-
-		patch := client.MergeFrom(t.DeepCopy())
-		changed := false
+		info, found := vmMap[vmid]
 
 		// Clear a stale node instead of leaving it when the VM
 		// is no longer reported by /cluster/resources. A stale node can make
 		// the provider's cached-node fallback (resolveNode) target the wrong
 		// host if the VMID is later reused on a different node.
-		if desiredProxmoxNode(vmMap, px.VMID) != t.Status.ProxmoxNode {
-			t.Status.ProxmoxNode = desiredProxmoxNode(vmMap, px.VMID)
-			changed = true
-		}
+		result := targetSyncResult{node: desiredProxmoxNode(vmMap, vmid)}
 
 		if found {
 			// Reboot detection via Proxmox-level uptime (detects hard restart only).
@@ -178,14 +216,11 @@ func (r *ProxmoxClusterReconciler) onChange(ctx context.Context, _ ctrl.Request,
 			// timestamp right after the measurement. If this fetch ever becomes
 			// slow, or per-target, capture a fresh timestamp here the same way.
 			if info.uptime > 0 && info.uptime <= threshold {
-				if rt := nextRebootTime(now.Time, secondsToDuration(info.uptime), t.Status.LastRebootTime); rt != nil {
-					t.Status.LastRebootTime = rt
-					changed = true
-				}
+				result.boots = append(result.boots, bootObservation{at: now.Time, uptime: secondsToDuration(info.uptime)})
 			}
 			// Reboot detection via guest OS uptime through QGA (detects soft reboot too).
 			if vrouterv1.BoolValue(cluster.Spec.CheckGuestUptime, true) && info.node != "" {
-				guestUptime, err := r.fetchGuestUptime(ctx, cluster, info.node, px.VMID, tokenID, tokenSecret)
+				guestUptime, err := r.fetchGuestUptime(ctx, cluster, info.node, vmid, tokenID, tokenSecret)
 				// fetchGuestUptime polls exec-status for up to 10s (well above
 				// rebootTimeTolerance), so the loop-level `now` captured before
 				// this call is not a reliable stand-in for "the moment
@@ -196,40 +231,116 @@ func (r *ProxmoxClusterReconciler) onChange(ctx context.Context, _ ctrl.Request,
 				// exactly what nextRebootTime's tolerance window exists to
 				// prevent. Take a fresh timestamp right after the measurement
 				// instead.
-				guestNow := metav1.Now()
+				guestNow := r.now()
 				if err != nil {
 					log.Info("fetch guest uptime skipped", "target", t.Name, "reason", err.Error())
 				} else if guestUptime > 0 && guestUptime <= threshold {
-					if rt := nextRebootTime(guestNow.Time, secondsToDuration(guestUptime), t.Status.LastRebootTime); rt != nil {
-						t.Status.LastRebootTime = rt
-						changed = true
-					}
+					result.boots = append(result.boots, bootObservation{at: guestNow, uptime: secondsToDuration(guestUptime)})
 				}
 			}
 		}
 
-		if changed {
-			if err := r.Status().Patch(ctx, t, patch); err != nil {
-				log.Error(err, "patch VRouterTarget status", "target", t.Name)
-			}
+		if err := r.recordTargetSync(ctx, cluster, t, result); err != nil {
+			targetErrs = append(targetErrs, err)
 		}
 	}
 
 	// Update cluster status.
-	patch := client.MergeFrom(cluster.DeepCopy())
-	cluster.Status.LastSyncTime = &now
-	meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
-		Type:    "Synced",
+	resultErr := r.recordSyncResult(ctx, cluster, attempt, "record sync result", metav1.Condition{
+		Type:    conditionSynced,
 		Status:  metav1.ConditionTrue,
 		Reason:  "SyncSucceeded",
 		Message: "Cluster resources polled successfully.",
-	})
-	if err := r.Status().Patch(ctx, cluster, patch); err != nil {
+	}, &now)
+	if err := errors.Join(append(targetErrs, resultErr)...); err != nil {
 		return ctrl.Result{}, err
 	}
 
 	log.Info("sync complete", "vms", len(vmMap))
 	return ctrl.Result{RequeueAfter: syncInterval}, nil
+}
+
+// targetOfCluster reports whether t is a Proxmox target of cluster.
+func targetOfCluster(t *vrouterv1.VRouterTarget, cluster *vrouterv1.ProxmoxCluster) bool {
+	if t.Spec.Provider.Type != vrouterv1.ProviderProxmox || t.Spec.Provider.Proxmox == nil {
+		return false
+	}
+	ref := t.Spec.Provider.Proxmox.ClusterRef
+	refNS := ref.Namespace
+	if refNS == "" {
+		refNS = t.Namespace
+	}
+	return refNS == cluster.Namespace && ref.Name == cluster.Name
+}
+
+// bootObservation is a low uptime seen by a sync: at is when it was read.
+type bootObservation struct {
+	at     time.Time
+	uptime time.Duration
+}
+
+// targetSyncResult is what one sync found for one target.
+type targetSyncResult struct {
+	node  string
+	boots []bootObservation
+}
+
+// apply writes the result into the status of t and reports whether the
+// status changed.
+func (res targetSyncResult) apply(t *vrouterv1.VRouterTarget) bool {
+	changed := false
+	if t.Status.ProxmoxNode != res.node {
+		t.Status.ProxmoxNode = res.node
+		changed = true
+	}
+	for _, b := range res.boots {
+		if rt := nextRebootTime(b.at, b.uptime, t.Status.LastRebootTime); rt != nil {
+			t.Status.LastRebootTime = rt
+			changed = true
+		}
+	}
+	return changed
+}
+
+// recordTargetSync writes the node and the reboot time found by this sync
+// into the status of t. They are facts: a reboot is seen only while the
+// uptime is low, and the next poll of the cluster is a full sync interval
+// away. The VRouterTarget controller writes vmRunning into the same status,
+// so on a conflict the result is written again on a newer copy of t, as
+// long as that copy is still the same VM of this cluster. A reboot that the
+// newer copy already holds is not written again.
+func (r *ProxmoxClusterReconciler) recordTargetSync(ctx context.Context, cluster *vrouterv1.ProxmoxCluster,
+	t *vrouterv1.VRouterTarget, res targetSyncResult) error {
+	if !res.apply(t.DeepCopy()) {
+		return nil
+	}
+	vmid := t.Spec.Provider.Proxmox.VMID
+	err := writeStatusFact(ctx, r.Client, t, "record Proxmox node and reboot time", func(c *vrouterv1.VRouterTarget, retry bool) bool {
+		if retry && (!targetOfCluster(c, cluster) || c.Spec.Provider.Proxmox.VMID != vmid) {
+			return false
+		}
+		res.apply(c)
+		return true
+	})
+	return client.IgnoreNotFound(err)
+}
+
+// recordSyncResult writes the Synced condition, and on success the time of
+// the poll, into the cluster status. The result of a poll is a fact: the
+// next poll is a full sync interval away. On a conflict it is written again
+// on a newer copy, as long as no later attempt has started.
+func (r *ProxmoxClusterReconciler) recordSyncResult(ctx context.Context, cluster *vrouterv1.ProxmoxCluster,
+	attempt metav1.Time, write string, synced metav1.Condition, syncTime *metav1.Time) error {
+	return writeStatusFact(ctx, r.Client, cluster, write, func(c *vrouterv1.ProxmoxCluster, retry bool) bool {
+		if retry && (c.Status.LastAttemptTime == nil || !c.Status.LastAttemptTime.Equal(&attempt)) {
+			return false
+		}
+		if syncTime != nil {
+			c.Status.LastSyncTime = syncTime
+		}
+		meta.SetStatusCondition(&c.Status.Conditions, synced)
+		return true
+	})
 }
 
 type vmInfo struct {
@@ -426,48 +537,43 @@ func (r *ProxmoxClusterReconciler) fetchGuestUptime(ctx context.Context, cluster
 	return 0, fmt.Errorf("timeout waiting for guest uptime exec")
 }
 
-// markTargetsStopped sets VMRunning=false on all VRouterTargets referencing this cluster.
-func (r *ProxmoxClusterReconciler) markTargetsStopped(ctx context.Context, cluster *vrouterv1.ProxmoxCluster) {
-	log := logf.FromContext(ctx)
+// markTargetsStopped sets VMRunning=false on all VRouterTargets referencing
+// this cluster. This is not a fact to keep: on a conflict the newer copy can
+// hold a newer state from the VRouterTarget controller, which asks the VM
+// itself, so the write is dropped, and the next sync decides again. A
+// conflict on one target does not stop the others.
+func (r *ProxmoxClusterReconciler) markTargetsStopped(ctx context.Context, cluster *vrouterv1.ProxmoxCluster) error {
 	var targetList vrouterv1.VRouterTargetList
 	if err := r.List(ctx, &targetList, client.InNamespace(cluster.Namespace)); err != nil {
-		log.Error(err, "list VRouterTargets for markTargetsStopped")
-		return
+		return fmt.Errorf("list VRouterTargets to mark them stopped: %w", err)
 	}
+	var errs []error
 	for i := range targetList.Items {
 		t := &targetList.Items[i]
-		if t.Spec.Provider.Type != vrouterv1.ProviderProxmox || t.Spec.Provider.Proxmox == nil {
+		if !targetOfCluster(t, cluster) || !t.Status.VMRunning {
 			continue
 		}
-		ref := t.Spec.Provider.Proxmox.ClusterRef
-		refNS := ref.Namespace
-		if refNS == "" {
-			refNS = t.Namespace
-		}
-		if refNS != cluster.Namespace || ref.Name != cluster.Name {
-			continue
-		}
-		if !t.Status.VMRunning {
-			continue
-		}
-		patch := client.MergeFrom(t.DeepCopy())
 		t.Status.VMRunning = false
-		if err := r.Status().Patch(ctx, t, patch); err != nil {
-			log.Error(err, "patch VRouterTarget VMRunning=false", "target", t.Name)
+		if err := writeStatus(ctx, r.Client, t, "mark VM stopped after a failed sync"); client.IgnoreNotFound(err) != nil {
+			errs = append(errs, err)
 		}
 	}
+	return errors.Join(errs...)
 }
 
-// setSyncedCondition patches the cluster status with a Synced condition.
-func (r *ProxmoxClusterReconciler) setSyncedCondition(ctx context.Context, cluster *vrouterv1.ProxmoxCluster, status metav1.ConditionStatus, reason, msg string) {
-	patch := client.MergeFrom(cluster.DeepCopy())
-	meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
-		Type:    "Synced",
+// setSyncedCondition writes a Synced condition into the cluster status when
+// it differs from the one there. It is used before any poll, so the
+// condition is decided again on the next reconcile and a conflict drops it.
+func (r *ProxmoxClusterReconciler) setSyncedCondition(ctx context.Context, cluster *vrouterv1.ProxmoxCluster, status metav1.ConditionStatus, reason, msg string) error {
+	if !meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
+		Type:    conditionSynced,
 		Status:  status,
 		Reason:  reason,
 		Message: statusMessage(msg),
-	})
-	_ = r.Status().Patch(ctx, cluster, patch)
+	}) {
+		return nil
+	}
+	return writeStatus(ctx, r.Client, cluster, "set Synced "+string(status)+" "+reason)
 }
 
 // clusterForTarget maps a VRouterTarget event to the ProxmoxCluster it references.

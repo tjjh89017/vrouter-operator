@@ -54,6 +54,11 @@ type ProxmoxClusterStatus struct {
 	// LastSyncTime is the last time the controller successfully polled the Proxmox cluster.
 	// +optional
 	LastSyncTime *metav1.Time `json:"lastSyncTime,omitempty"`
+	// LastAttemptTime is the start of the last poll of the Proxmox cluster,
+	// successful or not. The controller does not poll again until
+	// syncInterval has passed since this time or since lastSyncTime.
+	// +optional
+	LastAttemptTime *metav1.Time `json:"lastAttemptTime,omitempty"`
 	// Conditions represent the current state of the ProxmoxCluster.
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
