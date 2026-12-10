@@ -363,7 +363,12 @@ func (p *Provider) GetExecStatus(ctx context.Context, pid int64) (*providertypes
 	if err != nil {
 		return nil, err
 	}
-	return p.agentExecStatus(ctx, node, pid)
+	st, err := p.agentExecStatus(ctx, node, pid)
+	if err != nil {
+		return nil, err
+	}
+	qga.MarkApplyBusy(st)
+	return st, nil
 }
 
 // agentPing pings the QEMU guest agent to verify it is responsive.

@@ -76,6 +76,10 @@ type ExecStatus struct {
 	Signal int
 	Stdout string
 	Stderr string
+	// ApplyBusy is set by a provider that runs the apply script when the
+	// script exited with ApplyBusyExitCode: another apply run held the guest
+	// lock, and this run loaded nothing.
+	ApplyBusy bool
 }
 
 // Succeeded reports whether the process exited normally with exit code 0.
@@ -92,7 +96,7 @@ const ApplyBusyExitCode = 75
 // IsApplyBusy reports whether an apply script exited because another apply
 // run held the guest lock on the router.
 func (s *ExecStatus) IsApplyBusy() bool {
-	return s.Exited && s.Signal == 0 && s.ExitCode == ApplyBusyExitCode
+	return s.ApplyBusy
 }
 
 // ExitText describes how the process ended, for an error or status message.

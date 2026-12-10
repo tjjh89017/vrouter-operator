@@ -24,11 +24,13 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/rest"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -121,7 +123,7 @@ func logConflict(ctx context.Context, req ctrl.Request, err error) error {
 		return err
 	}
 	logf.FromContext(ctx).Info("write rejected because the VRouterConfig changed since it was read; reconcile queued again",
-		"kind", "VRouterConfig", "object", req.NamespacedName.String(),
+		"kind", "VRouterConfig", "object", req.String(),
 		"write", conflict.write, "generation", conflict.generation)
 	return fmt.Errorf("VRouterConfig %s changed since it was read: %w", req.NamespacedName, err)
 }
@@ -356,6 +358,7 @@ func (r *VRouterConfigReconciler) onDelete(ctx context.Context, _ ctrl.Request, 
 // has been unreachable past execApplyTimeout while an exec was in flight) so
 // both timeout triggers converge on identical status/condition semantics.
 func (r *VRouterConfigReconciler) failApplyTimeout(ctx context.Context, cfg *vrouterv1.VRouterConfig, msg string) (ctrl.Result, error) {
+	meta.RemoveStatusCondition(&cfg.Status.Conditions, vrouterv1.ConditionRouterBusy)
 	cfg.Status.ExecPID = 0
 	cfg.Status.ExecStartedTime = nil
 	cfg.Status.Phase = vrouterv1.PhaseFailed
@@ -443,55 +446,128 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 		return r.resetApplyBusy(ctx, cfg)
 	}
 
-	// Script exited — update status.
-	cfg.Status.ExecPID = 0
-	cfg.Status.ExecStartedTime = nil
+	// Script exited — record the result. The provider has released it, so
+	// a conflict must not drop the record: recordFact writes it again on a
+	// newer copy that still shows this exec.
+	marker, markerFailed := qga.ApplyOutputIndicatesFailure(status.Stdout + "\n" + status.Stderr)
+	if status.Succeeded() && !markerFailed {
+		log.Info("config applied successfully")
+	} else {
+		log.Info("config apply failed", "exitCode", status.ExitCode, "signal", status.Signal, "marker", marker, "stderr", status.Stderr)
+	}
+	pid := cfg.Status.ExecPID
+	return ctrl.Result{}, r.recordFact(ctx, cfg, "record exec result", func(c *vrouterv1.VRouterConfig, retry bool) bool {
+		if retry && c.Status.ExecPID != pid {
+			return false
+		}
+		setExecResult(c, status, marker, markerFailed)
+		return true
+	})
+}
+
+// setExecResult writes the result of the exec that just exited into c.
+func setExecResult(c *vrouterv1.VRouterConfig, status *providertypes.ExecStatus, marker string, markerFailed bool) {
+	c.Status.ExecPID = 0
+	c.Status.ExecStartedTime = nil
+	meta.RemoveStatusCondition(&c.Status.Conditions, vrouterv1.ConditionRouterBusy)
 	// Stamp the condition with status.ObservedGeneration -- the generation
 	// this exec was dispatched for in applyConfig -- rather than the current
-	// cfg.Generation. If the spec changed while the script was running,
-	// cfg.Generation may already have moved on to a generation that was
-	// never actually applied; the exec that just finished only speaks for
-	// the generation it was dispatched for.
+	// Generation. If the spec changed while the script was running,
+	// Generation may already have moved on to a generation that was never
+	// actually applied; the exec that just finished only speaks for the
+	// generation it was dispatched for.
 	// The guest exit code is not the sole success signal. A set-time
 	// validation failure prints an error to the output but still lets `commit`
 	// exit 0 (the preceding `load` left a committable diff), so the exit code
-	// can mask the failure. Also scan the combined output for a curated
-	// failure marker and treat a match as a failure even when ExitCode == 0.
-	marker, markerFailed := qga.ApplyOutputIndicatesFailure(status.Stdout + "\n" + status.Stderr)
-	// Succeeded also rejects a script that a signal ended: it has no exit
-	// code, and its output may stop before any failure marker.
+	// can mask the failure. A failure marker in the output counts as a
+	// failure even when ExitCode == 0. Succeeded also rejects a script that a
+	// signal ended: it has no exit code, and its output may stop before any
+	// failure marker.
 	if status.Succeeded() && !markerFailed {
 		now := metav1.Now()
-		cfg.Status.Phase = vrouterv1.PhaseApplied
-		cfg.Status.LastAppliedTime = &now
-		cfg.Status.Message = ""
-		meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
+		c.Status.Phase = vrouterv1.PhaseApplied
+		c.Status.LastAppliedTime = &now
+		c.Status.Message = ""
+		meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
 			Type:               vrouterv1.ConditionApplied,
 			Status:             metav1.ConditionTrue,
 			Reason:             "ConfigApplied",
 			Message:            "Configuration applied successfully.",
-			ObservedGeneration: cfg.Status.ObservedGeneration,
+			ObservedGeneration: c.Status.ObservedGeneration,
 		})
-		log.Info("config applied successfully")
-	} else {
-		stderr := providertypes.Truncate(strings.TrimSpace(status.Stderr), providertypes.MaxEmbeddedText)
-		if markerFailed && status.Succeeded() {
-			cfg.Status.Message = statusMessage(fmt.Sprintf("apply reported failure (%s) despite exitCode=0; stderr=%s",
-				marker, stderr))
-		} else {
-			cfg.Status.Message = statusMessage(fmt.Sprintf("%s stderr=%s", status.ExitText(), stderr))
-		}
-		cfg.Status.Phase = vrouterv1.PhaseFailed
-		meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
-			Type:               vrouterv1.ConditionApplied,
-			Status:             metav1.ConditionFalse,
-			Reason:             "ConfigFailed",
-			Message:            cfg.Status.Message,
-			ObservedGeneration: cfg.Status.ObservedGeneration,
-		})
-		log.Info("config apply failed", "exitCode", status.ExitCode, "signal", status.Signal, "marker", marker, "stderr", status.Stderr)
+		return
 	}
-	return ctrl.Result{}, r.updateStatus(ctx, cfg, "record exec result")
+	stderr := providertypes.Truncate(strings.TrimSpace(status.Stderr), providertypes.MaxEmbeddedText)
+	if markerFailed && status.Succeeded() {
+		c.Status.Message = statusMessage(fmt.Sprintf("apply reported failure (%s) despite exitCode=0; stderr=%s",
+			marker, stderr))
+	} else {
+		c.Status.Message = statusMessage(fmt.Sprintf("%s stderr=%s", status.ExitText(), stderr))
+	}
+	c.Status.Phase = vrouterv1.PhaseFailed
+	meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
+		Type:               vrouterv1.ConditionApplied,
+		Status:             metav1.ConditionFalse,
+		Reason:             "ConfigFailed",
+		Message:            c.Status.Message,
+		ObservedGeneration: c.Status.ObservedGeneration,
+	})
+}
+
+// factRetry bounds how long recordFact retries after a conflict: about one
+// second in total. The informer cache normally catches up in milliseconds.
+var factRetry = wait.Backoff{Duration: 10 * time.Millisecond, Factor: 2, Steps: 7}
+
+// recordFact writes a fact that has just happened on the router and cannot
+// be observed again: a dispatched script and its pid, or an exec result that
+// the provider has released. set writes the fact into a copy and reports
+// whether the fact still belongs on it; on cfg itself, the copy read in this
+// reconcile, it is called with retry false. On a conflict, recordFact reads
+// newer copies from the client and writes the fact again with set(newer,
+// true), within factRetry. A copy with the resourceVersion that was just
+// rejected comes from a cache that has not caught up yet and is skipped. When
+// set refuses a newer copy, or the retries run out, the conflict is returned.
+func (r *VRouterConfigReconciler) recordFact(ctx context.Context, cfg *vrouterv1.VRouterConfig, write string,
+	set func(c *vrouterv1.VRouterConfig, retry bool) bool) error {
+	set(cfg, false)
+	err := r.Status().Update(ctx, cfg)
+	if !apierrors.IsConflict(err) {
+		return err
+	}
+	rejected := cfg.ResourceVersion
+	backoff := factRetry
+	for attempt := 1; backoff.Steps > 0; attempt++ {
+		timer := time.NewTimer(backoff.Step())
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return asWriteConflict(err, cfg, write)
+		case <-timer.C:
+		}
+		var newer vrouterv1.VRouterConfig
+		if getErr := r.Get(ctx, client.ObjectKeyFromObject(cfg), &newer); getErr != nil {
+			return getErr
+		}
+		if newer.ResourceVersion == rejected {
+			continue
+		}
+		if !set(&newer, true) {
+			break
+		}
+		err = r.Status().Update(ctx, &newer)
+		if err == nil {
+			newer.DeepCopyInto(cfg)
+			logf.FromContext(ctx).Info("fact recorded on a newer copy after a write conflict",
+				"kind", "VRouterConfig", "object", client.ObjectKeyFromObject(cfg).String(),
+				"write", write, "generation", cfg.Generation, "attempts", attempt)
+			return nil
+		}
+		if !apierrors.IsConflict(err) {
+			return err
+		}
+		rejected = newer.ResourceVersion
+	}
+	return asWriteConflict(err, cfg, write)
 }
 
 // reasonApplyBusy is the Applied=False reason while another apply run holds
@@ -503,12 +579,24 @@ const reasonApplyBusy = "ApplyBusy"
 // configuration: back to Pending, so the generation check dispatches again
 // after a short requeue.
 func (r *VRouterConfigReconciler) resetApplyBusy(ctx context.Context, cfg *vrouterv1.VRouterConfig) (ctrl.Result, error) {
-	logf.FromContext(ctx).Info("another apply run holds the router, dispatching again later", "pid", cfg.Status.ExecPID)
 	cfg.Status.ExecPID = 0
 	cfg.Status.ExecStartedTime = nil
 	cfg.Status.Phase = vrouterv1.PhasePending
-	cfg.Status.Message = fmt.Sprintf("another apply run is in progress on the router; generation %d is dispatched again",
-		cfg.Status.ObservedGeneration)
+	// The RouterBusy condition stays True from one busy dispatch to the next,
+	// so its lastTransitionTime shows since when the router is busy, and a
+	// hung apply run that holds the lock is visible.
+	meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
+		Type:               vrouterv1.ConditionRouterBusy,
+		Status:             metav1.ConditionTrue,
+		Reason:             reasonApplyBusy,
+		Message:            "another apply run holds the guest lock on the router",
+		ObservedGeneration: cfg.Status.ObservedGeneration,
+	})
+	since := meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionRouterBusy).LastTransitionTime
+	cfg.Status.Message = fmt.Sprintf("another apply run has held the router since %s; generation %d is dispatched again",
+		since.UTC().Format(time.RFC3339), cfg.Status.ObservedGeneration)
+	logf.FromContext(ctx).Info("another apply run holds the router, dispatching again later",
+		"pid", cfg.Status.ExecPID, "busySince", since.UTC().Format(time.RFC3339))
 	meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
 		Type:               vrouterv1.ConditionApplied,
 		Status:             metav1.ConditionFalse,
@@ -546,35 +634,48 @@ func (r *VRouterConfigReconciler) applyConfig(ctx context.Context, cfg *vrouterv
 	}
 	log.Info("script dispatched", "pid", pid)
 
-	// When this copy was stale, the API already holds the pid of an earlier
-	// dispatch, and this script exited on the guest lock or loaded the same
-	// configuration again; the rejected record keeps the earlier pid. When
-	// another writer changed the object while ExecScript ran, the pid is
-	// lost: the next reconcile dispatches again, and the guest lock keeps
-	// that run from overlapping this one.
+	// The record of the dispatch must not be lost: without it the next
+	// reconcile dispatches again. When another writer changed the object
+	// while ExecScript ran, recordFact writes the record again on a newer
+	// copy. A newer copy whose status differs from the copy read here shows
+	// that an earlier reconcile already recorded a dispatch: this copy was
+	// stale, this script exited on the guest lock or loaded the same
+	// configuration again, and the record is dropped, so the status keeps the
+	// earlier pid.
+	before := cfg.Status.DeepCopy()
+	dispatched := cfg.Generation
 	now := metav1.Now()
-	cfg.Status.ExecPID = pid
-	cfg.Status.ExecStartedTime = &now
-	cfg.Status.ObservedGeneration = cfg.Generation
-	cfg.Status.Phase = vrouterv1.PhaseApplying
-	cfg.Status.Message = fmt.Sprintf("applying generation %d", cfg.Generation)
-	cfg.Status.LastRebootHandledTime = targetRebootTime
-	// A new generation is being dispatched, so any previous Applied=True
-	// condition is now stale (it describes a generation that is no longer
-	// current). Mark Applied=False for the generation being dispatched here
-	// so `kubectl wait --for=condition=Applied` does not return early against
-	// the old True condition while the new script is still running.
-	meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
-		Type:               vrouterv1.ConditionApplied,
-		Status:             metav1.ConditionFalse,
-		Reason:             "Applying",
-		Message:            cfg.Status.Message,
-		ObservedGeneration: cfg.Status.ObservedGeneration,
-	})
-	if err := r.updateStatus(ctx, cfg, "record dispatch"); err != nil {
+	if err := r.recordFact(ctx, cfg, "record dispatch", func(c *vrouterv1.VRouterConfig, retry bool) bool {
+		if retry && (c.Status.ExecPID != 0 || !equality.Semantic.DeepEqual(c.Status, *before)) {
+			return false
+		}
+		setDispatched(c, pid, dispatched, now, targetRebootTime)
+		return true
+	}); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+// setDispatched writes the record of a dispatch of generation into c.
+func setDispatched(c *vrouterv1.VRouterConfig, pid, generation int64, now metav1.Time, targetRebootTime *metav1.Time) {
+	c.Status.ExecPID = pid
+	c.Status.ExecStartedTime = &now
+	c.Status.ObservedGeneration = generation
+	c.Status.Phase = vrouterv1.PhaseApplying
+	c.Status.Message = fmt.Sprintf("applying generation %d", generation)
+	c.Status.LastRebootHandledTime = targetRebootTime
+	// Any previous Applied=True condition describes a generation that is no
+	// longer current. Applied=False for the generation dispatched here keeps
+	// `kubectl wait --for=condition=Applied` from returning early against
+	// the old True condition while the new script runs.
+	meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
+		Type:               vrouterv1.ConditionApplied,
+		Status:             metav1.ConditionFalse,
+		Reason:             "Applying",
+		Message:            c.Status.Message,
+		ObservedGeneration: generation,
+	})
 }
 
 // reasonConfigTooLarge is the Applied=False reason for an apply payload that
@@ -588,6 +689,7 @@ const reasonConfigTooLarge = "ConfigTooLarge"
 func (r *VRouterConfigReconciler) failConfigTooLarge(ctx context.Context, cfg *vrouterv1.VRouterConfig,
 	targetRebootTime *metav1.Time, tooLarge error) (ctrl.Result, error) {
 	logf.FromContext(ctx).Info("apply script too large, marking failed", "reason", tooLarge.Error())
+	meta.RemoveStatusCondition(&cfg.Status.Conditions, vrouterv1.ConditionRouterBusy)
 	cfg.Status.ExecPID = 0
 	cfg.Status.ExecStartedTime = nil
 	cfg.Status.ObservedGeneration = cfg.Generation

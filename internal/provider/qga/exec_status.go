@@ -16,6 +16,15 @@ limitations under the License.
 
 package qga
 
+import providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
+
+// MarkApplyBusy sets st.ApplyBusy when the apply script exited with
+// ApplyBusyExitCode. Only a provider that runs the apply script may call it:
+// another exit code 75 has no such meaning.
+func MarkApplyBusy(st *providertypes.ExecStatus) {
+	st.ApplyBusy = st.Exited && st.Signal == 0 && st.ExitCode == providertypes.ApplyBusyExitCode
+}
+
 // ExitResult converts the exitcode and signal fields of an exited
 // guest-exec-status reply into an exit code and a signal number. QGA sets
 // exitcode only for a normal exit and signal only for a process that a signal
