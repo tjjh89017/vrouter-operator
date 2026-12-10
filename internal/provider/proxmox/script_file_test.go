@@ -17,6 +17,7 @@ limitations under the License.
 package proxmox
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -49,6 +50,9 @@ type fakeGuestFS struct {
 	// failWrite and corruptWrite name a file-write, counted from 1, that
 	// fails or whose first byte changes on the way.
 	failWrite, corruptWrite int
+	// writeDelay holds the reply of each file-write after the data is
+	// written.
+	writeDelay time.Duration
 	// holdFirstWrite holds the first write until the second write is done,
 	// and holds every start until both writes are done.
 	holdFirstWrite bool
@@ -112,6 +116,7 @@ func (f *fakeGuestFS) handler(t *testing.T) http.Handler {
 		if f.holdFirstWrite && n == 2 {
 			close(f.secondWritten)
 		}
+		time.Sleep(f.writeDelay)
 		_, _ = w.Write([]byte(`{"data":null}`))
 	})
 	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
@@ -349,5 +354,36 @@ func TestExecScript_TooLargeMakesNoCall(t *testing.T) {
 	}
 	if n := calls.Load(); n != 0 {
 		t.Errorf("API calls = %d, want none", n)
+	}
+}
+
+// should end a transfer that passes its time bound, so the reconcile worker
+// is not held, and still remove the parts written so far after the bound has
+// passed.
+func TestExecScript_TransferTimeoutEndsSlowTransfer(t *testing.T) {
+	f := newFakeGuestFS(t)
+	f.writeDelay = 200 * time.Millisecond
+	p, srv := newCachedNodeProvider(f.handler(t))
+	defer srv.Close()
+	p.transferTimeout = 300 * time.Millisecond
+	// Six parts of 200 ms each take more than a second without the bound.
+	start := time.Now()
+	_, err := p.ExecScript(t.Context(), configForScript(t, qga.MaxScriptBytes), "", true)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ExecScript error = %v, want the deadline of the transfer", err)
+	}
+	if took := time.Since(start); took > 900*time.Millisecond {
+		t.Errorf("ExecScript took %s, want it ended near the 300 ms bound", took)
+	}
+	for _, argv := range f.guest.Execs() {
+		if argv[0] != "/bin/rm" {
+			t.Errorf("guest command %q ran, want only the removal", argv[:2])
+		}
+	}
+	if f.execs.Load() != 1 {
+		t.Errorf("agent/exec calls = %d, want only the removal", f.execs.Load())
+	}
+	if files := f.guest.Files(); len(files) != 0 {
+		t.Errorf("files after the transfer timed out: %q, want none", files)
 	}
 }

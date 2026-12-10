@@ -17,16 +17,20 @@ limitations under the License.
 package kubevirt
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/tjjh89017/vrouter-operator/internal/provider/qga"
 	"github.com/tjjh89017/vrouter-operator/internal/provider/qga/guesttest"
 )
 
@@ -49,6 +53,11 @@ type fakeGuestFS struct {
 	// failWrite and corruptWrite name a write, counted from 1, that fails or
 	// whose first byte changes on the way.
 	failWrite, corruptWrite int
+	// shortWrite names a write that keeps one byte less than it was sent
+	// and reports that count.
+	shortWrite int
+	// writeDelay holds the reply of each write after the data is written.
+	writeDelay time.Duration
 	// firstWriteHeld, when set, holds the first write until the second write
 	// is done, and holds every start until both writes are done.
 	firstWriteHeld bool
@@ -120,15 +129,25 @@ func (f *fakeGuestFS) handle(t *testing.T, arg string, uriLen int) string {
 		if n == f.corruptWrite {
 			data[0]++
 		}
+		if n == f.shortWrite {
+			data = data[:len(data)-1]
+		}
 		if f.firstWriteHeld && n == 1 {
 			f.wait(t)
 		}
 		f.mu.Lock()
-		f.guest.Append(f.handles[a.Handle], data)
+		p, open := f.handles[a.Handle]
+		if open {
+			f.guest.Append(p, data)
+		}
 		f.mu.Unlock()
+		if !open {
+			return `{"error":{"class":"GenericError","desc":"invalid handle"}}`
+		}
 		if f.firstWriteHeld && n == 2 {
 			close(f.secondWritten)
 		}
+		time.Sleep(f.writeDelay)
 		return fmt.Sprintf(`{"return":{"count":%d,"eof":false}}`, len(data))
 	case "guest-file-close":
 		f.mu.Lock()
@@ -219,5 +238,59 @@ func TestExecScript_RemovesScriptWhenStartFails(t *testing.T) {
 	}
 	if files := f.guest.Files(); len(files) != 0 {
 		t.Errorf("files after the failed start: %q, want none", files)
+	}
+}
+
+// should fail the dispatch and start nothing when the guest agent reports a
+// write shorter than its chunk, and remove the part file.
+func TestExecScript_ShortWriteStartsNothing(t *testing.T) {
+	f := newFakeGuestFS(t)
+	f.shortWrite = 2
+	p := New(qgaClients(t, f.server(t)), "vm1", "ns")
+	_, err := p.ExecScript(t.Context(), configForScript(t, qga.MaxScriptBytes), "", true)
+	if err == nil || !strings.Contains(err.Error(), "guest-file-write 2 of") ||
+		!strings.Contains(err.Error(), "the guest agent wrote") {
+		t.Fatalf("ExecScript error = %v, want the short write of write 2", err)
+	}
+	for _, argv := range f.guest.Execs() {
+		if argv[0] != "/bin/rm" {
+			t.Errorf("guest command %q ran, want only the removal", argv[:2])
+		}
+	}
+	if files := f.guest.Files(); len(files) != 0 {
+		t.Errorf("files after the short write: %q, want none", files)
+	}
+}
+
+// should end a transfer that passes its time bound, so the reconcile worker
+// is not held, and still close the handle and remove the part file after
+// the bound has passed.
+func TestExecScript_TransferTimeoutEndsSlowTransfer(t *testing.T) {
+	f := newFakeGuestFS(t)
+	f.writeDelay = 50 * time.Millisecond
+	clients := qgaClients(t, f.server(t))
+	clients.WriteChunk = RemoteWriteChunk
+	p := New(clients, "vm1", "ns")
+	p.transferTimeout = 300 * time.Millisecond
+	// 65 writes of 50 ms each take more than 3 seconds without the bound.
+	start := time.Now()
+	_, err := p.ExecScript(t.Context(), configForScript(t, qga.MaxScriptBytes), "", true)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ExecScript error = %v, want the deadline of the transfer", err)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("ExecScript took %s, want it ended near the 300 ms bound", took)
+	}
+	calls := f.executed()
+	if !slices.Contains(calls, "guest-file-close") {
+		t.Errorf("guest calls = %v, want the handle closed", calls)
+	}
+	for _, argv := range f.guest.Execs() {
+		if argv[0] != "/bin/rm" {
+			t.Errorf("guest command %q ran, want only the removal", argv[:2])
+		}
+	}
+	if files := f.guest.Files(); len(files) != 0 {
+		t.Errorf("files after the transfer timed out: %q, want none", files)
 	}
 }
