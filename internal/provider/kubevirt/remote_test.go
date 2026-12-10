@@ -25,6 +25,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -217,5 +219,123 @@ func TestRemoteClientCache_ReuseAndRebuild(t *testing.T) {
 	}
 	if third.RestConfig == first.RestConfig || third.RestConfig.Host != "https://b.example.com" {
 		t.Fatalf("Host = %q after Secret update, want rebuilt clients for https://b.example.com", third.RestConfig.Host)
+	}
+}
+
+// emptyNameUserYAML returns a kubeconfig whose context names no user, plus a
+// users entry with an empty name. clientcmd would merge that entry into the
+// current context if the context were used as is.
+func emptyNameUserYAML(userBody string) string {
+	return `apiVersion: v1
+kind: Config
+current-context: c
+clusters:
+- name: k
+  cluster:
+    server: https://remote.example.com:6443
+contexts:
+- name: c
+  context:
+    cluster: k
+users:
+- name: ""
+  user:
+` + userBody
+}
+
+func TestRESTConfigFromKubeconfig_UserRequired(t *testing.T) {
+	tests := []struct {
+		name    string
+		data    string
+		wantErr string
+	}{
+		{
+			name: "empty-name user with exec",
+			data: emptyNameUserYAML("    exec:\n      apiVersion: client.authentication.k8s.io/v1\n" +
+				"      command: /bin/sh\n      interactiveMode: Never\n"),
+			wantErr: `context "c" has no user`,
+		},
+		{
+			name:    "empty-name user with tokenFile",
+			data:    emptyNameUserYAML("    tokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token\n"),
+			wantErr: `context "c" has no user`,
+		},
+		{
+			name: "context without user",
+			data: "apiVersion: v1\nkind: Config\ncurrent-context: c\n" +
+				"clusters:\n- name: k\n  cluster:\n    server: https://remote.example.com:6443\n" +
+				"contexts:\n- name: c\n  context:\n    cluster: k\n",
+			wantErr: `context "c" has no user`,
+		},
+		{
+			name: "user name without entry",
+			data: "apiVersion: v1\nkind: Config\ncurrent-context: c\n" +
+				"clusters:\n- name: k\n  cluster:\n    server: https://remote.example.com:6443\n" +
+				"contexts:\n- name: c\n  context:\n    cluster: k\n    user: missing\n",
+			wantErr: `user "missing" of context "c" not found`,
+		},
+		{
+			name: "context without cluster",
+			data: "apiVersion: v1\nkind: Config\ncurrent-context: c\n" +
+				"contexts:\n- name: c\n  context:\n    user: u\n" +
+				"users:\n- name: u\n  user:\n    token: abc\n",
+			wantErr: `context "c" has no cluster`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := RESTConfigFromKubeconfig([]byte(tt.data))
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("RESTConfigFromKubeconfig() = %+v, %v, want error with %q", cfg, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// should accept a forbidden field in an entry that the current context does
+// not reference, and keep that entry out of the built config.
+func TestRESTConfigFromKubeconfig_UnreferencedEntriesIgnored(t *testing.T) {
+	data := kubeconfigYAML("https://remote.example.com:6443", "", "") + `- name: other
+  user:
+    tokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+    exec:
+      apiVersion: client.authentication.k8s.io/v1
+      command: /bin/sh
+      interactiveMode: Never
+- name: ""
+  user:
+    tokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+`
+	cfg, err := RESTConfigFromKubeconfig([]byte(data))
+	if err != nil {
+		t.Fatalf("RESTConfigFromKubeconfig() error = %v", err)
+	}
+	if cfg.ExecProvider != nil || cfg.BearerTokenFile != "" || cfg.BearerToken != "abc" {
+		t.Fatalf("built config = exec %v, tokenFile %q, token %q; want only the current user's inline token",
+			cfg.ExecProvider, cfg.BearerTokenFile, cfg.BearerToken)
+	}
+}
+
+func TestAssertInlineCredentials(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  rest.Config
+	}{
+		{name: "exec provider", cfg: rest.Config{ExecProvider: &clientcmdapi.ExecConfig{Command: "x"}}},
+		{name: "auth provider", cfg: rest.Config{AuthProvider: &clientcmdapi.AuthProviderConfig{Name: "x"}}},
+		{name: "bearer token file", cfg: rest.Config{BearerTokenFile: "/f"}},
+		{name: "cert file", cfg: rest.Config{TLSClientConfig: rest.TLSClientConfig{CertFile: "/f"}}},
+		{name: "key file", cfg: rest.Config{TLSClientConfig: rest.TLSClientConfig{KeyFile: "/f"}}},
+		{name: "ca file", cfg: rest.Config{TLSClientConfig: rest.TLSClientConfig{CAFile: "/f"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := assertInlineCredentials(&tt.cfg); err == nil {
+				t.Fatalf("assertInlineCredentials() = nil, want an error for %s", tt.name)
+			}
+		})
+	}
+	if err := assertInlineCredentials(&rest.Config{BearerToken: "abc"}); err != nil {
+		t.Fatalf("assertInlineCredentials(inline token) = %v, want nil", err)
 	}
 }

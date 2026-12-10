@@ -1235,12 +1235,12 @@ type KubeconfigRef struct {
 
 **Kubeconfig rules.** The kubeconfig comes from a Secret that a namespace tenant controls, and the operator uses it inside its own pod. The provider therefore:
 
-- parses the Secret data with `clientcmd.Load` and builds the `rest.Config` with a non-interactive client config. It uses no loading rules, so it reads no files and no environment variables (`KUBECONFIG`, in-cluster service account);
-- uses the `current-context` only; a missing `current-context`, context, cluster or user, or a cluster without `server`, is an error;
-- accepts inline credentials only, and rejects these fields of the current-context's cluster and user, naming the field in the error: `exec` and `auth-provider` (would run a binary or a plugin in the operator pod), `tokenFile`, `client-certificate`, `client-key` and `certificate-authority` (would read a file in the operator pod, for example its own service account token). Use `token`, `client-certificate-data`, `client-key-data` and `certificate-authority-data` instead;
+- parses the Secret data with `clientcmd.Load` and builds the `rest.Config` with a non-interactive client config. It uses no loading rules, so it reads no kubeconfig file and no `KUBECONFIG` or in-cluster service account settings. (The HTTP transport still follows the operator's own proxy environment variables, such as `HTTPS_PROXY`, unless the kubeconfig sets `proxy-url`);
+- uses the `current-context` only. The current-context must be set and must exist; its context must name a cluster and a user, and both entries must exist. Each missing part is an error, and so is a cluster without `server`. A context without `user` is an error, so clientcmd can never merge in a `users` entry with an empty name;
+- copies only that context, that cluster and that user into a new kubeconfig, and validates and builds from that copy, not from the original. Other entries are not checked and never reach the built config;
+- accepts inline credentials only, and rejects these fields of the selected cluster and user, naming the field in the error: `exec` and `auth-provider` (would run a binary or a plugin in the operator pod), `tokenFile`, `client-certificate`, `client-key` and `certificate-authority` (would read a file in the operator pod, for example its own service account token). Use `token`, `client-certificate-data`, `client-key-data` and `certificate-authority-data` instead;
+- checks the built `rest.Config` again: `ExecProvider` and `AuthProvider` must be nil, and `BearerTokenFile`, `CertFile`, `KeyFile` and `CAFile` must be empty. A failure is an error;
 - allows `insecure-skip-tls-verify` and `proxy-url`.
-
-Entries that the current-context does not reference are not checked, because they are never used.
 
 #### 9.6.1 Remote client cache
 
