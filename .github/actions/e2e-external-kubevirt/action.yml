@@ -1,0 +1,310 @@
+name: 'E2E External KubeVirt'
+description: >-
+  Stand up two clusters on one runner: host k3s with KubeVirt and a real
+  DozenOS guest (remote cluster), and a k3d cluster without KubeVirt that runs
+  the operator. Run the external-kubevirt-e2e ginkgo suite.
+
+# Acceptance gate for issue #4 (VRouterTarget provider.kubevirt.kubeconfig).
+# The suite owns operator image build/import, `make install`/`make deploy`,
+# the remote identity and the kubeconfig Secrets; this action only provisions
+# the two clusters. cert-manager goes on the operator cluster only.
+
+inputs:
+  k3s-version:
+    description: 'k3s version for the host cluster and the k3d node image'
+    required: true
+  kubevirt-version:
+    description: 'KubeVirt release installed on the remote cluster'
+    required: true
+  cert-manager-version:
+    description: 'cert-manager release; must match test/utils/utils.go'
+    required: true
+  k3d-version:
+    description: 'k3d release that creates the operator cluster'
+    required: true
+  k3d-sha256:
+    description: 'sha256 of the k3d-linux-amd64 binary of k3d-version'
+    required: true
+  dozenos-version-json-url:
+    description: 'DozenOS version.json URL (latest nightly by default)'
+    required: true
+  router-containerdisk:
+    description: 'Guest containerDisk tag surfaced via E2E_ROUTER_CONTAINERDISK'
+    required: true
+
+runs:
+  using: 'composite'
+  steps:
+    - uses: actions/setup-go@v7
+      with:
+        go-version-file: go.mod
+
+    - name: Set cluster parameters
+      shell: bash
+      run: |
+        set -euo pipefail
+        {
+          echo "E2E_DOCKER_NETWORK=vrouter-e2e"
+          echo "E2E_DOCKER_SUBNET=172.30.0.0/24"
+          echo "E2E_DOCKER_GATEWAY=172.30.0.1"
+          echo "K3D_CLUSTER=vrouter-op"
+          echo "E2E_REMOTE_KUBECONFIG=/etc/rancher/k3s/k3s.yaml"
+          echo "E2E_REMOTE_API_SERVER=https://host.k3d.internal:6443"
+          echo "E2E_OPERATOR_KUBECONFIG=${RUNNER_TEMP}/operator.kubeconfig"
+        } >> "$GITHUB_ENV"
+
+    - name: Enable KVM access via udev rule
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+          | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+        sudo udevadm control --reload-rules
+        sudo udevadm trigger --name-match=kvm
+
+    - name: Require /dev/kvm (fail fast if absent)
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ -e /dev/kvm ]; then
+          ls -l /dev/kvm
+        else
+          echo "::error::/dev/kvm not present — hardware virtualization is required." >&2
+          exit 1
+        fi
+
+    - name: Raise inotify limits
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo sysctl fs.inotify.max_user_watches=1048576
+        sudo sysctl fs.inotify.max_user_instances=8192
+
+    # Ubuntu 26.04 sets kernel.apparmor_restrict_unprivileged_unconfined=1.
+    # From linux-azure 7.0.0-1019 the kernel stacks it as the label
+    # cri-containerd.apparmor.d//&unconfined, which blocks QEMU signalling its
+    # vCPU threads (cpus_kick_thread: Permission denied). Remove this step once
+    # k3s ships a containerd with containerd/containerd#14487.
+    - name: Work around Ubuntu 26.04 AppArmor stacking (containerd/containerd#14485)
+      shell: bash
+      run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_unconfined=0
+
+    - name: Install k3d
+      shell: bash
+      env:
+        K3D_VERSION: ${{ inputs.k3d-version }}
+        K3D_SHA256: ${{ inputs.k3d-sha256 }}
+      run: |
+        set -euo pipefail
+        curl -sfL -o "${RUNNER_TEMP}/k3d" \
+          "https://github.com/k3d-io/k3d/releases/download/${K3D_VERSION}/k3d-linux-amd64"
+        echo "${K3D_SHA256}  ${RUNNER_TEMP}/k3d" | sha256sum -c -
+        sudo install -m 0755 "${RUNNER_TEMP}/k3d" /usr/local/bin/k3d
+        k3d version
+
+    - name: Create the Docker network for the operator cluster
+      shell: bash
+      run: |
+        set -euo pipefail
+        docker network create --driver bridge \
+          --subnet "${E2E_DOCKER_SUBNET}" --gateway "${E2E_DOCKER_GATEWAY}" \
+          "${E2E_DOCKER_NETWORK}"
+        docker network inspect "${E2E_DOCKER_NETWORK}"
+
+    # The operator pods reach this API server through host.k3d.internal, which
+    # k3d resolves to the Docker network gateway, so both names go in the
+    # serving certificate.
+    - name: Install k3s (remote cluster)
+      shell: bash
+      env:
+        K3S_VERSION: ${{ inputs.k3s-version }}
+      run: |
+        set -euo pipefail
+        curl -sfL https://get.k3s.io \
+          | INSTALL_K3S_VERSION="${K3S_VERSION}" sh -s - --write-kubeconfig-mode 644 \
+              --tls-san host.k3d.internal --tls-san "${E2E_DOCKER_GATEWAY}"
+        export KUBECONFIG="${E2E_REMOTE_KUBECONFIG}"
+        kubectl wait --for=condition=Ready node --all --timeout=120s
+        kubectl get nodes -o wide
+
+    - name: Install KubeVirt (remote cluster)
+      shell: bash
+      env:
+        KUBEVIRT_VERSION: ${{ inputs.kubevirt-version }}
+      run: |
+        set -euo pipefail
+        export KUBECONFIG="${E2E_REMOTE_KUBECONFIG}"
+        kubectl apply -f "https://github.com/kubevirt/kubevirt/releases/download/${KUBEVIRT_VERSION}/kubevirt-operator.yaml"
+        kubectl -n kubevirt rollout status deployment/virt-operator --timeout=300s
+        kubectl apply -f "https://github.com/kubevirt/kubevirt/releases/download/${KUBEVIRT_VERSION}/kubevirt-cr.yaml"
+        kubectl -n kubevirt wait kubevirt/kubevirt --for=condition=Available --timeout=10m
+
+    - name: Build & import DozenOS guest containerDisk (remote cluster)
+      shell: bash
+      env:
+        DOZENOS_VERSION_JSON_URL: ${{ inputs.dozenos-version-json-url }}
+        E2E_ROUTER_CONTAINERDISK: ${{ inputs.router-containerdisk }}
+      run: |
+        set -euo pipefail
+        work="${RUNNER_TEMP}/dozenos"
+        mkdir -p "$work"
+
+        curl -sfL "${DOZENOS_VERSION_JSON_URL}" -o "$work/version.json"
+
+        sel='.artifacts[] | select(.flavor=="kvm" and .format=="qcow2" and .install_type=="fresh-install")'
+        version="$(jq -r '.version' "$work/version.json")"
+        url="$(jq -r "$sel | .url"     "$work/version.json")"
+        sha="$(jq -r "$sel | .sha256"  "$work/version.json")"
+
+        echo "DozenOS version: ${version}"
+        echo "Artifact url:    ${url}"
+        echo "E2E_ROUTER_VERSION=${version}" >> "$GITHUB_ENV"
+
+        if [ -z "$url" ] || [ "$url" = "null" ]; then
+          echo "No kvm/qcow2 fresh-install artifact found in version.json" >&2
+          exit 1
+        fi
+
+        curl -sfL "$url" -o "$work/disk.qcow2"
+        echo "${sha}  ${work}/disk.qcow2" | sha256sum -c -
+
+        cat > "$work/Dockerfile" <<'DOCKERFILE'
+        FROM scratch
+        ADD --chown=107:107 disk.qcow2 /disk/
+        DOCKERFILE
+
+        docker build -t "${E2E_ROUTER_CONTAINERDISK}" "$work"
+        docker save "${E2E_ROUTER_CONTAINERDISK}" | sudo k3s ctr images import -
+        sudo k3s ctr images ls | grep -i "dozenos-e2e" \
+          || { echo "guest containerDisk image missing from containerd" >&2; exit 1; }
+
+    - name: Create the k3d operator cluster
+      shell: bash
+      env:
+        K3S_VERSION: ${{ inputs.k3s-version }}
+      run: |
+        set -euo pipefail
+        k3d cluster create "${K3D_CLUSTER}" \
+          --image "rancher/k3s:${K3S_VERSION/+/-}" \
+          --network "${E2E_DOCKER_NETWORK}" \
+          --servers 1 --agents 0 --no-lb \
+          --api-port 127.0.0.1:16443 \
+          --k3s-arg "--disable=traefik@server:0" \
+          --k3s-arg "--disable=servicelb@server:0" \
+          --k3s-arg "--cluster-cidr=10.52.0.0/16@server:0" \
+          --k3s-arg "--service-cidr=10.53.0.0/16@server:0" \
+          --kubeconfig-update-default=false \
+          --wait --timeout 180s
+        k3d kubeconfig get "${K3D_CLUSTER}" > "${E2E_OPERATOR_KUBECONFIG}"
+        chmod 600 "${E2E_OPERATOR_KUBECONFIG}"
+        echo "KUBECONFIG=${E2E_OPERATOR_KUBECONFIG}" >> "$GITHUB_ENV"
+        export KUBECONFIG="${E2E_OPERATOR_KUBECONFIG}"
+        kubectl wait --for=condition=Ready node --all --timeout=120s
+        kubectl get nodes -o wide
+
+    - name: Install cert-manager (operator cluster)
+      shell: bash
+      env:
+        CERT_MANAGER_VERSION: ${{ inputs.cert-manager-version }}
+      run: |
+        set -euo pipefail
+        kubectl apply -f "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml"
+        kubectl -n cert-manager rollout status deployment/cert-manager --timeout=8m
+        kubectl -n cert-manager rollout status deployment/cert-manager-webhook --timeout=8m
+        kubectl -n cert-manager rollout status deployment/cert-manager-cainjector --timeout=8m
+        kubectl -n cert-manager get pods -o wide
+
+    - name: Check that operator pods reach the remote API server
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "Remote serving certificate matches host.k3d.internal (CA check on):"
+        kubectl --kubeconfig "${E2E_REMOTE_KUBECONFIG}" config view --raw \
+          -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > "${RUNNER_TEMP}/remote-ca.crt"
+        curl -sS -o /dev/null -w 'host -> remote: HTTP %{http_code}\n' --max-time 10 \
+          --cacert "${RUNNER_TEMP}/remote-ca.crt" \
+          --resolve "host.k3d.internal:6443:${E2E_DOCKER_GATEWAY}" \
+          "${E2E_REMOTE_API_SERVER}/version"
+
+        cat <<EOF | kubectl apply -f -
+        apiVersion: v1
+        kind: Pod
+        metadata:
+          name: remote-api-check
+          namespace: default
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: curl
+              image: curlimages/curl:8.11.1
+              command: ["curl", "-sS", "-k", "-o", "/dev/null", "-w", "pod -> remote: HTTP %{http_code}\n",
+                        "--max-time", "10", "${E2E_REMOTE_API_SERVER}/version"]
+        EOF
+        if kubectl -n default wait pod/remote-api-check \
+             --for=jsonpath='{.status.phase}'=Succeeded --timeout=180s; then
+          kubectl -n default logs remote-api-check
+          kubectl -n default delete pod remote-api-check --wait=false
+          exit 0
+        fi
+        set +e
+        echo "::error::a pod in the operator cluster cannot reach ${E2E_REMOTE_API_SERVER}"
+        kubectl -n default describe pod remote-api-check
+        kubectl -n default logs remote-api-check
+        kubectl -n kube-system get configmap coredns -o yaml
+        sudo ufw status
+        sudo iptables -S INPUT
+        docker network inspect "${E2E_DOCKER_NETWORK}"
+        exit 1
+
+    - name: Run external KubeVirt e2e suite
+      shell: bash
+      env:
+        CERT_MANAGER_INSTALL_SKIP: "true"
+        E2E_ROUTER_CONTAINERDISK: ${{ inputs.router-containerdisk }}
+      run: |
+        set -euo pipefail
+        # E2E_TIMEOUT stays below the caller job's timeout-minutes so a hang
+        # is reported by `go test` (with goroutine dumps), not a runner kill.
+        make test-e2e E2E_CLUSTER=k3d GINKGO_LABEL_FILTER='external-kubevirt-e2e' E2E_TIMEOUT=30m
+
+    # Prints no Secret data: Secrets are listed by name only.
+    - name: Collect diagnostics on failure
+      if: failure()
+      shell: bash
+      run: |
+        set +e
+        echo "===== DIAGNOSTICS ====="
+        echo "Guest version: ${E2E_ROUTER_VERSION:-unknown}"
+        echo "Kernel: $(uname -r)"
+        sysctl kernel.apparmor_restrict_unprivileged_unconfined
+        echo "===== host ====="
+        docker ps -a
+        docker network inspect "${E2E_DOCKER_NETWORK}"
+        k3d cluster list
+        docker logs "k3d-${K3D_CLUSTER}-server-0" --tail 200
+        sudo ufw status
+        sudo iptables -S INPUT
+        echo "----- AppArmor denials (dmesg) -----"
+        sudo dmesg | grep -i 'apparmor="DENIED"' || true
+
+        echo "===== operator cluster (k3d) ====="
+        export KUBECONFIG="${E2E_OPERATOR_KUBECONFIG}"
+        kubectl get nodes -o wide
+        kubectl get pods -A -o wide
+        kubectl get crd
+        kubectl get vroutertargets,vrouterconfigs -A -o yaml
+        kubectl get secrets -n default
+        kubectl -n vrouter-operator-system logs deployment/vrouter-operator-controller-manager --all-containers --tail=300
+        kubectl get events -A --sort-by=.lastTimestamp
+
+        echo "===== remote cluster (host k3s) ====="
+        export KUBECONFIG="${E2E_REMOTE_KUBECONFIG}"
+        kubectl get nodes -o wide
+        kubectl get vm,vmi -A -o wide
+        kubectl get pods -A -o wide
+        kubectl -n kubevirt get kubevirt kubevirt -o yaml
+        kubectl -n vrouter-remote get serviceaccount,role,rolebinding -o yaml
+        kubectl -n vrouter-remote describe vmi
+        kubectl -n vrouter-remote logs -l kubevirt.io=virt-launcher --all-containers --tail=100
+        kubectl -n kubevirt logs -l kubevirt.io=virt-handler --all-containers --tail=200
+        kubectl get events -A --sort-by=.lastTimestamp
