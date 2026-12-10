@@ -265,7 +265,9 @@ runs:
         set -euo pipefail
         # E2E_TIMEOUT stays below the caller job's timeout-minutes so a hang
         # is reported by `go test` (with goroutine dumps), not a runner kill.
-        make test-e2e E2E_CLUSTER=k3d GINKGO_LABEL_FILTER='external-kubevirt-e2e' E2E_TIMEOUT=30m
+        # fail-on-empty fails the run if the label filter matches no spec.
+        make test-e2e E2E_CLUSTER=k3d GINKGO_LABEL_FILTER='external-kubevirt-e2e' E2E_TIMEOUT=30m \
+          GINKGO_EXTRA_FLAGS=-ginkgo.fail-on-empty
 
     # Prints no Secret data: Secrets are listed by name only.
     - name: Collect diagnostics on failure
