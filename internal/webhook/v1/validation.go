@@ -59,6 +59,14 @@ func validateProviderConfig(provider vrouterv1.ProviderConfig, namespace string)
 		if provider.KubeVirt.Name == "" {
 			return fmt.Errorf("provider.kubevirt.name must not be empty")
 		}
+		if kc := provider.KubeVirt.Kubeconfig; kc != nil {
+			if kc.SecretRef.Name == "" {
+				return fmt.Errorf("provider.kubevirt.kubeconfig.secretRef.name must be set")
+			}
+			if kc.SecretRef.Key == "" {
+				return fmt.Errorf("provider.kubevirt.kubeconfig.secretRef.key must be set")
+			}
+		}
 	case vrouterv1.ProviderProxmox:
 		if provider.Proxmox == nil {
 			return fmt.Errorf("provider.proxmox must be set when type is proxmox")
