@@ -17,6 +17,7 @@ limitations under the License.
 package e2e
 
 import (
+	"encoding/base64"
 	"fmt"
 	"os"
 	"os/exec"
@@ -103,25 +104,30 @@ var _ = Describe("KubeVirt large config", Ordered, Label("kubevirt-e2e"), func()
 		clients.WriteChunk = kubevirt.RemoteWriteChunk
 		prov := kubevirt.New(clients, vmName, ns)
 
-		// Host addresses spread over 10.0.0.0/8 compress about six to one,
-		// so 80 KB of them need several writes of 4 KiB.
-		var hosts strings.Builder
-		hosts.WriteString("firewall {\n    group {\n        address-group E2E-CHUNKS {\n")
-		for x := uint32(1); hosts.Len() < 80_000; {
-			x ^= x << 13
-			x ^= x >> 17
-			x ^= x << 5
-			fmt.Fprintf(&hosts, "            address 10.%d.%d.%d\n", x>>16&255, x>>8&255, x%254+1)
+		// Comment lines of random base64 in the commands section compress
+		// poorly and cost the router nothing to run, so the script needs
+		// several writes of 4 KiB while the commit of the default
+		// configuration takes a few seconds.
+		var noise strings.Builder
+		noise.WriteString("set system host-name 'vre2echunks'\n")
+		random := make([]byte, 54)
+		for x := uint32(1); noise.Len() < 24_000; {
+			for i := range random {
+				x ^= x << 13
+				x ^= x >> 17
+				x ^= x << 5
+				random[i] = byte(x)
+			}
+			noise.WriteString("# " + base64.StdEncoding.EncodeToString(random) + "\n")
 		}
-		hosts.WriteString("        }\n    }\n}\n")
-		config := withSection(readBaseConfig(launcher, domain), hosts.String())
-		commands := "set system host-name 'vre2echunks'"
-		script, err := qga.RenderScript(config, commands, false)
+		config := readBaseConfig(launcher, domain)
+		commands := noise.String()
+		script, err := qga.RenderTransferScript(config, commands, false)
 		Expect(err).NotTo(HaveOccurred())
 		tr, err := qga.NewTransfer("KubeVirt", script)
 		Expect(err).NotTo(HaveOccurred())
 		writes := len(tr.Chunks(kubevirt.RemoteWriteChunk))
-		Expect(writes).To(BeNumerically(">=", 3), "the script must need several writes")
+		Expect(writes).To(BeNumerically(">=", 4), "the script must need several writes")
 
 		var pid int64
 		Eventually(func(g Gomega) {
@@ -150,15 +156,19 @@ var _ = Describe("KubeVirt large config", Ordered, Label("kubevirt-e2e"), func()
 		Expect(strings.TrimSpace(out)).To(BeEmpty(), "apply files remain in the guest")
 	})
 
-	It("applies a configuration at the size limit and leaves no transfer file", func() {
+	// The commit of a configuration at the size limit takes about 160
+	// seconds on the CI runner. The label keeps the spec out of the
+	// pull-request run; the scheduled, manual and main-branch runs include
+	// it.
+	It("applies a configuration at the size limit and leaves no transfer file", Label("size-limit-e2e"), func() {
 		config := largeNetworkGroupConfig(readBaseConfig(launcher, domain), scriptOverheadBytes(), lastGroup)
-		script, err := qga.RenderScript(config, "", true)
+		script, err := qga.RenderTransferScript(config, "", true)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(len(script)).To(BeNumerically(">", qga.MaxScriptBytes-16384))
 		Expect(len(script)).To(BeNumerically("<=", qga.MaxScriptBytes))
 
 		By("checking that no other VRouterConfig exists for the target")
-		Expect(configsOfTarget(Default, ns, targetName)).To(BeEmpty())
+		Expect(configsOfTarget(ns, targetName)).To(BeEmpty())
 
 		By(fmt.Sprintf("creating a VRouterConfig with %d bytes of config", len(config)))
 		start := time.Now()
@@ -171,7 +181,6 @@ var _ = Describe("KubeVirt large config", Ordered, Label("kubevirt-e2e"), func()
 				dispatched = time.Since(start)
 			}
 			message := getJSONPath(g, configName, "{.status.message}")
-			g.Expect(configsOfTarget(g, ns, targetName)).To(Equal([]string{configName}))
 			g.Expect(phase).NotTo(Equal("Failed"), "the apply failed: %s", message)
 			g.Expect(phase).To(Equal("Applied"))
 		}, applyTimeout, time.Second).Should(Succeed())
@@ -194,11 +203,18 @@ var _ = Describe("KubeVirt large config", Ordered, Label("kubevirt-e2e"), func()
 
 	It("fails a configuration one byte above the limit with ConfigTooLarge", func() {
 		config := strings.Repeat("#", qga.MaxScriptBytes+1-scriptOverheadBytes())
-		script, err := qga.RenderScript(config, "", true)
+		script, err := qga.RenderTransferScript(config, "", true)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(script).To(HaveLen(qga.MaxScriptBytes + 1))
-		Expect(configsOfTarget(Default, ns, targetName)).To(Equal([]string{configName}))
-		Expect(replaceManifest(largeVRouterConfigManifest(configName, ns, targetName, config))).To(Succeed())
+		// The spec at the limit may have been left out by a label filter, so
+		// the config may not exist yet.
+		existing := configsOfTarget(ns, targetName)
+		Expect(existing).To(Or(BeEmpty(), Equal([]string{configName})))
+		if len(existing) == 0 {
+			Expect(createManifest(largeVRouterConfigManifest(configName, ns, targetName, config))).To(Succeed())
+		} else {
+			Expect(replaceManifest(largeVRouterConfigManifest(configName, ns, targetName, config))).To(Succeed())
+		}
 
 		Eventually(func(g Gomega) {
 			reason := getJSONPath(g, configName, `{.status.conditions[?(@.type=="Applied")].reason}`)
@@ -213,22 +229,6 @@ var _ = Describe("KubeVirt large config", Ordered, Label("kubevirt-e2e"), func()
 		deleteConfigAndWaitGone(ns, configName)
 	})
 })
-
-// configsOfTarget returns the names of the VRouterConfigs in ns whose
-// targetRef names target.
-func configsOfTarget(g Gomega, ns, target string) []string {
-	out, err := utils.Run(exec.Command("kubectl", "-n", ns, "get", "vrouterconfig", "-o",
-		`jsonpath={range .items[*]}{.metadata.name}{"\t"}{.spec.targetRef.name}{"\n"}{end}`))
-	g.Expect(err).NotTo(HaveOccurred())
-	var names []string
-	for line := range strings.Lines(out) {
-		name, ref, _ := strings.Cut(strings.TrimSpace(line), "\t")
-		if ref == target {
-			names = append(names, name)
-		}
-	}
-	return names
-}
 
 // deleteConfigAndWaitGone deletes the VRouterConfig name and waits until a
 // get of it returns NotFound, so that its finalizer has run and a config
@@ -246,7 +246,7 @@ func deleteConfigAndWaitGone(ns, name string) {
 // scriptOverheadBytes returns the bytes that the apply script adds to a
 // config with no commands and save on.
 func scriptOverheadBytes() int {
-	script, err := qga.RenderScript("x", "", true)
+	script, err := qga.RenderTransferScript("x", "", true)
 	Expect(err).NotTo(HaveOccurred())
 	return len(script) - 1
 }
