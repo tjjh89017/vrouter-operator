@@ -133,7 +133,8 @@ func (r *VRouterTargetReconciler) secretToVRouterTargets(ctx context.Context, ob
 func (r *VRouterTargetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&vrouterv1.VRouterTarget{}).
-		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.secretToVRouterTargets))
+		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.secretToVRouterTargets)).
+		WithOptions(providerControllerOptions())
 	if !r.SkipVMIWatch {
 		b = b.Watches(&kubevirtv1.VirtualMachineInstance{}, handler.EnqueueRequestsFromMapFunc(r.vmiToVRouterTargets))
 	}

@@ -478,6 +478,12 @@ If multiple namespaces need to target VMs on the same Proxmox cluster, co-locate
 
 ## 7. Controllers
 
+**Reconcile concurrency.** The controllers whose reconcile calls a provider endpoint run 4 workers each (`MaxConcurrentReconciles: 4`, the `maxConcurrentReconciles` constant in `internal/controller/concurrency.go`): VRouterController (§7.2), ProxmoxClusterController (§7.3) and VRouterTargetController (§7.6). A provider call can wait up to a request timeout on a slow or silent endpoint (for example 30s per Proxmox HTTP request); with one worker, that wait delays every other object of the same controller. The value is fixed; there is no flag. BindingController and the no-op VRouterTemplate/VRouterParams reconcilers keep 1 worker: they make no provider calls, so more workers would add nothing.
+
+The guarantee that makes this safe: the controller-runtime workqueue never gives one object key to two workers at the same time. If the key is added again while a worker holds it, the next reconcile of that key starts only after the current one ends. So reconciles of one object stay serial (every per-object rule below — the `execPID` handling, the generation check, the ProxmoxCluster sync interval — is unchanged), and only reconciles of different objects run in parallel. The reconcilers keep no state across reconciles: each one builds its provider fresh (§7.6), so per-reconcile provider fields such as the KubeVirt provider's cached VMI and virt-launcher pod are never shared between workers. The shared in-process state is safe for concurrent use: the vrouter-daemon provider's connection pool and exec registry (a mutex and a `sync.Map`), the remote KubeVirt client cache (one mutex over the cached Secret read, the compare and the local build; a reconcile that already holds clients keeps them when the Secret changes, and the next reconcile gets the rebuilt ones), and the two shared Proxmox HTTP clients (`http.Client` is safe for concurrent use, and `MaxIdleConnsPerHost` 16 covers the 12 provider-facing workers).
+
+One consequence: two different VRouterConfigs that reference the same VRouterTarget can now dispatch to that router at the same time. This is a misconfiguration (each apply loads a full config, so the two overwrite each other), and with one worker their scripts could already overlap, because `ExecScript` returns before the script ends. The parallel workers only widen that window.
+
 ### 7.1 BindingController
 
 | Item | Description |

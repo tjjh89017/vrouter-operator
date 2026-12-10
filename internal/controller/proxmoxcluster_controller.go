@@ -494,6 +494,7 @@ func (r *ProxmoxClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&vrouterv1.ProxmoxCluster{}).
 		Watches(&vrouterv1.VRouterTarget{}, handler.EnqueueRequestsFromMapFunc(r.clusterForTarget)).
+		WithOptions(providerControllerOptions()).
 		Named("proxmoxcluster").
 		Complete(r)
 }
