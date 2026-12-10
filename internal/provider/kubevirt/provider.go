@@ -124,7 +124,7 @@ func (p *Provider) CheckReady(ctx context.Context) error {
 	}
 	substate := strings.TrimSpace(out)
 	if substate != "exited" {
-		return fmt.Errorf("%s not ready (substate=%s)", unit, substate)
+		return fmt.Errorf("%s not ready (substate=%s)", unit, providertypes.Truncate(substate, providertypes.MaxEmbeddedText))
 	}
 	return nil
 }
@@ -298,7 +298,7 @@ func (p *Provider) runQGA(ctx context.Context, agentCmd string) (string, error) 
 	stdout, stderr, err := p.execInPod(ctx, pod.Namespace, pod.Name,
 		[]string{"virsh", "qemu-agent-command", domain, agentCmd})
 	if err != nil {
-		return "", fmt.Errorf("virsh exec failed (stderr: %s): %w", truncateForError(stderr), err)
+		return "", fmt.Errorf("virsh exec failed (stderr: %s): %w", providertypes.Truncate(stderr, providertypes.MaxEmbeddedText), err)
 	}
 
 	// QGA errors are returned as JSON {"error": {...}} in stdout.
@@ -308,7 +308,7 @@ func (p *Provider) runQGA(ctx context.Context, agentCmd string) (string, error) 
 		} `json:"error"`
 	}
 	if err := json.Unmarshal([]byte(stdout), &qgaErr); err == nil && qgaErr.Error != nil {
-		return "", fmt.Errorf("QGA error: %s", qgaErr.Error.Desc)
+		return "", fmt.Errorf("QGA error: %s", providertypes.Truncate(qgaErr.Error.Desc, providertypes.MaxEmbeddedText))
 	}
 	return stdout, nil
 }
@@ -413,19 +413,6 @@ func (b *limitedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
-}
-
-// maxErrorStderr is how much of an exec's stderr goes into an error text. The
-// error can end up in a status condition message, which the CRD limits to
-// 32768 characters.
-const maxErrorStderr = 2048
-
-// truncateForError shortens s to maxErrorStderr bytes and marks the cut.
-func truncateForError(s string) string {
-	if len(s) <= maxErrorStderr {
-		return s
-	}
-	return fmt.Sprintf("%s...(truncated, %d bytes total)", s[:maxErrorStderr], len(s))
 }
 
 // explainUpgradeFailure adds the version requirement to a WebSocket upgrade

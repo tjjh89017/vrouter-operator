@@ -29,8 +29,14 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
 )
 
 // execFrames are stack frame prefixes that only an exec stream goroutine has.
@@ -286,13 +292,18 @@ func wsBinaryFrame(payload []byte) []byte {
 	return append(frame, payload...)
 }
 
-// floodingServer completes the v5 upgrade and then streams stdout frames
-// until the client closes the connection.
-func floodingServer(t *testing.T) *httptest.Server {
+// Stream channels of the v5.channel.k8s.io exec protocol.
+const (
+	channelStdout byte = 1
+	channelStderr byte = 2
+	channelError  byte = 3
+)
+
+// v5Server completes the v5 upgrade and then calls serve with the hijacked
+// connection.
+func v5Server(t *testing.T, serve func(conn net.Conn)) *httptest.Server {
 	t.Helper()
 	conns := &serverConns{}
-	chunk := append([]byte{1}, []byte(strings.Repeat("x", 32<<10))...) // channel 1 = stdout
-	frame := wsBinaryFrame(chunk)
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := r.Header.Get("Sec-Websocket-Key")
 		sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")) //nolint:gosec
@@ -307,11 +318,7 @@ func floodingServer(t *testing.T) *httptest.Server {
 		if rw.Flush() != nil {
 			return
 		}
-		for {
-			if _, err := conn.Write(frame); err != nil {
-				return
-			}
-		}
+		serve(conn)
 	}))
 	t.Cleanup(func() {
 		conns.closeAll()
@@ -320,11 +327,46 @@ func floodingServer(t *testing.T) *httptest.Server {
 	return ts
 }
 
+// floodingServer streams frames on one channel until the client closes the
+// connection.
+func floodingServer(t *testing.T, channel byte) *httptest.Server {
+	t.Helper()
+	frame := wsBinaryFrame(append([]byte{channel}, []byte(strings.Repeat("x", 32<<10))...))
+	return v5Server(t, func(conn net.Conn) {
+		for {
+			if _, err := conn.Write(frame); err != nil {
+				return
+			}
+		}
+	})
+}
+
+// scriptedExecServer sends stdout, stderr and the status JSON of one exec,
+// and then closes the connection.
+func scriptedExecServer(t *testing.T, stdout, stderr, status string) *httptest.Server {
+	t.Helper()
+	return v5Server(t, func(conn net.Conn) {
+		for _, f := range []struct {
+			channel byte
+			data    string
+		}{{channelStdout, stdout}, {channelStderr, stderr}, {channelError, status}} {
+			if f.data == "" {
+				continue
+			}
+			if _, err := conn.Write(wsBinaryFrame(append([]byte{f.channel}, f.data...))); err != nil {
+				return
+			}
+		}
+		_, _ = conn.Write([]byte{0x88, 0x02, 0x03, 0xE8}) // close frame, code 1000
+		_ = conn.Close()
+	})
+}
+
 // should stop an exec whose output passes ExecOutputLimit with a clear error,
 // well before the exec timeout, and keep at most the limit in memory.
 func TestExecInPod_OutputLimit(t *testing.T) {
 	const limit = 256 << 10
-	ts := floodingServer(t)
+	ts := floodingServer(t, channelStdout)
 	clients := testClients(t, ts.URL, 10*time.Second)
 	clients.ExecOutputLimit = limit
 	p := New(clients, "vm1", "ns")
@@ -342,23 +384,70 @@ func TestExecInPod_OutputLimit(t *testing.T) {
 	assertNoExecGoroutines(t)
 }
 
-func TestRemoteClientCache_SetsExecOutputLimit(t *testing.T) {
-	if got := NewRemoteClientCache(newRemoteTestScheme(t)).execOutputLimit; got != RemoteExecOutputLimit {
-		t.Fatalf("execOutputLimit = %d, want %d", got, RemoteExecOutputLimit)
+// should apply ExecOutputLimit to stderr as well as stdout.
+func TestExecInPod_OutputLimitStderr(t *testing.T) {
+	const limit = 256 << 10
+	ts := floodingServer(t, channelStderr)
+	clients := testClients(t, ts.URL, 10*time.Second)
+	clients.ExecOutputLimit = limit
+	p := New(clients, "vm1", "ns")
+	_, stderr, err := p.execInPod(t.Context(), "ns", "virt-launcher-vm1", []string{"true"})
+	if err == nil || !errors.Is(err, errExecOutputTooLarge) || !strings.Contains(err.Error(), "stderr passed") {
+		t.Fatalf("error = %v, want an output-too-large error for stderr", err)
+	}
+	if len(stderr) > limit {
+		t.Fatalf("kept %d bytes of stderr, want at most %d", len(stderr), limit)
+	}
+	assertNoExecGoroutines(t)
+}
+
+func TestRemoteClientCache_SetsExecTimeout(t *testing.T) {
+	if got := NewRemoteClientCache(newRemoteTestScheme(t)).execTimeout; got != RemoteExecTimeout {
+		t.Fatalf("execTimeout = %v, want %v", got, RemoteExecTimeout)
 	}
 }
 
-func TestTruncateForError(t *testing.T) {
-	short := strings.Repeat("e", maxErrorStderr)
-	if got := truncateForError(short); got != short {
-		t.Fatalf("truncateForError changed a %d-byte string", len(short))
+// qgaClients returns clients whose Reader finds one virt-launcher pod for vm1
+// and whose exec goes to host.
+func qgaClients(t *testing.T, host string) Clients {
+	t.Helper()
+	clients := testClients(t, host, 10*time.Second)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "virt-launcher-vm1", Namespace: "ns", Labels: map[string]string{"vm.kubevirt.io/name": "vm1"},
+	}}
+	clients.Reader = fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).WithObjects(pod).Build()
+	return clients
+}
+
+// should bound the text that runQGA puts into its errors, so that a long
+// stderr or QGA error description cannot make a status message too long.
+func TestRunQGA_TruncatesErrorTexts(t *testing.T) {
+	long := strings.Repeat("e", 100<<10)
+	failure := `{"metadata":{},"status":"Failure","reason":"NonZeroExitCode",` +
+		`"details":{"causes":[{"reason":"ExitCode","message":"1"}]},"message":"command terminated with non-zero exit code"}`
+	tests := map[string]*httptest.Server{
+		"virsh stderr":    scriptedExecServer(t, "", long, failure),
+		"QGA description": scriptedExecServer(t, `{"error":{"class":"GenericError","desc":"`+long+`"}}`, "", `{"metadata":{},"status":"Success"}`),
 	}
-	long := strings.Repeat("e", 100000)
-	got := truncateForError(long)
-	if !strings.HasPrefix(got, short) || !strings.HasSuffix(got, "...(truncated, 100000 bytes total)") {
-		t.Fatalf("truncateForError(100000 bytes) = %q..., want %d bytes and a truncation marker", got[:40], maxErrorStderr)
+	for name, ts := range tests {
+		t.Run(name, func(t *testing.T) {
+			p := New(qgaClients(t, ts.URL), "vm1", "ns")
+			_, err := p.runQGA(t.Context(), `{"execute":"guest-ping"}`)
+			if err == nil {
+				t.Fatalf("runQGA returned nil error")
+			}
+			if !strings.Contains(err.Error(), "truncated, 102400 bytes total") {
+				t.Fatalf("error does not mark the truncation: %.200s", err.Error())
+			}
+			if n := len(err.Error()); n > 2*providertypes.MaxEmbeddedText {
+				t.Fatalf("error text is %d bytes, want it bounded near %d", n, providertypes.MaxEmbeddedText)
+			}
+		})
 	}
-	if len(got) > maxErrorStderr+64 {
-		t.Fatalf("truncated length = %d, want about %d", len(got), maxErrorStderr)
+}
+
+func TestRemoteClientCache_SetsExecOutputLimit(t *testing.T) {
+	if got := NewRemoteClientCache(newRemoteTestScheme(t)).execOutputLimit; got != RemoteExecOutputLimit {
+		t.Fatalf("execOutputLimit = %d, want %d", got, RemoteExecOutputLimit)
 	}
 }

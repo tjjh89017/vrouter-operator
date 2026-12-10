@@ -270,10 +270,11 @@ func (r *VRouterConfigReconciler) handleRouterNotReady(ctx context.Context, cfg 
 		patch := client.MergeFrom(cfg.DeepCopy())
 		cfg.Status.Phase = vrouterv1.PhasePending
 		meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
-			Type:               vrouterv1.ConditionApplied,
-			Status:             metav1.ConditionFalse,
-			Reason:             "RouterNotReady",
-			Message:            fmt.Sprintf("router not ready, previous apply is no longer trusted: %s", checkReadyErr.Error()),
+			Type:   vrouterv1.ConditionApplied,
+			Status: metav1.ConditionFalse,
+			Reason: "RouterNotReady",
+			Message: statusMessage(fmt.Sprintf("router not ready, previous apply is no longer trusted: %s",
+				checkReadyErr.Error())),
 			ObservedGeneration: cfg.Status.ObservedGeneration,
 		})
 		if err := r.Status().Patch(ctx, cfg, patch); err != nil {
@@ -301,7 +302,7 @@ func (r *VRouterConfigReconciler) failApplyTimeout(ctx context.Context, cfg *vro
 	cfg.Status.ExecPID = 0
 	cfg.Status.ExecStartedTime = nil
 	cfg.Status.Phase = vrouterv1.PhaseFailed
-	cfg.Status.Message = msg
+	cfg.Status.Message = statusMessage(msg)
 	meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
 		Type:               vrouterv1.ConditionApplied,
 		Status:             metav1.ConditionFalse,
@@ -408,11 +409,12 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 		})
 		log.Info("config applied successfully")
 	} else {
+		stderr := providertypes.Truncate(strings.TrimSpace(status.Stderr), providertypes.MaxEmbeddedText)
 		if markerFailed && status.ExitCode == 0 {
-			cfg.Status.Message = fmt.Sprintf("apply reported failure (%s) despite exitCode=0; stderr=%s",
-				marker, strings.TrimSpace(status.Stderr))
+			cfg.Status.Message = statusMessage(fmt.Sprintf("apply reported failure (%s) despite exitCode=0; stderr=%s",
+				marker, stderr))
 		} else {
-			cfg.Status.Message = fmt.Sprintf("exitCode=%d stderr=%s", status.ExitCode, strings.TrimSpace(status.Stderr))
+			cfg.Status.Message = statusMessage(fmt.Sprintf("exitCode=%d stderr=%s", status.ExitCode, stderr))
 		}
 		cfg.Status.Phase = vrouterv1.PhaseFailed
 		meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
@@ -425,6 +427,13 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 		log.Info("config apply failed", "exitCode", status.ExitCode, "marker", marker, "stderr", status.Stderr)
 	}
 	return ctrl.Result{}, r.Status().Patch(ctx, cfg, patch)
+}
+
+// statusMessage bounds a status.message or condition message, which can carry
+// text from the router or a remote server, below the CRD's 32768-character
+// condition message limit.
+func statusMessage(s string) string {
+	return providertypes.Truncate(s, providertypes.MaxStatusMessage)
 }
 
 // applyConfig dispatches config execution to the provider. targetRebootTime
