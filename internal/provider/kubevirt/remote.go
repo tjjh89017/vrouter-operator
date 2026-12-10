@@ -23,6 +23,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
@@ -80,12 +81,21 @@ func NewRemoteClientCache(scheme *runtime.Scheme) *RemoteClientCache {
 }
 
 // Get returns Clients for the kubeconfig stored in the Secret ref in namespace.
-// reader reads the Secret from the operator's own cluster.
+// reader reads the Secret from the operator's own cluster. The lock covers the
+// read, the compare and the build, so a slow reconcile cannot store clients
+// built from an older Secret over newer ones; the build makes no network call.
 func (c *RemoteClientCache) Get(
 	ctx context.Context, reader client.Reader, namespace string, ref vrouterv1.SecretKeyRef,
 ) (Clients, error) {
+	k := remoteKey{namespace: namespace, name: ref.Name, key: ref.Key}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	secret := &corev1.Secret{}
 	if err := reader.Get(ctx, k8stypes.NamespacedName{Namespace: namespace, Name: ref.Name}, secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			delete(c.entries, k)
+		}
 		return Clients{}, fmt.Errorf("read kubeconfig secret %s/%s: %w", namespace, ref.Name, err)
 	}
 	data, ok := secret.Data[ref.Key]
@@ -93,9 +103,6 @@ func (c *RemoteClientCache) Get(
 		return Clients{}, fmt.Errorf("kubeconfig secret %s/%s has no data under key %q", namespace, ref.Name, ref.Key)
 	}
 
-	k := remoteKey{namespace: namespace, name: ref.Name, key: ref.Key}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if e, ok := c.entries[k]; ok && e.resourceVersion == secret.ResourceVersion {
 		return e.clients, nil
 	}
