@@ -132,6 +132,9 @@ E2E_CLUSTER ?= kind
 # Empty by default: the full suite runs, preserving existing behavior.
 GINKGO_LABEL_FILTER ?=
 
+# Extra Ginkgo flags for test-e2e, e.g. -ginkgo.fail-on-empty. Empty by default.
+GINKGO_EXTRA_FLAGS ?=
+
 # E2E_TIMEOUT bounds the whole `go test` binary. The default go test timeout is
 # 10m, which the real KubeVirt suite (VM boot + per-spec multi-minute Eventually
 # waits) blows through; the k3s CI job's own budget is 40m, so allow well over
@@ -162,7 +165,7 @@ endif
 
 .PHONY: test-e2e
 test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated Kind environment, or a pre-provisioned cluster via E2E_CLUSTER.
-	KIND_CLUSTER=$(KIND_CLUSTER) E2E_CLUSTER=$(E2E_CLUSTER) go test ./test/e2e/ -v -ginkgo.v -timeout $(E2E_TIMEOUT) $(if $(GINKGO_LABEL_FILTER),"-ginkgo.label-filter=$(GINKGO_LABEL_FILTER)",)
+	KIND_CLUSTER=$(KIND_CLUSTER) E2E_CLUSTER=$(E2E_CLUSTER) go test ./test/e2e/ -v -ginkgo.v -timeout $(E2E_TIMEOUT) $(if $(GINKGO_LABEL_FILTER),"-ginkgo.label-filter=$(GINKGO_LABEL_FILTER)",) $(GINKGO_EXTRA_FLAGS)
 	$(MAKE) cleanup-test-e2e E2E_CLUSTER=$(E2E_CLUSTER)
 
 .PHONY: cleanup-test-e2e
