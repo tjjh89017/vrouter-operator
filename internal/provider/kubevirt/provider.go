@@ -30,6 +30,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	k8sscheme "k8s.io/client-go/kubernetes/scheme"
@@ -75,6 +76,11 @@ type Provider struct {
 	clients   Clients
 	vmName    string
 	namespace string
+	// vmi is the VMI that IsVMRunning read; pod is the virt-launcher pod that
+	// findVirtLauncherPod chose. A Provider serves one reconcile, so both
+	// spare later API requests without going stale for long.
+	vmi *kubevirtv1.VirtualMachineInstance
+	pod *corev1.Pod
 }
 
 // New creates a KubeVirt provider bound to the given VM. The same code path
@@ -96,6 +102,7 @@ func (p *Provider) IsVMRunning(ctx context.Context) (bool, error) {
 		}
 		return false, err
 	}
+	p.vmi = vmi
 	switch vmi.Status.Phase {
 	case kubevirtv1.Succeeded, kubevirtv1.Failed:
 		return false, nil
@@ -313,22 +320,56 @@ func (p *Provider) runQGA(ctx context.Context, agentCmd string) (string, error) 
 	return stdout, nil
 }
 
-// findVirtLauncherPod finds the virt-launcher pod for the configured VM.
+// ErrNoLauncherPod reports that the VMI has no running virt-launcher pod on
+// its node, for example while it starts or while a migration hands over. It
+// is a transient state: the caller retries later.
+var ErrNoLauncherPod = errors.New("no running virt-launcher pod")
+
+// findVirtLauncherPod returns the virt-launcher pod that runs the VMI now.
+// It applies the rule of KubeVirt's controller.CurrentVMIPod (pods that the
+// VMI controls, on vmi.status.nodeName, newest first) and also skips pods
+// that are not Running or are terminating, such as the finished source pod
+// of a live migration.
 func (p *Provider) findVirtLauncherPod(ctx context.Context) (*corev1.Pod, error) {
-	opts := []client.ListOption{
-		client.MatchingLabels{"vm.kubevirt.io/name": p.vmName},
+	if p.pod != nil {
+		return p.pod, nil
 	}
-	if p.namespace != "" {
-		opts = append(opts, client.InNamespace(p.namespace))
+	vmi := p.vmi
+	if vmi == nil {
+		vmi = &kubevirtv1.VirtualMachineInstance{}
+		if err := p.clients.Reader.Get(ctx, k8stypes.NamespacedName{Namespace: p.namespace, Name: p.vmName}, vmi); err != nil {
+			return nil, fmt.Errorf("get VMI: %w", err)
+		}
+		p.vmi = vmi
 	}
 	podList := &corev1.PodList{}
-	if err := p.clients.Reader.List(ctx, podList, opts...); err != nil {
+	if err := p.clients.Reader.List(ctx, podList, client.InNamespace(vmi.Namespace), client.MatchingLabels{
+		kubevirtv1.AppLabel:       "virt-launcher",
+		kubevirtv1.CreatedByLabel: string(vmi.UID),
+	}); err != nil {
 		return nil, fmt.Errorf("list virt-launcher pods: %w", err)
 	}
-	if len(podList.Items) == 0 {
-		return nil, fmt.Errorf("no virt-launcher pod found for VM %q (namespace: %q)", p.vmName, p.namespace)
+	var best *corev1.Pod
+	for i := range podList.Items {
+		pod := &podList.Items[i]
+		if !metav1.IsControlledBy(pod, vmi) || pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil {
+			continue
+		}
+		if vmi.Status.NodeName != "" && pod.Spec.NodeName != vmi.Status.NodeName {
+			continue
+		}
+		// The name breaks a tie, so the result does not depend on list order.
+		if best == nil || best.CreationTimestamp.Before(&pod.CreationTimestamp) ||
+			(best.CreationTimestamp.Equal(&pod.CreationTimestamp) && pod.Name > best.Name) {
+			best = pod
+		}
 	}
-	return &podList.Items[0], nil
+	if best == nil {
+		return nil, fmt.Errorf("%w for VMI %s/%s (phase %q, node %q)",
+			ErrNoLauncherPod, vmi.Namespace, vmi.Name, vmi.Status.Phase, vmi.Status.NodeName)
+	}
+	p.pod = best
+	return best, nil
 }
 
 // MinKubernetesVersion is the first Kubernetes version whose API server
