@@ -62,6 +62,13 @@ const (
 	// entries. Half the idle time removes an unused entry between 10 and 15
 	// minutes after its last use, at the cost of one map walk per sweep.
 	RemoteClientSweepInterval = RemoteClientIdleTTL / 2
+	// RemoteWriteChunk is the number of bytes of the apply transfer per
+	// guest-file-write on a remote cluster. A pod exec sends its command in
+	// the request URI, and a reverse proxy in front of a remote API server
+	// can limit the request line, for example to the 8 KiB of nginx. 4 KiB
+	// is 5464 base64 characters; with the query escaping and the longest
+	// namespace, pod and VM names the request line stays below 7 KiB.
+	RemoteWriteChunk = 4 << 10
 )
 
 // RemoteClientCache builds and caches Clients for remote KubeVirt clusters.
@@ -201,6 +208,7 @@ func (c *RemoteClientCache) build(data []byte) (Clients, error) {
 	return Clients{
 		Reader: cl, Clientset: cs, RestConfig: restCfg,
 		ExecTimeout: c.execTimeout, ExecOutputLimit: c.execOutputLimit,
+		WriteChunk: RemoteWriteChunk,
 	}, nil
 }
 
