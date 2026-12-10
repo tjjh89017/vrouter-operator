@@ -53,6 +53,13 @@ type VRouterConfigReconciler struct {
 	// SkipVMIWatch turns off the local VirtualMachineInstance watch. Set it
 	// when the local cluster does not serve the KubeVirt VMI kind.
 	SkipVMIWatch bool
+	// APIReader reads the VRouterConfig from the API server instead of the
+	// informer cache. A reconcile that runs right after the one that
+	// dispatched a script can get a cached copy without that dispatch's
+	// status patch, and would then run the script again. Nil means the
+	// cached Client, which is only safe when nothing reconciles in between,
+	// as in unit tests.
+	APIReader client.Reader
 }
 
 // +kubebuilder:rbac:groups=vrouter.kojuro.date,resources=vrouterconfigs,verbs=get;list;watch;create;update;patch;delete
@@ -73,8 +80,16 @@ const requeueAfter = 3 * time.Second
 const execApplyTimeout = 5 * time.Minute
 
 func (r *VRouterConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	// Every decision below (dispatch, poll, timeout, reboot re-apply) depends
+	// on the status that the previous reconcile of this object patched. The
+	// work queue starts this reconcile only after that patch returned, so an
+	// API read sees it; the cache may not yet.
+	reader := client.Reader(r.Client)
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
 	var cfg vrouterv1.VRouterConfig
-	if err := r.Get(ctx, req.NamespacedName, &cfg); err != nil {
+	if err := reader.Get(ctx, req.NamespacedName, &cfg); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
