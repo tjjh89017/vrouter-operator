@@ -43,9 +43,12 @@ const (
 	// guest-agent round trip, and stays short for CI.
 	guestLockHold = 45 * time.Second
 	// busyObservationGap separates the two observations of the busy state.
-	// The controller dispatches a busy config again 3 seconds later at the
-	// latest, so this gap spans several busy runs.
+	// The controller dispatches a busy config again soon after its retry
+	// interval has passed, so this gap spans at least two busy runs.
 	busyObservationGap = 10 * time.Second
+	// controllerRetryInterval is the retry interval of the controller: the
+	// least time from a busy result to the next dispatch of the same config.
+	controllerRetryInterval = 3 * time.Second
 	// busyPoll is the poll interval while the lock is held. A busy result
 	// lasts only until the next dispatch, so the poll is short.
 	busyPoll = time.Second
@@ -178,6 +181,8 @@ func observeRouterBusy(guest busyRouterGuest, configName string, generation int6
 	Eventually(func(g Gomega) {
 		first = expectRouterBusy(g, guest.ns, configName, generation)
 	}, 30*time.Second, busyPoll).Should(Succeed())
+	// The window starts before the first log read and ends after the second,
+	// so every counted log line falls inside it.
 	firstAt := time.Now()
 	firstRetries := countBusyLogLines(configName)
 
@@ -199,10 +204,21 @@ func observeRouterBusy(guest busyRouterGuest, configName string, generation int6
 	}, 15*time.Second, busyPoll).Should(Succeed())
 	Expect(time.Since(firstAt)).To(BeNumerically(">=", busyObservationGap))
 	retries := countBusyLogLines(configName) - firstRetries
-	Expect(retries).To(BeNumerically(">=", 2),
-		"the controller logged %d busy dispatches between the two observations", retries)
+	window := time.Since(firstAt)
 	_, _ = fmt.Fprintf(GinkgoWriter, "busy since %s; %d busy dispatches between two observations %s apart\n",
-		first.UTC().Format(time.RFC3339), retries, time.Since(firstAt).Round(time.Second))
+		first.UTC().Format(time.RFC3339), retries, window.Round(time.Millisecond))
+	// A dispatch and its busy poll take well under 2 seconds, so a window of
+	// at least busyObservationGap holds at least two busy dispatches.
+	Expect(retries).To(BeNumerically(">=", 2),
+		"the controller logged %d busy dispatches in %s; it stopped retrying", retries, window)
+	// Busy dispatches of one config are at least controllerRetryInterval
+	// apart, so the window holds at most one more than the number of whole
+	// intervals in it.
+	maxRetries := int(window/controllerRetryInterval) + 1
+	Expect(retries).To(BeNumerically("<=", maxRetries),
+		"the controller logged %d busy dispatches in %s, more than %d: "+
+			"it dispatched again before its %s retry interval ended",
+		retries, window, maxRetries, controllerRetryInterval)
 
 	By("verifying that the holder still held the lock at the second observation")
 	Expect(holder.exited(Default)).To(BeFalse(),
