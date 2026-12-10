@@ -1059,8 +1059,8 @@ Other bounds apply to every provider: one VRouterConfig object must fit in the e
    → error → change nothing (log at debug level)
    → status.bootID empty → set status.bootID; also set
      status.lastRebootTime = bootTime when the earliest
-     lastRebootHandledTime of the target's configs (same namespace,
-     spec.targetRef.name) is before bootTime and bootTime passes the stored
+     lastRebootHandledTime of the target's configs (any namespace, matched
+     by the resolved spec.targetRef) is before bootTime and bootTime passes the stored
      lastRebootTime; a failed List of the configs changes nothing
    → same as status.bootID → change nothing
    → different → set status.bootID and
@@ -1089,7 +1089,7 @@ Other bounds apply to every provider: one VRouterConfig object must fit in the e
 - Not covered: a guest without `/bin/cat` or the boot ID file fails every read, so detection stays off for it (the guest images in use are Linux and have both).
 - Cost: one guest call per poll of a running remote VM, which is two pod execs (`guest-exec`, `guest-exec-status`; more if `cat` has not exited at the first status call) and one virt-launcher pod List, next to the VMI Get of `IsVMRunning`. Before this change a poll made the VMI Get only. A first ID also lists the VRouterConfigs of the namespace from the informer cache.
 - Scale (an estimate, not a measurement): a poll of a running remote target took one VMI Get before and now takes a VMI Get, a Pod List and two pod execs, about 0.3 to 1 second. A guest agent that does not answer costs up to 10 seconds (`bootIDReadTimeout`). VRouterTargetController has a single worker for every target, local, remote and Proxmox. With about 60 to 120 running remote targets, or about 6 guests that do not answer, one round of polls takes longer than 60 seconds. The poll period of every target then grows to the length of the round. Restart detection of remote targets is late by that time, and `vmRunning` of local and Proxmox targets is updated late. The queue does not grow, because it holds each target once. No code bound exists for this.
-- CRDs: an operator of this version with an older VRouterTarget CRD loses `status.bootID` on every write, because the API server prunes the unknown field. Every poll is then a first observation, restart detection stays off without an error, and the "guest boot ID recorded" line is logged at debug level only. The status patch then changes nothing that the server stores, so it causes no watch event. Upgrade the CRDs with the operator.
+- CRDs: an operator of this version with an older VRouterTarget CRD loses `status.bootID` on every write, because the API server prunes the unknown field. `lastRebootTime` is in the older CRD and stays. Every poll is then a first observation and runs the first-ID rule: detection falls back to comparing the earliest dispatch stamp of the target's configs with the boot time computed on that poll. A restart after a dispatch still sets `lastRebootTime` and forces one apply. This is less exact than the boot ID: the computed boot time moves later when the VM is paused for a long time (the guest uptime does not count the pause), when the leader moves to a node whose clock is ahead, or when a read is slow. A move past a dispatch stamp causes one extra apply, which is a full load of the same configuration. The "guest boot ID recorded" line is logged at debug level only. A poll that changes no stored field sends a patch that changes nothing, so it causes no watch event. Upgrade the CRDs with the operator.
 - Local KubeVirt targets make no boot ID read: the VMI watch re-runs the config reconcile when the VMI changes, and step 3 of §7.2 re-applies an `Applied` config after its router was not ready.
 
 **Error handling and staleness**: a persistent `IsVMRunning` error (as distinct from a clean "not found") leaves `status.vmRunning` at its last observed value with no signal that the value may now be stale — there is no `lastProbeTime`/`Unknown` state today. `status.vmRunning` is display-only (a printer column, §9.2); no controller gates behavior on it, so this is a documented gap rather than a live bug. See the "VRouterTarget Health Probe" item in `docs/TODO.md` for the proposed fix and why it has not been implemented yet.
@@ -1367,8 +1367,8 @@ type VRouterConfigStatus struct {
     // LastRebootHandledTime records the VRouterTarget.Status.LastRebootTime
     // value this config has already dispatched a reboot-forced apply attempt
     // for, so a single reboot forces at most one re-apply (§7.2) instead of
-    // hot-looping when that attempt fails. For a remote KubeVirt target with
-    // a BootID, the later of that value and the dispatch time (§7.2 step 7).
+    // hot-looping when that attempt fails. For a remote KubeVirt target, the
+    // later of that value and the dispatch time (§7.2 step 7).
     // +optional
     LastRebootHandledTime *metav1.Time `json:"lastRebootHandledTime,omitempty"`
     // +optional
