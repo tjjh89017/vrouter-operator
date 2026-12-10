@@ -69,7 +69,6 @@ jobs:
           dozenos-version-json-url: ${{ env.DOZENOS_VERSION_JSON_URL }}
           router-containerdisk: ${{ env.E2E_ROUTER_CONTAINERDISK }}
 
-  # Not part of e2e-required yet.
   e2e-external-kubevirt:
     name: E2E External KubeVirt
     runs-on: ubuntu-latest
@@ -94,11 +93,17 @@ jobs:
   e2e-required:
     name: E2E
     runs-on: ubuntu-latest
-    needs: e2e-kubevirt
+    needs:
+      - e2e-kubevirt
+      - e2e-external-kubevirt
     if: always()
     steps:
       - name: All e2e suites passed
-        run: '[ "${{ needs.e2e-kubevirt.result }}" = "success" ]'
+        run: |
+          echo "e2e-kubevirt: ${{ needs.e2e-kubevirt.result }}"
+          echo "e2e-external-kubevirt: ${{ needs.e2e-external-kubevirt.result }}"
+          [ "${{ needs.e2e-kubevirt.result }}" = "success" ]
+          [ "${{ needs.e2e-external-kubevirt.result }}" = "success" ]
 
   docker:
     # Publish only on real pushes to main; tags are handled by release.yml.
@@ -109,7 +114,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    # e2e-required transitively covers codegen/lint/test via e2e-kubevirt's gates.
+    # e2e-required transitively covers codegen/lint/test via the e2e jobs' gates.
     needs: e2e-required
     steps:
       - uses: actions/checkout@v7
