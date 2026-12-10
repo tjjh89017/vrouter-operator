@@ -63,9 +63,10 @@ func (u *unconfirmedDispatches) add(cfg *vrouterv1.VRouterConfig) int {
 		reboot = cfg.Status.LastRebootHandledTime.Time
 	}
 	key := k8stypes.NamespacedName{Namespace: cfg.Namespace, Name: cfg.Name}
+	generation := dispatchedGeneration(cfg)
 	rec := u.records[key]
-	if rec.generation != cfg.Status.ObservedGeneration || !rec.rebootHandled.Equal(reboot) {
-		rec = unconfirmedRecord{generation: cfg.Status.ObservedGeneration, rebootHandled: reboot}
+	if rec.generation != generation || !rec.rebootHandled.Equal(reboot) {
+		rec = unconfirmedRecord{generation: generation, rebootHandled: reboot}
 	}
 	rec.count++
 	u.records[key] = rec

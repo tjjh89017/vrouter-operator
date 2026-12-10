@@ -21,7 +21,6 @@ package daemon
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -53,23 +52,6 @@ type execEntry struct {
 	result *types.ExecStatus
 	err    error
 	done   chan struct{}
-	// reportAt is the earliest time GetExecStatus reports the result.
-	reportAt time.Time
-}
-
-// unavailableRetryDelay is the shortest time from the start of an
-// ApplyConfig call to the report of a failure that the controller retries.
-// The controller dispatches again as soon as it reads such a failure, and
-// its own status write starts that reconcile at once, so this delay is what
-// bounds the retry rate: one ApplyConfig call per config every 30 seconds.
-var unavailableRetryDelay = 30 * time.Second
-
-// holdBackRetryable delays the report of a failure that the controller
-// retries by unavailableRetryDelay from the start of its call.
-func holdBackRetryable(entry *execEntry, started time.Time) {
-	if errors.Is(entry.err, types.ErrApplyUnavailable) || errors.Is(entry.err, types.ErrApplyUnconfirmed) {
-		entry.reportAt = started.Add(unavailableRetryDelay)
-	}
 }
 
 // classifyApplyError maps the gRPC status of a failed ApplyConfig call to the
@@ -218,7 +200,6 @@ func (p *Provider) ExecScript(_ context.Context, config, commands string, _ bool
 		)
 		defer cancel()
 
-		started := time.Now()
 		resp, err := client.ApplyConfig(ctx, &controlpb.ApplyConfigRequest{
 			AgentId:        agentID,
 			ConfigPayload:  payload,
@@ -236,7 +217,6 @@ func (p *Provider) ExecScript(_ context.Context, config, commands string, _ bool
 		}
 		if err != nil {
 			entry.err = err
-			holdBackRetryable(entry, started)
 			return
 		}
 
@@ -260,8 +240,8 @@ func (p *Provider) ExecScript(_ context.Context, config, commands string, _ bool
 }
 
 // GetExecStatus checks whether the background ApplyConfig call has completed.
-// Returns {Exited: false} while still running, or while a retryable failure
-// waits for unavailableRetryDelay, then the final result or error once.
+// Returns {Exited: false} while still running, then the final result or
+// error once.
 func (p *Provider) GetExecStatus(_ context.Context, pid int64) (*types.ExecStatus, error) {
 	v, ok := execMap.Load(pid)
 	if !ok {
@@ -271,9 +251,6 @@ func (p *Provider) GetExecStatus(_ context.Context, pid int64) (*types.ExecStatu
 
 	select {
 	case <-entry.done:
-		if time.Now().Before(entry.reportAt) {
-			return &types.ExecStatus{Exited: false}, nil
-		}
 		execMap.Delete(pid)
 		if entry.err != nil {
 			return nil, entry.err

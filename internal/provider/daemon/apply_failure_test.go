@@ -31,13 +31,6 @@ import (
 	"github.com/tjjh89017/vrouter-operator/internal/provider/types"
 )
 
-func setUnavailableRetryDelay(t *testing.T, d time.Duration) {
-	t.Helper()
-	old := unavailableRetryDelay
-	unavailableRetryDelay = d
-	t.Cleanup(func() { unavailableRetryDelay = old })
-}
-
 // applyOnce dispatches one apply whose ApplyConfig call answers with resp and
 // err, and returns the final error of GetExecStatus.
 func applyOnce(t *testing.T, resp *controlpb.ApplyConfigResponse, err error) error {
@@ -60,7 +53,6 @@ func applyOnce(t *testing.T, resp *controlpb.ApplyConfigResponse, err error) err
 // that reports no delivery, to a final rejection, a final timeout, or a
 // retry.
 func TestGetExecStatus_ApplyConfigFailureMapping(t *testing.T) {
-	setUnavailableRetryDelay(t, 0)
 	notDelivered := &controlpb.ApplyConfigResponse{ErrorMessage: `send apply_config to agent "agent-1": EOF`}
 	tests := []struct {
 		name string
@@ -114,7 +106,6 @@ func TestGetExecStatus_ApplyConfigFailureMapping(t *testing.T) {
 // unconfirmed: the daemon did not answer at all, so the agent may have run
 // the apply. A DeadlineExceeded that the server returns stays ApplyTimeout.
 func TestGetExecStatus_OwnDeadlineIsUnconfirmed(t *testing.T) {
-	setUnavailableRetryDelay(t, 0)
 	client := &fakeControlServiceClient{
 		applyConfigFn: func(ctx context.Context, _ *controlpb.ApplyConfigRequest) (*controlpb.ApplyConfigResponse, error) {
 			<-ctx.Done()
@@ -145,10 +136,10 @@ func TestGetExecStatus_RouterRejectionIsExecResult(t *testing.T) {
 	}
 }
 
-// should hold a retryable failure back until unavailableRetryDelay after the
-// start of the call, so that the controller, which dispatches again as soon
-// as it reads the failure, calls the daemon at most once per delay.
-func TestGetExecStatus_RetryableFailureIsHeldBack(t *testing.T) {
+// should report a retryable failure once, as soon as the call ends, and then
+// release it: the controller, not the provider, sets the wait before the
+// next dispatch.
+func TestGetExecStatus_RetryableFailureReportedOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		resp *controlpb.ApplyConfigResponse
@@ -158,38 +149,24 @@ func TestGetExecStatus_RetryableFailureIsHeldBack(t *testing.T) {
 		{"unavailable", nil, status.Error(codes.Unavailable, "connection refused"), types.ErrApplyUnavailable},
 		{"unconfirmed", &controlpb.ApplyConfigResponse{ErrorMessage: "context canceled"}, nil, types.ErrApplyUnconfirmed},
 	} {
-		t.Run(tc.name, func(t *testing.T) { checkHeldBack(t, tc.resp, tc.err, tc.want) })
-	}
-}
-
-func checkHeldBack(t *testing.T, resp *controlpb.ApplyConfigResponse, applyErr, want error) {
-	t.Helper()
-	setUnavailableRetryDelay(t, 300*time.Millisecond)
-	client := &fakeControlServiceClient{
-		applyConfigFn: func(context.Context, *controlpb.ApplyConfigRequest) (*controlpb.ApplyConfigResponse, error) {
-			return resp, applyErr
-		},
-	}
-	p := &Provider{client: client, agentID: "agent-1", timeoutSeconds: 60}
-	start := time.Now()
-	pid, err := p.ExecScript(context.Background(), "set system host-name test", "", true)
-	if err != nil {
-		t.Fatalf("ExecScript: %v", err)
-	}
-	time.Sleep(50 * time.Millisecond)
-	st, err := p.GetExecStatus(context.Background(), pid)
-	if err != nil || st.Exited {
-		t.Fatalf("GetExecStatus 50ms after the call = %+v, %v; want not exited", st, err)
-	}
-	_, err = waitForExecDone(t, p, pid, 2*time.Second)
-	if !errors.Is(err, want) {
-		t.Fatalf("GetExecStatus error = %v, want %v", err, want)
-	}
-	if held := time.Since(start); held < 300*time.Millisecond {
-		t.Errorf("failure reported after %s, want at least 300ms", held)
-	}
-	if _, err := p.GetExecStatus(context.Background(), pid); !errors.Is(err, types.ErrExecResultLost) {
-		t.Errorf("second read = %v, want the result released", err)
+		t.Run(tc.name, func(t *testing.T) {
+			client := &fakeControlServiceClient{
+				applyConfigFn: func(context.Context, *controlpb.ApplyConfigRequest) (*controlpb.ApplyConfigResponse, error) {
+					return tc.resp, tc.err
+				},
+			}
+			p := &Provider{client: client, agentID: "agent-1", timeoutSeconds: 60}
+			pid, err := p.ExecScript(context.Background(), "set system host-name test", "", true)
+			if err != nil {
+				t.Fatalf("ExecScript: %v", err)
+			}
+			if _, err := waitForExecDone(t, p, pid, 2*time.Second); !errors.Is(err, tc.want) {
+				t.Fatalf("GetExecStatus error = %v, want %v", err, tc.want)
+			}
+			if _, err := p.GetExecStatus(context.Background(), pid); !errors.Is(err, types.ErrExecResultLost) {
+				t.Errorf("second read = %v, want the result released", err)
+			}
+		})
 	}
 }
 
@@ -206,7 +183,6 @@ func TestGetExecStatus_FailureTextIsBounded(t *testing.T) {
 		{"not delivered", &controlpb.ApplyConfigResponse{ErrorMessage: long}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setUnavailableRetryDelay(t, 0)
 			err := applyOnce(t, tc.resp, tc.err)
 			if err == nil || len(err.Error()) > types.MaxEmbeddedText+200 || !strings.Contains(err.Error(), "truncated") {
 				t.Fatalf("error of %d bytes, want at most %d with a truncation marker", len(err.Error()), types.MaxEmbeddedText+200)
