@@ -408,3 +408,61 @@ func TestRemoteClients_ExecTimeout(t *testing.T) {
 		t.Fatalf("execInPod took %v, want it bounded by the %v exec timeout", elapsed, timeout)
 	}
 }
+
+// should keep separate entries for two keys of one Secret and for one Secret
+// name in two namespaces.
+func TestRemoteClientCache_SeparateEntries(t *testing.T) {
+	ctx := t.Context()
+	scheme := newRemoteTestScheme(t)
+	tenant := kubeconfigSecret("https://a.example.com")
+	tenant.Data["other"] = []byte(kubeconfigYAML("https://b.example.com", "", ""))
+	team := kubeconfigSecret("https://c.example.com")
+	team.Namespace = "team"
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tenant, team).Build()
+	cache := NewRemoteClientCache(scheme)
+
+	cases := []struct {
+		namespace, key, wantHost string
+	}{
+		{namespace: "tenant", key: "kubeconfig", wantHost: "https://a.example.com"},
+		{namespace: "tenant", key: "other", wantHost: "https://b.example.com"},
+		{namespace: "team", key: "kubeconfig", wantHost: "https://c.example.com"},
+	}
+	for _, tc := range cases {
+		got, err := cache.Get(ctx, cl, tc.namespace, vrouterv1.SecretKeyRef{Name: "remote", Key: tc.key})
+		if err != nil {
+			t.Fatalf("Get(%s, %s) error = %v", tc.namespace, tc.key, err)
+		}
+		if got.RestConfig.Host != tc.wantHost {
+			t.Fatalf("Get(%s, %s) Host = %q, want %q", tc.namespace, tc.key, got.RestConfig.Host, tc.wantHost)
+		}
+	}
+	if len(cache.entries) != len(cases) {
+		t.Fatalf("cache has %d entries, want %d", len(cache.entries), len(cases))
+	}
+}
+
+// should drop the cached entry when its Secret is deleted.
+func TestRemoteClientCache_DeleteOnNotFound(t *testing.T) {
+	ctx := t.Context()
+	scheme := newRemoteTestScheme(t)
+	secret := kubeconfigSecret("https://a.example.com")
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
+	cache := NewRemoteClientCache(scheme)
+
+	if _, err := cache.Get(ctx, cl, "tenant", remoteRef); err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if len(cache.entries) != 1 {
+		t.Fatalf("cache has %d entries after Get, want 1", len(cache.entries))
+	}
+	if err := cl.Delete(ctx, secret); err != nil {
+		t.Fatalf("delete secret: %v", err)
+	}
+	if _, err := cache.Get(ctx, cl, "tenant", remoteRef); err == nil {
+		t.Fatalf("Get() after delete returned nil error")
+	}
+	if len(cache.entries) != 0 {
+		t.Fatalf("cache has %d entries after the Secret was deleted, want 0", len(cache.entries))
+	}
+}
