@@ -462,6 +462,76 @@ func TestBusyRouter_ShowsSinceAndRetriesUntilFree(t *testing.T) {
 	}
 }
 
+// The spec changes after a poll read a busy result and before its record.
+// The guest agent has released that result, so a dropped record would leave
+// a pid that only gives errors until the apply timeout marks the config
+// Failed. The busy result is recorded on the newer copy, and the new
+// generation is dispatched once the router is free.
+func TestSpecUpdateBeforeBusyRecord_DispatchesAgainAndApplies(t *testing.T) {
+	cfg := lockTestConfig(vrouterv1.PhasePending, 0)
+	cfg.Status.ObservedGeneration = 0
+	r, api := newFakeReconciler(t, cfg)
+	prov := newGuestLockProvider()
+	prov.releasedAsError = true
+	prov.holder = 99
+
+	if err := reconcileFromAPI(t, r, api, prov); err != nil {
+		t.Fatalf("dispatch of generation 1: %v", err)
+	}
+	prov.onResult = func() {
+		prov.onResult = nil
+		bumpSpec(t, api, "generation-2", 2)
+	}
+	if err := reconcileFromAPI(t, r, api, prov); err != nil {
+		t.Fatalf("poll of the busy run: %v", err)
+	}
+	got := readC1(t, api)
+	if got.Status.Phase != vrouterv1.PhasePending || got.Status.ExecPID != 0 {
+		t.Fatalf("status after the busy poll = phase %q, execPID %d; want Pending, 0", got.Status.Phase, got.Status.ExecPID)
+	}
+
+	prov.finish()
+	for i := range 2 {
+		if err := reconcileFromAPI(t, r, api, prov); err != nil {
+			t.Fatalf("reconcile %d after the router is free: %v", i+1, err)
+		}
+		prov.finish()
+	}
+	got = readC1(t, api)
+	if got.Status.Phase != vrouterv1.PhaseApplied || got.Status.ObservedGeneration != 2 ||
+		prov.loadsOf("generation-2") != 1 || prov.totalLoads() != 1 {
+		t.Fatalf("final = phase %q, observedGeneration %d, %d loads of generation-2, %d in total; want Applied, 2, 1, 1",
+			got.Status.Phase, got.Status.ObservedGeneration, prov.loadsOf("generation-2"), prov.totalLoads())
+	}
+}
+
+// A busy result is written again on a newer copy only while that copy still
+// shows the exec that produced it.
+func TestBusyRecord_DroppedWhenNewerCopyShowsNoExec(t *testing.T) {
+	r, api := newFakeReconciler(t, lockTestConfig(vrouterv1.PhaseApplying, 41))
+	prov := newGuestLockProvider()
+	prov.done[41] = &providertypes.ExecStatus{Exited: true, ExitCode: providertypes.ApplyBusyExitCode, ApplyBusy: true}
+	prov.onResult = func() {
+		cur := readC1(t, api)
+		cur.Status.ExecPID = 0
+		cur.Status.Phase = vrouterv1.PhaseApplied
+		if err := api.Status().Update(context.Background(), cur); err != nil {
+			t.Errorf("status update: %v", err)
+		}
+	}
+
+	_, err := r.checkReadyAndDispatch(t.Context(), readC1(t, api), prov, &vrouterv1.VRouterTarget{})
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("poll = %v, want a conflict", err)
+	}
+	got := readC1(t, api)
+	if got.Status.Phase != vrouterv1.PhaseApplied ||
+		meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionRouterBusy) != nil {
+		t.Fatalf("phase = %q, conditions %+v; want Applied and no RouterBusy (no busy result on a copy without the exec)",
+			got.Status.Phase, got.Status.Conditions)
+	}
+}
+
 // A stale copy from before the dispatch reaches the next reconcile only
 // after the first run has ended and its result is recorded. The second
 // dispatch then loads the same configuration again, with the same result.

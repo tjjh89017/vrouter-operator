@@ -43,11 +43,7 @@ type lockFrame struct {
 
 func newLockFrame(t *testing.T, stubs string) *lockFrame {
 	t.Helper()
-	for _, tool := range []string{"bash", "flock"} {
-		if _, err := exec.LookPath(tool); err != nil {
-			t.Skipf("%s not available in test environment", tool)
-		}
-	}
+	requireTools(t, "bash", "flock")
 	root := t.TempDir()
 	f := &lockFrame{
 		t: t, root: root,

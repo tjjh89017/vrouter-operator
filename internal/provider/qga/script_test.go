@@ -216,9 +216,7 @@ func TestRenderScript_MultiLineCommands_AllLinesPreserved(t *testing.T) {
 // (<<'DELIM'), a detail this test verifies against a real bash, not just a
 // regex match on the template output.
 func TestRenderScript_HeredocQuotingPreventsRealShellExpansion(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("bash not available in test environment")
-	}
+	requireTools(t, "bash")
 
 	config := strings.Join([]string{
 		"before-marker",
