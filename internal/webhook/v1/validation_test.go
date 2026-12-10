@@ -85,6 +85,35 @@ func TestValidateProviderConfig_Matrix(t *testing.T) {
 			},
 		},
 		{
+			name: "kubevirt: kubeconfig with name and key accepted",
+			provider: vrouterv1.ProviderConfig{
+				Type: vrouterv1.ProviderKubeVirt,
+				KubeVirt: &vrouterv1.KubeVirtConfig{Name: "router-vm", Kubeconfig: &vrouterv1.KubeconfigRef{
+					SecretRef: vrouterv1.SecretKeyRef{Name: "remote", Key: "kubeconfig"},
+				}},
+			},
+		},
+		{
+			name: "kubevirt: kubeconfig with empty secretRef.name rejected",
+			provider: vrouterv1.ProviderConfig{
+				Type: vrouterv1.ProviderKubeVirt,
+				KubeVirt: &vrouterv1.KubeVirtConfig{Name: "router-vm", Kubeconfig: &vrouterv1.KubeconfigRef{
+					SecretRef: vrouterv1.SecretKeyRef{Key: "kubeconfig"},
+				}},
+			},
+			wantErr: "provider.kubevirt.kubeconfig.secretRef.name must be set",
+		},
+		{
+			name: "kubevirt: kubeconfig with empty secretRef.key rejected",
+			provider: vrouterv1.ProviderConfig{
+				Type: vrouterv1.ProviderKubeVirt,
+				KubeVirt: &vrouterv1.KubeVirtConfig{Name: "router-vm", Kubeconfig: &vrouterv1.KubeconfigRef{
+					SecretRef: vrouterv1.SecretKeyRef{Name: "remote"},
+				}},
+			},
+			wantErr: "provider.kubevirt.kubeconfig.secretRef.key must be set",
+		},
+		{
 			name:     "proxmox: nil sub-config rejected",
 			provider: vrouterv1.ProviderConfig{Type: vrouterv1.ProviderProxmox},
 			wantErr:  "provider.proxmox must be set",
