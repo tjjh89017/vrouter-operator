@@ -793,10 +793,10 @@ onChange():
        → any other error → return the error (controller requeues with backoff)
      record dispatch time; set execPID=pid, observedGeneration=generation,
      "last reboot handled" = target.status.lastRebootTime, phase=Applying.
-     For a remote KubeVirt target with a status.bootID, "last reboot handled"
-     is the later of target.status.lastRebootTime and the dispatch time: the
-     dispatch runs in the boot that is current then, so it handles every boot
-     that started before it (§7.6)
+     For a remote KubeVirt target, "last reboot handled" is the later of
+     target.status.lastRebootTime and the dispatch time: the dispatch runs in
+     the boot that is current then, so it handles every boot that started
+     before it (§7.6)
      return requeue(3s) (the poll interval of a running script)
 
 onDelete():
@@ -1057,7 +1057,11 @@ Other bounds apply to every provider: one VRouterConfig object must fit in the e
 5. if running and the target is a remote KubeVirt target (kubevirt.kubeconfig
    set): read the guest boot ID (see "Restart of a remote KubeVirt VM" below)
    → error → change nothing (log at debug level)
-   → status.bootID empty → set status.bootID only
+   → status.bootID empty → set status.bootID; also set
+     status.lastRebootTime = bootTime when the earliest
+     lastRebootHandledTime of the target's configs (same namespace,
+     spec.targetRef.name) is before bootTime and bootTime passes the stored
+     lastRebootTime; a failed List of the configs changes nothing
    → same as status.bootID → change nothing
    → different → set status.bootID and
      status.lastRebootTime = max(bootTime, previous lastRebootTime + 1s),
@@ -1080,10 +1084,12 @@ Other bounds apply to every provider: one VRouterConfig object must fit in the e
 - A changed ID sets `lastRebootTime`, and VRouterConfigController applies each config of the target once (§7.2 step 5). A config that already applied in the new boot on its own — its `CheckReady` failed while the guest booted, which resets an `Applied` config to Pending — is not applied a second time, because its dispatch stamped the dispatch time (§7.2 step 7). The result is one apply per detected boot.
 - Delay: up to one poll interval (60s) after the guest agent answers again, plus `CheckReady` and the apply. Several restarts between two polls count as one.
 - No false reboot: a guest clock step changes neither the boot ID nor `CLOCK_BOOTTIME`; a live migration moves the running kernel to another pod, so the ID stays (a read during the handover fails and changes nothing); a restart of the guest agent does not restart the kernel; `status.bootID` survives a restart of the operator; a failed read (agent not up yet, a timeout, output that is not a UUID and an uptime) changes nothing and is not a reconcile error. A stopped VM is not read, and it keeps its recorded ID, so the next boot shows as a change.
-- First observation: the first ID a target records (a new target, or the first poll after an upgrade from a version without `bootID`) sets only `bootID`. The apply of the current generation covers the current boot, so an `Applied` config does not run again. A restart between the last poll of the old operator version and the first poll of the new one is not detected.
+- First observation: the first ID a target records (a new target, or the first poll after an upgrade from a version without `bootID`) sets `bootID`. It also sets `lastRebootTime` to the boot time when a config of the target was dispatched before that boot started. The dispatch stamp of a remote target is the dispatch time (§7.2 step 7), so such a config applied in an earlier boot whose end no poll saw: the guest restarted before the first successful read, for example while its agent was not up at the target's first polls. That config applies once again. In every other case the apply of the current generation covers the current boot, and an `Applied` config does not run again: a config dispatched in the current boot, a config not dispatched yet, or a config from an operator version without `bootID`, which stamped no dispatch time for a remote target. A restart between the last poll of the old operator version and the first poll of the new one is therefore not detected. The first ID never moves `lastRebootTime` back.
 - A change of `kubevirt.name`, `kubevirt.namespace` or the kubeconfig to another VM reads another ID, and the configs apply once more.
 - Not covered: a guest without `/bin/cat` or the boot ID file fails every read, so detection stays off for it (the guest images in use are Linux and have both).
-- Cost: one guest call per poll of a running remote VM, which is two pod execs (`guest-exec`, `guest-exec-status`; more if `cat` has not exited at the first status call) and one virt-launcher pod List, next to the VMI Get of `IsVMRunning`. Before this change a poll made the VMI Get only.
+- Cost: one guest call per poll of a running remote VM, which is two pod execs (`guest-exec`, `guest-exec-status`; more if `cat` has not exited at the first status call) and one virt-launcher pod List, next to the VMI Get of `IsVMRunning`. Before this change a poll made the VMI Get only. A first ID also lists the VRouterConfigs of the namespace from the informer cache.
+- Scale (an estimate, not a measurement): a poll of a running remote target took one VMI Get before and now takes a VMI Get, a Pod List and two pod execs, about 0.3 to 1 second. A guest agent that does not answer costs up to 10 seconds (`bootIDReadTimeout`). VRouterTargetController has a single worker for every target, local, remote and Proxmox. With about 60 to 120 running remote targets, or about 6 guests that do not answer, one round of polls takes longer than 60 seconds. The poll period of every target then grows to the length of the round. Restart detection of remote targets is late by that time, and `vmRunning` of local and Proxmox targets is updated late. The queue does not grow, because it holds each target once. No code bound exists for this.
+- CRDs: an operator of this version with an older VRouterTarget CRD loses `status.bootID` on every write, because the API server prunes the unknown field. Every poll is then a first observation, restart detection stays off without an error, and the "guest boot ID recorded" line is logged at debug level only. The status patch then changes nothing that the server stores, so it causes no watch event. Upgrade the CRDs with the operator.
 - Local KubeVirt targets make no boot ID read: the VMI watch re-runs the config reconcile when the VMI changes, and step 3 of §7.2 re-applies an `Applied` config after its router was not ready.
 
 **Error handling and staleness**: a persistent `IsVMRunning` error (as distinct from a clean "not found") leaves `status.vmRunning` at its last observed value with no signal that the value may now be stale — there is no `lastProbeTime`/`Unknown` state today. `status.vmRunning` is display-only (a printer column, §9.2); no controller gates behavior on it, so this is a documented gap rather than a live bug. See the "VRouterTarget Health Probe" item in `docs/TODO.md` for the proposed fix and why it has not been implemented yet.
