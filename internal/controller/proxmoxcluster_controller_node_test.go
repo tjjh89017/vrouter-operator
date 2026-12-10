@@ -35,7 +35,7 @@ func TestDesiredProxmoxNode_VMIDPresent(t *testing.T) {
 // TestDesiredProxmoxNode_VMIDAbsent verifies that when the VMID is absent
 // from a successfully fetched cluster resource list (e.g. the VM was
 // destroyed), the desired node is "" so a previously cached node gets
-// cleared instead of left stale (SPEC.md §7.3 step 4a). This guards against
+// cleared instead of left stale. This guards against
 // the provider's cached-node fallback resolving to a now-wrong host after
 // the VMID is reused on a different node.
 func TestDesiredProxmoxNode_VMIDAbsent(t *testing.T) {

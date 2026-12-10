@@ -141,7 +141,7 @@ func TestNextRebootTime_DerivedBootTimeOlderThanStored(t *testing.T) {
 // TestOnChange_SlowGuestUptimePoll_DoesNotRestampSameReboot is an end-to-end
 // regression test (real onChange, mocked Proxmox API) for the interaction
 // between nextRebootTime's tolerance window and fetchGuestUptime's slow QGA
-// poll (which SPEC §7.3 documents as taking up to 10s). If the timestamp
+// poll (which can take up to its 10s timeout). If the timestamp
 // paired with a guestUptime reading is captured before that slow poll
 // (rather than right after it returns), a poll that happens to take a few
 // seconds on one sync but not the next derives a bootTime that drifts by

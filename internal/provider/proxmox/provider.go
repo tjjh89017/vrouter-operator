@@ -189,7 +189,7 @@ func (p *Provider) IsVMRunning(ctx context.Context) (bool, error) {
 		if errors.Is(err, errVMNotFound) {
 			// The VM has been destroyed (its VMID is absent from a live
 			// cluster resources lookup, e.g. after ProxmoxClusterController
-			// clears a stale status.proxmoxNode per SPEC.md §7.3 step 4a).
+			// clears a stale status.proxmoxNode for a VMID it no longer sees).
 			// Report this the same way as a stopped VM instead of surfacing
 			// an error, so callers (VRouterTargetReconciler,
 			// VRouterConfigReconciler) take the clean "not running" path
