@@ -19,7 +19,9 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -257,5 +259,106 @@ func TestExecScript_SizeLimit(t *testing.T) {
 	}
 	if n := calls.Load(); n != 1 {
 		t.Errorf("ApplyConfig calls = %d, want no call for the large payload", n)
+	}
+}
+
+// TestExecScript_ConcurrentProviders runs ExecScript and GetExecStatus from
+// many goroutines at once, as parallel VRouterConfig reconciles do. Run it
+// with -race. Each handle must be unique and must return the result of its
+// own ApplyConfig call.
+func TestExecScript_ConcurrentProviders(t *testing.T) {
+	const n = 16
+	client := &fakeControlServiceClient{
+		applyConfigFn: func(_ context.Context, in *controlpb.ApplyConfigRequest) (*controlpb.ApplyConfigResponse, error) {
+			return &controlpb.ApplyConfigResponse{Stdout: in.AgentId}, nil
+		},
+	}
+
+	type result struct {
+		agentID string
+		pid     int64
+		stdout  string
+		err     error
+	}
+	results := make(chan result, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			agentID := fmt.Sprintf("agent-%d", i)
+			p := &Provider{client: client, agentID: agentID, timeoutSeconds: 60}
+			pid, err := p.ExecScript(context.Background(), "set system host-name test", "", true)
+			if err != nil {
+				results <- result{agentID: agentID, err: err}
+				return
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				status, err := p.GetExecStatus(context.Background(), pid)
+				if err != nil {
+					results <- result{agentID: agentID, pid: pid, err: err}
+					return
+				}
+				if status.Exited {
+					results <- result{agentID: agentID, pid: pid, stdout: status.Stdout}
+					return
+				}
+				if time.Now().After(deadline) {
+					results <- result{agentID: agentID, pid: pid, err: errors.New("exec did not complete")}
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+		})
+	}
+	wg.Wait()
+	close(results)
+
+	seen := make(map[int64]string, n)
+	for r := range results {
+		if r.err != nil {
+			t.Errorf("%s: %v", r.agentID, r.err)
+			continue
+		}
+		if r.stdout != r.agentID {
+			t.Errorf("%s: stdout = %q, want the result of its own ApplyConfig call", r.agentID, r.stdout)
+		}
+		if other, dup := seen[r.pid]; dup {
+			t.Errorf("handle %d given to both %s and %s", r.pid, other, r.agentID)
+		}
+		seen[r.pid] = r.agentID
+	}
+}
+
+// TestGetConn_ConcurrentSameAddress checks that parallel callers for one
+// address share a single cached connection.
+func TestGetConn_ConcurrentSameAddress(t *testing.T) {
+	const addr = "127.0.0.1:1"
+	t.Cleanup(func() {
+		connMu.Lock()
+		defer connMu.Unlock()
+		if conn, ok := connMap[addr]; ok {
+			_ = conn.Close()
+			delete(connMap, addr)
+		}
+	})
+
+	const n = 16
+	conns := make([]*grpc.ClientConn, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			conns[i], errs[i] = getConn(addr)
+		})
+	}
+	wg.Wait()
+
+	for i := range n {
+		if errs[i] != nil {
+			t.Fatalf("getConn #%d: %v", i, errs[i])
+		}
+		if conns[i] != conns[0] {
+			t.Fatalf("getConn #%d returned a different connection", i)
+		}
 	}
 }
