@@ -117,8 +117,8 @@ func TestVRouterTemplateValidateUpdate_InvalidSyntax_Rejected(t *testing.T) {
 // at admission. Before this test, the webhook parsed templates with the full,
 // unfiltered sprig.TxtFuncMap(), so such a template was accepted here and
 // only failed later at reconcile with a "function ... not defined" error,
-// contradicting SPEC §6.2 ("parsed with the same sprig FuncMap used at
-// render time").
+// although admission must parse with the same sprig FuncMap used at render
+// time.
 func TestVRouterTemplateValidateCreate_DeniedFunc_Rejected(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -150,8 +150,8 @@ func TestVRouterTemplateValidateCreate_DeniedFunc_Rejected(t *testing.T) {
 // TestVRouterTemplateValidateCreate_AllowedSprigFunc_Accepted pins the
 // positive counterpart to TestVRouterTemplateValidateCreate_DeniedFunc_Rejected:
 // a template using a permitted sprig helper (default, one of the functions
-// SPEC §5.2 explicitly calls out as intended to work) must still parse
-// successfully at admission. Without this, a regression that replaced
+// templates are meant to use) must still parse successfully at admission.
+// Without this, a regression that replaced
 // vrotemplate.Funcs() with an empty/stub FuncMap here (re-diverging
 // validate-time from render-time, the exact bug fixed by commit 9792bc3)
 // would not be caught: every existing "valid syntax" case in this file uses

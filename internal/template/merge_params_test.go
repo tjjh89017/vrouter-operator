@@ -28,10 +28,9 @@ import (
 // output. They exist so that any future change to the merge options
 // (e.g. an upgrade of dario.cat/mergo, or a tweak to the WithOverride /
 // WithOverrideEmptySlice flags) is caught by a failing test instead of
-// silently changing behavior in production. See docs/SPEC.md §4.3 for the
-// design intent; that doc still needs a follow-up correction (tracked
-// separately) since the actual behavior below is stricter than "override
-// nil keeps base value" for zero values.
+// silently changing behavior in production. The merge is presence-based:
+// a key present in the override wins even with a zero value, and only a
+// key absent from the override keeps the base value.
 
 // TestMergeParams_ZeroValueOverrideWinsOverTruthyBase pins the
 // security-relevant footgun: when the override JSON explicitly sets a key

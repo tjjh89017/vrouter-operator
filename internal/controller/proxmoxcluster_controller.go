@@ -159,7 +159,7 @@ func (r *ProxmoxClusterReconciler) onChange(ctx context.Context, _ ctrl.Request,
 		patch := client.MergeFrom(t.DeepCopy())
 		changed := false
 
-		// SPEC §7.3 4a: clear a stale node instead of leaving it when the VM
+		// Clear a stale node instead of leaving it when the VM
 		// is no longer reported by /cluster/resources. A stale node can make
 		// the provider's cached-node fallback (resolveNode) target the wrong
 		// host if the VMID is later reused on a different node.
@@ -241,7 +241,7 @@ type vmInfo struct {
 // should be set to, given the cluster resources fetched in this sync and the
 // target's VMID. If vmid is not present in vmMap (the VM was destroyed, not
 // yet created, or moved away), it returns "" so any previously cached node
-// is cleared rather than left stale. See SPEC.md §7.3 step 4a.
+// is cleared rather than left stale.
 func desiredProxmoxNode(vmMap map[int]vmInfo, vmid int) string {
 	return vmMap[vmid].node
 }

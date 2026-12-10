@@ -31,7 +31,7 @@ import (
 // Templates render inside the operator process, so any function that reads
 // process environment variables or performs network lookups could let a
 // VRouterTemplate author exfiltrate operator secrets (env, expandenv) or
-// trigger unwanted DNS lookups (getHostByName). SPEC §5.2 only intends safe,
+// trigger unwanted DNS lookups (getHostByName). Templates only need safe,
 // pure helper functions (default, has, range, etc.).
 var deniedFuncs = []string{"env", "expandenv", "getHostByName"}
 
@@ -39,7 +39,7 @@ var deniedFuncs = []string{"env", "expandenv", "getHostByName"}
 // they are unavailable to templates ("function ... not defined"). This is the
 // single source of truth for which functions templates may use: it backs both
 // Render (controller-side rendering) and the VRouterTemplate validating
-// webhook (admission-side syntax check, see SPEC §6.2), so a template using a
+// webhook (admission-side syntax check), so a template using a
 // removed function is rejected at admission instead of only failing later at
 // reconcile.
 func Funcs() template.FuncMap {
@@ -81,7 +81,7 @@ func MergeParams(base, override apiextensionsv1.JSON) (map[string]any, error) {
 	// truthy base default (e.g. firewall.enabled: true) can be silently
 	// turned off by an override that merely mentions the key. See
 	// merge_params_test.go for characterization tests pinning this
-	// behavior, and docs/SPEC.md §4.3, which documents it in detail.
+	// behavior.
 	if err := mergo.Merge(&baseMap, overMap,
 		mergo.WithOverride,
 		mergo.WithOverrideEmptySlice,

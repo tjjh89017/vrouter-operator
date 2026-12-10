@@ -43,7 +43,7 @@ import (
 // lookup) as "not running" rather than surfacing an error, so callers take
 // the clean stopped path instead of looping on a reconcile error. This is
 // the counterpart to ProxmoxClusterController clearing status.proxmoxNode
-// when the VMID disappears (SPEC.md §7.3 step 4a): once the cached node is
+// when the VMID disappears: once the cached node is
 // cleared, IsVMRunning falls back to this same live lookup.
 func TestIsVMRunning_VMIDAbsentFromClusterResourcesIsNotAnError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

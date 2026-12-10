@@ -27,8 +27,7 @@ import (
 // at all: a rollout only activates when a mode is explicitly written, so an
 // otherwise-invalid Disabled rollout must never block a create/update. Only
 // fields belonging to the selected mode are validated; fields belonging to
-// the other mode are ignored entirely, per the design's "fields belonging to
-// the other mode are ignored" rule.
+// the other mode are ignored entirely.
 func validateRollout(rollout *vrouterv1.RolloutSpec) error {
 	switch rollout.EffectiveMode() {
 	case vrouterv1.RolloutModeFixedInterval:

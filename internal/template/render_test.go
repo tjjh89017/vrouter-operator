@@ -101,7 +101,7 @@ func TestRender_UndefinedMapKey_RendersNoValueLiteral(t *testing.T) {
 
 // TestRender_BenignTemplateStillWorks proves that removing the dangerous
 // functions does not break normal template usage: field interpolation and
-// the sprig "default" helper (used by SPEC §5.2) both still work.
+// the sprig "default" helper (common in router templates) both still work.
 func TestRender_BenignTemplateStillWorks(t *testing.T) {
 	data := map[string]any{
 		"Name": "router-1",

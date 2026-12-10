@@ -188,7 +188,8 @@ func (r *VRouterConfigReconciler) dispatchOrPoll(ctx context.Context, cfg *vrout
 	// generation check below triggers the apply path. shouldForceReapplyForReboot
 	// only fires for a reboot we have not yet dispatched an attempt for, so a
 	// single reboot forces at most one re-apply — even if that apply fails —
-	// instead of hot-looping (see SPEC §7.2: Failed has no auto-retry).
+	// instead of hot-looping, because a Failed config is never retried
+	// automatically.
 	effectiveObservedGen := cfg.Status.ObservedGeneration
 	if shouldForceReapplyForReboot(cfg.Status.LastRebootHandledTime, target.Status.LastRebootTime) {
 		effectiveObservedGen = 0
