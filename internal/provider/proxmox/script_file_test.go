@@ -17,23 +17,38 @@ limitations under the License.
 package proxmox
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/tjjh89017/vrouter-operator/internal/provider/qga"
+	"github.com/tjjh89017/vrouter-operator/internal/provider/qga/guesttest"
+	providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
 )
 
-// fakeGuestFS is a PVE agent API with a guest file system: it records the
-// files that agent/file-write creates and the script that each agent/exec of
-// /bin/vbash runs.
+// fakeGuestFS is a PVE agent API over a guesttest.Guest: agent/file-write
+// writes its files with the content limit and the body limit of PVE, and
+// agent/exec and agent/exec-status run its commands.
 type fakeGuestFS struct {
+	guest   *guesttest.Guest
 	mu      sync.Mutex
-	files   map[string]string
 	written []string
-	ran     map[int64]string
+	// bodies and contents hold the body bytes and the content characters of
+	// each file-write.
+	bodies, contents []int
+	execs            atomic.Int32
+	// failWrite and corruptWrite name a file-write, counted from 1, that
+	// fails or whose first byte changes on the way.
+	failWrite, corruptWrite int
 	// holdFirstWrite holds the first write until the second write is done,
 	// and holds every start until both writes are done.
 	holdFirstWrite bool
@@ -41,12 +56,8 @@ type fakeGuestFS struct {
 	failExec       bool
 }
 
-func newFakeGuestFS() *fakeGuestFS {
-	return &fakeGuestFS{
-		files:         make(map[string]string),
-		ran:           make(map[int64]string),
-		secondWritten: make(chan struct{}),
-	}
+func newFakeGuestFS(t *testing.T) *fakeGuestFS {
+	return &fakeGuestFS{guest: guesttest.New(t), secondWritten: make(chan struct{})}
 }
 
 func (f *fakeGuestFS) wait(t *testing.T) {
@@ -60,24 +71,45 @@ func (f *fakeGuestFS) wait(t *testing.T) {
 func (f *fakeGuestFS) handler(t *testing.T) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/file-write", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
 		var payload struct {
 			File    string `json:"file"`
 			Content string `json:"content"`
+			Encode  *int   `json:"encode"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		if err := json.Unmarshal(body, &payload); err != nil {
 			t.Errorf("decode file-write payload: %v", err)
 		}
 		f.mu.Lock()
 		f.written = append(f.written, payload.File)
+		f.bodies = append(f.bodies, len(body))
+		f.contents = append(f.contents, len([]rune(payload.Content)))
 		n := len(f.written)
 		f.mu.Unlock()
+		if len(body) > maxPostBody || len([]rune(payload.Content)) > maxFileWriteContent {
+			http.Error(w, "data too large", http.StatusBadRequest)
+			return
+		}
+		if n == f.failWrite {
+			http.Error(w, "write failed", http.StatusInternalServerError)
+			return
+		}
+		if payload.Encode == nil || *payload.Encode != 0 {
+			t.Errorf("file-write encode = %v, want 0 for base64 content", payload.Encode)
+		}
+		data, err := base64.StdEncoding.DecodeString(payload.Content)
+		if err != nil {
+			t.Errorf("file-write content is not base64: %v", err)
+		}
+		if n == f.corruptWrite {
+			data[0]++
+		}
 		if f.holdFirstWrite && n == 1 {
 			f.wait(t)
 		}
-		f.mu.Lock()
-		f.files[payload.File] = payload.Content
-		f.mu.Unlock()
-		if n == 2 {
+		f.guest.Create(payload.File)
+		f.guest.Append(payload.File, data)
+		if f.holdFirstWrite && n == 2 {
 			close(f.secondWritten)
 		}
 		_, _ = w.Write([]byte(`{"data":null}`))
@@ -89,14 +121,8 @@ func (f *fakeGuestFS) handler(t *testing.T) http.Handler {
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Errorf("decode exec payload: %v", err)
 		}
-		c := payload.Command
-		switch {
-		case len(c) == 4 && c[0] == "/bin/rm":
-			f.mu.Lock()
-			delete(f.files, c[3])
-			f.mu.Unlock()
-			_, _ = w.Write([]byte(`{"data":{"pid":1}}`))
-		case len(c) == 2 && c[0] == "/bin/vbash":
+		f.execs.Add(1)
+		if payload.Command[0] != "/bin/rm" {
 			if f.failExec {
 				http.Error(w, "exec failed", http.StatusInternalServerError)
 				return
@@ -104,23 +130,58 @@ func (f *fakeGuestFS) handler(t *testing.T) http.Handler {
 			if f.holdFirstWrite {
 				f.wait(t)
 			}
-			f.mu.Lock()
-			pid := int64(100 + len(f.ran))
-			f.ran[pid] = f.files[c[1]]
-			f.mu.Unlock()
-			_, _ = fmt.Fprintf(w, `{"data":{"pid":%d}}`, pid)
-		default:
-			t.Errorf("unexpected agent/exec command %q", c)
 		}
+		_, _ = fmt.Fprintf(w, `{"data":{"pid":%d}}`, f.guest.Exec(payload.Command))
+	})
+	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec-status", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
+		var pid int64
+		_, _ = fmt.Sscan(r.URL.Query().Get("pid"), &pid)
+		res, ok := f.guest.Result(pid)
+		if !ok {
+			http.Error(w, "unknown pid", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(execStatusResponse(true, res.ExitCode, "", res.Stderr))
 	})
 	return mux
+}
+
+// configForScript returns a config that renders, with no commands and save
+// on, to a script of exactly size bytes. The config compresses poorly, so a
+// large one needs several parts.
+func configForScript(t *testing.T, size int) string {
+	t.Helper()
+	n := size - scriptOverhead(t)
+	b := make([]byte, 0, n)
+	for x := uint32(7); len(b) < n; {
+		x ^= x << 13
+		x ^= x >> 17
+		x ^= x << 5
+		if x%61 == 0 {
+			b = append(b, '\n')
+		} else {
+			b = append(b, byte('a'+x%26))
+		}
+	}
+	return string(b)
+}
+
+// scriptOverhead returns the size of a script rendered with an empty-ish
+// config, minus that config, with no commands and save on.
+func scriptOverhead(t *testing.T) int {
+	t.Helper()
+	script, err := qga.RenderScript("x", "", true)
+	if err != nil {
+		t.Fatalf("RenderScript: %v", err)
+	}
+	return len(script) - 1
 }
 
 // should make each start run the script that the same dispatch wrote, also
 // when the writes of two dispatches interleave: the first write lands after
 // the second one, and both starts come after both writes.
 func TestExecScript_EachDispatchRunsItsOwnScript(t *testing.T) {
-	f := newFakeGuestFS()
+	f := newFakeGuestFS(t)
 	f.holdFirstWrite = true
 	handler := f.handler(t)
 
@@ -141,34 +202,152 @@ func TestExecScript_EachDispatchRunsItsOwnScript(t *testing.T) {
 	}
 	wg.Wait()
 
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	ran := f.guest.Ran()
 	for i, config := range configs {
-		if ran := f.ran[pids[i]]; !strings.Contains(ran, config+"\n") {
-			t.Errorf("dispatch of %q ran a script without its config:\n%s", config, ran)
+		if !strings.Contains(string(ran[pids[i]]), config+"\n") {
+			t.Errorf("dispatch of %q ran a script without its config:\n%s", config, ran[pids[i]])
 		}
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if len(f.written) != 2 || f.written[0] == f.written[1] {
-		t.Errorf("script files = %q, want two different files", f.written)
+		t.Errorf("part files = %q, want two different files", f.written)
 	}
 }
 
-// should remove the script file when the start fails, so the file and the
+// should remove the part file when the start fails, so the file and the
 // configuration in it do not stay in the guest.
 func TestExecScript_RemovesScriptWhenStartFails(t *testing.T) {
-	f := newFakeGuestFS()
+	f := newFakeGuestFS(t)
 	f.failExec = true
 	p, srv := newCachedNodeProvider(f.handler(t))
 	defer srv.Close()
 	if _, err := p.ExecScript(t.Context(), "set system host-name r1", "", true); err == nil {
 		t.Fatal("ExecScript returned nil error, want the start error")
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if len(f.written) != 1 {
-		t.Fatalf("script files = %q, want one", f.written)
+	if files := f.guest.Files(); len(files) != 0 {
+		t.Errorf("files after the failed start: %q, want none", files)
 	}
-	if _, ok := f.files[f.written[0]]; ok {
-		t.Errorf("script file %s still exists after the failed start", f.written[0])
+}
+
+// should write a script larger than one part in full parts, each within the
+// content limit and the 64 KiB body limit of PVE, start it once and leave no
+// part file behind.
+func TestExecScript_LargeScriptArrivesWholeAndRuns(t *testing.T) {
+	f := newFakeGuestFS(t)
+	p, srv := newCachedNodeProvider(f.handler(t))
+	defer srv.Close()
+	config := configForScript(t, qga.MaxScriptBytes)
+	pid, err := p.ExecScript(t.Context(), config, "", true)
+	if err != nil {
+		t.Fatalf("ExecScript: %v", err)
+	}
+	f.mu.Lock()
+	contents, bodies := slices.Clone(f.contents), slices.Clone(f.bodies)
+	f.mu.Unlock()
+	if len(contents) < 3 || f.execs.Load() != 1 {
+		t.Fatalf("%d file-writes and %d execs, want several writes and one start", len(contents), f.execs.Load())
+	}
+	for i, n := range contents {
+		if (i < len(contents)-1 && n != maxFileWriteContent) || n > maxFileWriteContent || bodies[i] > maxPostBody {
+			t.Fatalf("file-write %d carries %d characters in %d body bytes, want full parts of %d within %d",
+				i+1, n, bodies[i], maxFileWriteContent, maxPostBody)
+		}
+	}
+	ran := f.guest.Ran()[pid]
+	if len(ran) != qga.MaxScriptBytes || !strings.Contains(string(ran), "\n"+config+"\n") {
+		t.Fatalf("the start ran %d bytes, want the whole script of %d bytes", len(ran), qga.MaxScriptBytes)
+	}
+	if files := f.guest.Files(); len(files) != 0 {
+		t.Errorf("files after the run: %q, want none", files)
+	}
+}
+
+// should remove every part written so far, and start nothing, when a part
+// in the middle fails.
+func TestExecScript_FailedMiddlePartLeavesNothing(t *testing.T) {
+	f := newFakeGuestFS(t)
+	f.failWrite = 2
+	p, srv := newCachedNodeProvider(f.handler(t))
+	defer srv.Close()
+	if _, err := p.ExecScript(t.Context(), configForScript(t, qga.MaxScriptBytes), "", true); err == nil {
+		t.Fatal("ExecScript returned nil error, want the write error")
+	}
+	if n := len(f.written); n != 2 {
+		t.Errorf("file-writes = %d, want 2: none after the failed one", n)
+	}
+	for _, argv := range f.guest.Execs() {
+		if argv[0] != "/bin/rm" {
+			t.Errorf("guest command %q ran, want only the removal", argv[:2])
+		}
+	}
+	if files := f.guest.Files(); len(files) != 0 {
+		t.Errorf("files after the failed part: %q, want none", files)
+	}
+}
+
+// should run nothing and leave no file when a part changes on the way.
+func TestExecScript_CorruptPartRunsNothing(t *testing.T) {
+	f := newFakeGuestFS(t)
+	f.corruptWrite = 2
+	p, srv := newCachedNodeProvider(f.handler(t))
+	defer srv.Close()
+	pid, err := p.ExecScript(t.Context(), configForScript(t, qga.MaxScriptBytes), "", true)
+	if err != nil {
+		t.Fatalf("ExecScript: %v", err)
+	}
+	st, err := p.GetExecStatus(t.Context(), pid)
+	if err != nil {
+		t.Fatalf("GetExecStatus: %v", err)
+	}
+	if st.ExitCode != qga.ScriptMismatchExitCode || !strings.Contains(st.Stderr, qga.ScriptMismatchMessage) {
+		t.Fatalf("status = %+v, want exit %d with the mismatch message", st, qga.ScriptMismatchExitCode)
+	}
+	if ran := f.guest.Ran(); len(ran) != 0 {
+		t.Errorf("scripts ran: %d, want none", len(ran))
+	}
+	if files := f.guest.Files(); len(files) != 0 {
+		t.Errorf("files after the mismatch: %q, want none", files)
+	}
+}
+
+// should keep the two API calls of a small script: one file-write and the
+// start.
+func TestExecScript_SmallScriptUsesOneWrite(t *testing.T) {
+	f := newFakeGuestFS(t)
+	p, srv := newCachedNodeProvider(f.handler(t))
+	defer srv.Close()
+	pid, err := p.ExecScript(t.Context(), "set system host-name r1", "run show version", true)
+	if err != nil {
+		t.Fatalf("ExecScript: %v", err)
+	}
+	if len(f.written) != 1 || f.execs.Load() != 1 {
+		t.Fatalf("%d file-writes and %d execs, want 1 and 1", len(f.written), f.execs.Load())
+	}
+	ran := string(f.guest.Ran()[pid])
+	if !strings.Contains(ran, "set system host-name r1\n") || !strings.Contains(ran, "run show version\n") {
+		t.Fatalf("the start ran %q, want the script with config and commands", ran)
+	}
+}
+
+// should refuse a script one byte above the limit with ErrScriptTooLarge
+// and no API call; a script at the limit runs (see the large script test).
+func TestExecScript_TooLargeMakesNoCall(t *testing.T) {
+	var calls atomic.Int32
+	p, srv := newCachedNodeProvider(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(`{"data":{"pid":5}}`))
+	}))
+	defer srv.Close()
+	_, err := p.ExecScript(t.Context(), configForScript(t, qga.MaxScriptBytes+1), "", true)
+	var tooLarge *providertypes.ScriptTooLargeError
+	if !errors.Is(err, providertypes.ErrScriptTooLarge) || !errors.As(err, &tooLarge) {
+		t.Fatalf("ExecScript error = %v, want ErrScriptTooLarge", err)
+	}
+	if tooLarge.Provider != "Proxmox" || tooLarge.Size != qga.MaxScriptBytes+1 || tooLarge.Limit != qga.MaxScriptBytes {
+		t.Errorf("error = %+v, want provider Proxmox, size %d, limit %d", tooLarge, qga.MaxScriptBytes+1, qga.MaxScriptBytes)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Errorf("API calls = %d, want none", n)
 	}
 }

@@ -20,11 +20,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -36,8 +34,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
-	"github.com/tjjh89017/vrouter-operator/internal/provider/qga"
-	providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
 )
 
 // should report a destroyed VM (VMID absent from a live /cluster/resources
@@ -293,47 +289,6 @@ func TestCheckReady_ContextCanceledWhilePolling(t *testing.T) {
 	}
 }
 
-// should write the rendered vbash apply script to the guest and return the
-// PID from the subsequent agent/exec call, exercising ExecScript end to end
-// including the file-write payload it sends.
-func TestExecScript_WritesRenderedScriptAndReturnsPID(t *testing.T) {
-	var capturedContent string
-	mux := http.NewServeMux()
-	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/file-write", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
-		var payload struct {
-			File    string `json:"file"`
-			Content string `json:"content"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-			t.Errorf("decode file-write payload: %v", err)
-		}
-		if dir, name := path.Split(payload.File); dir != qga.ScriptDir+"/" || !strings.HasPrefix(name, qga.ScriptPrefix) {
-			t.Errorf("file-write path = %q, want a %s file in %s", payload.File, qga.ScriptPrefix, qga.ScriptDir)
-		}
-		capturedContent = payload.Content
-		_, _ = w.Write([]byte(`{"data":{}}`))
-	})
-	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"data":{"pid":999}}`))
-	})
-	p, srv := newCachedNodeProvider(mux)
-	defer srv.Close()
-
-	pid, err := p.ExecScript(context.Background(), "set system host-name test", "run show version", true)
-	if err != nil {
-		t.Fatalf("ExecScript() returned error: %v", err)
-	}
-	if pid != 999 {
-		t.Errorf("ExecScript() pid = %d, want 999 (from the agent/exec response)", pid)
-	}
-	if !strings.Contains(capturedContent, "set system host-name test") {
-		t.Errorf("file-write content = %q, want it to contain the rendered config", capturedContent)
-	}
-	if !strings.Contains(capturedContent, "run show version") {
-		t.Errorf("file-write content = %q, want it to contain the rendered commands", capturedContent)
-	}
-}
-
 // should decode a base64-encoded out-data field and fall back to the raw
 // string for an err-data field that is not valid base64, matching
 // decodeBase64OrRaw's documented fallback behavior end-to-end through
@@ -552,60 +507,5 @@ func TestCheckReady_SubstateCheckKilledBySignal(t *testing.T) {
 	err := p.CheckReady(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "signal 9") {
 		t.Fatalf("CheckReady() = %v, want an error that names signal 9", err)
-	}
-}
-
-// scriptOverhead returns the size of a script rendered with an empty-ish
-// config, minus that config, with no commands and save on.
-func scriptOverhead(t *testing.T) int {
-	t.Helper()
-	script, err := qga.RenderScript("x", "", true)
-	if err != nil {
-		t.Fatalf("RenderScript: %v", err)
-	}
-	return len(script) - 1
-}
-
-// should refuse a script over the file-write content limit, or one whose
-// request body passes the 64 KiB POST limit of older PVE, with
-// ErrScriptTooLarge and no API call; and dispatch one at the content limit.
-func TestExecScript_SizeLimits(t *testing.T) {
-	over := scriptOverhead(t)
-	tests := map[string]struct {
-		config  string
-		wantErr bool
-		unit    string
-	}{
-		"at the content limit":     {config: strings.Repeat("x", 61440-over)},
-		"over the content limit":   {config: strings.Repeat("x", 61440-over+1), wantErr: true, unit: "characters"},
-		"body over the POST limit": {config: strings.Repeat(`"`, 61440-over), wantErr: true, unit: "bytes"},
-	}
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			var calls atomic.Int32
-			p, srv := newCachedNodeProvider(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				calls.Add(1)
-				_, _ = w.Write([]byte(`{"data":{"pid":5}}`))
-			}))
-			defer srv.Close()
-
-			_, err := p.ExecScript(context.Background(), tc.config, "", true)
-			if !tc.wantErr {
-				if err != nil || calls.Load() != 2 {
-					t.Fatalf("ExecScript = %v after %d calls, want success after 2", err, calls.Load())
-				}
-				return
-			}
-			var tooLarge *providertypes.ScriptTooLargeError
-			if !errors.Is(err, providertypes.ErrScriptTooLarge) || !errors.As(err, &tooLarge) {
-				t.Fatalf("ExecScript error = %v, want ErrScriptTooLarge", err)
-			}
-			if tooLarge.Provider != "Proxmox" || tooLarge.Unit != tc.unit || tooLarge.Size <= tooLarge.Limit {
-				t.Errorf("error = %+v, want provider Proxmox, unit %s, size above limit", tooLarge, tc.unit)
-			}
-			if n := calls.Load(); n != 0 {
-				t.Errorf("API calls = %d, want none", n)
-			}
-		})
 	}
 }
