@@ -330,6 +330,8 @@ status:
 
 Short names: `vrc`, `vrouterconfig`
 
+**One VRouterConfig per VRouterTarget.** Only one VRouterConfig is applied to a VRouterTarget: the oldest one (§7.2 "One VRouterConfig per target"). Every other VRouterConfig of that target stays `Pending` with `Applied=False`, reason=`TargetConflict`, and is never sent to the router. Two bindings that list the same target, or a binding and a direct VRouterConfig for the same target, produce such a conflict. The `kubectl get vrc` column `Reason` shows the reason of the `Applied` condition.
+
 ---
 
 ### 3.6 VRouterParams
@@ -454,13 +456,15 @@ Performs cross-field validation and reference checks that kubebuilder JSON schem
 | Resource | Validation |
 |----------|------------|
 | VRouterTarget | `provider.kubevirt` (with non-empty `name`) must be set when `type=kubevirt`; if `provider.kubevirt.kubeconfig` is set, `kubeconfig.secretRef.name` and `kubeconfig.secretRef.key` must be non-empty (the webhook does not check that the Secret exists or parse the kubeconfig; the provider does that at reconcile time, §9.6.1); `provider.proxmox` must be set when `type=proxmox`; `provider.daemon` (with non-empty `address` and `agentID`) must be set when `type=vrouter-daemon`; for Proxmox, `clusterRef.name` is mandatory and `clusterRef.namespace`, if set, must equal the VRouterTarget's own namespace (cross-namespace references are rejected). On **delete**, rejected if any VRouterBinding's `targetRefs` or any VRouterConfig's `targetRef` in the same namespace still resolves to this VRouterTarget (error names one referencing object and, if more exist, how many others) — VRouterTarget and VRouterParams (below) are the only two CRDs in this table whose webhooks register the `delete` verb. This check fails closed: a `List` error on either kind blocks the deletion rather than letting it through, and a referencing object that is itself already terminating (non-nil `deletionTimestamp`) still counts as a blocker until its own finalizer is removed |
-| VRouterConfig | `spec.targetRef` must resolve to an existing VRouterTarget; `spec.targetRef.namespace`, if set, must equal the VRouterConfig's own namespace (cross-namespace references are rejected). VRouterConfig does **not** carry its own `provider` block, so there is no provider cross-field validation here — only the targetRef checks above. |
-| VRouterBinding | `spec.targetRefs` must not be empty; at least one of `spec.templateRef` (deprecated) or `spec.templateRefs` must be set; every entry in `spec.templateRef`, `spec.templateRefs[]`, `spec.paramsRefs[]`, and `spec.targetRefs[]` must resolve to an existing object, and each entry's `namespace`, if set, must equal the VRouterBinding's own namespace (cross-namespace references are rejected); `spec.paramsRefs` is optional — an empty or absent list is valid and simply skips this check. `spec.rollout` (§7.1): a nil `rollout`, an empty `rollout: {}`, or an explicit `mode: Disabled` skip every check below entirely — an otherwise-invalid Disabled rollout must never block a create/update. Only the fields belonging to the *selected* mode are checked; fields belonging to the other mode are ignored regardless of their value. `mode: FixedInterval` requires `waitInterval` greater than zero; `mode: WaitForApplied` requires `pollInterval` and `waitAfterApplied` to not be negative (both default and are otherwise unconstrained) |
+| VRouterConfig | `spec.targetRef` must resolve to an existing VRouterTarget; `spec.targetRef.namespace`, if set, must equal the VRouterConfig's own namespace (cross-namespace references are rejected). VRouterConfig does **not** carry its own `provider` block, so there is no provider cross-field validation here — only the targetRef checks above. On create, and on an update that changes `spec.targetRef`, an admission **warning** (never a rejection) names another VRouterConfig that already uses the same target (§7.2 "One VRouterConfig per target"). |
+| VRouterBinding | `spec.targetRefs` must not be empty; at least one of `spec.templateRef` (deprecated) or `spec.templateRefs` must be set; every entry in `spec.templateRef`, `spec.templateRefs[]`, `spec.paramsRefs[]`, and `spec.targetRefs[]` must resolve to an existing object, and each entry's `namespace`, if set, must equal the VRouterBinding's own namespace (cross-namespace references are rejected); `spec.paramsRefs` is optional — an empty or absent list is valid and simply skips this check. `spec.rollout` (§7.1): a nil `rollout`, an empty `rollout: {}`, or an explicit `mode: Disabled` skip every check below entirely — an otherwise-invalid Disabled rollout must never block a create/update. Only the fields belonging to the *selected* mode are checked; fields belonging to the other mode are ignored regardless of their value. `mode: FixedInterval` requires `waitInterval` greater than zero; `mode: WaitForApplied` requires `pollInterval` and `waitAfterApplied` to not be negative (both default and are otherwise unconstrained). On create and update, an admission **warning** (never a rejection) is returned for each `targetRefs` entry that another VRouterBinding of the namespace also lists, or that a VRouterConfig not owned by this binding already uses (§7.2 "One VRouterConfig per target") |
 | VRouterTemplate | `spec.config` and `spec.commands`, when set, must each parse as valid Go `text/template` syntax (parsed with the same sprig FuncMap used at render time — see §5.1); a syntax error is rejected at admission instead of surfacing later as a render failure |
 | ProxmoxCluster | `spec.endpoints` must be non-empty, and no entry may be an empty string; `spec.syncInterval` must be greater than zero; `spec.credentialsRef.name` must be non-empty |
 | VRouterParams | `ValidateCreate`/`ValidateUpdate` are no-ops — the schemaless `params` block has no cross-field constraints to check. On **delete**, rejected if any VRouterBinding's `spec.paramsRefs` in the same namespace still resolves to this VRouterParams (error names one referencing binding and, if more exist, how many others); unlike VRouterTarget, no other CRD references a VRouterParams, so only bindings are checked. This check fails closed the same way as VRouterTarget's delete check above (a `List` error blocks the deletion) |
 
 For VRouterTarget, VRouterConfig, VRouterBinding, and ProxmoxCluster, the entire table of checks above (not just the reference-existence and cross-namespace checks) is skipped during `ValidateUpdate` once the object already has a non-nil `deletionTimestamp`. This matters for the finalizer-removal update that every controller's `onDelete` performs (see §7): without the skip, a spec that is now stale — a deleted reference, a pre-existing cross-namespace reference (see the upgrade caveat below), or even a plain presence check such as `kubevirt.name` or `credentialsRef.name` being empty — would make that final update fail admission and deadlock deletion.
+
+The target-conflict checks are warnings and not rejections on purpose: the webhooks can be off, the VRouterConfigs of a binding are written by the controller and not by the user, the webhook reads the informer cache, which can lag, and a rejection would also block valid objects (for example a binding that replaces another one while the old one is still being deleted). The VRouterConfig controller is the only enforcement of the rule.
 
 Webhooks are disabled when `ENABLE_WEBHOOKS=false` (env var, checked in `cmd/main.go`).
 
@@ -482,7 +486,7 @@ If multiple namespaces need to target VMs on the same Proxmox cluster, co-locate
 
 | Item | Description |
 |------|-------------|
-| Watch | VRouterBinding, VRouterTarget, VRouterTemplate, VRouterParams |
+| Watch | VRouterBinding, VRouterTarget, VRouterTemplate, VRouterParams; VRouterConfig create, delete, start of deletion and `spec.targetRef` change (mapped to the bindings that own a VRouterConfig of the same target, for the `TargetConflict` report) |
 | Output | VRouterConfig (ownerRef + labels → VRouterBinding) |
 | Naming | `{binding-name}.{targetRef.name}` |
 | Cleanup | Binding deleted → ownerRef cascade delete (K8s GC, background); targetRef removed → label-based orphan cleanup |
@@ -511,7 +515,7 @@ else:
    - Each desired config carries: `ownerReference` → binding (for cascade delete via K8s GC), `vrouter.kojuro.date/binding` label → binding name, `vrouter.kojuro.date/target` label → target name, `targetRef` set to the VRouterTarget name
 2. **Orphan cleanup** (`cleanupOrphans`): list existing VRouterConfigs by label `vrouter.kojuro.date/binding={name}`, diff against the desired set from step 1, delete orphans. Runs every reconcile, regardless of rollout mode or progress — deleting a VRouterConfig only removes the K8s object (its `onDelete` just drops the finalizer) and never triggers a commit on the router, so this is always safe mid-rollout.
 3. **Mode dispatch** on `spec.rollout.mode` (`Disabled` is the zero value: an absent `rollout`, an empty `rollout: {}`, or an unset `mode` are all equivalent):
-   - `mode: Disabled` — create/update every desired VRouterConfig in this single reconcile (today's pre-rollout behavior; this is the only mode that ever writes more than one config per reconcile). Then: success → `Ready=True`, reason=`ReconcileSucceeded`; any error → `Ready=False`, reason=`ReconcileError`, message=error string.
+   - `mode: Disabled` — create/update every desired VRouterConfig in this single reconcile (today's pre-rollout behavior; this is the only mode that ever writes more than one config per reconcile). Then: success → `Ready=True`, reason=`ReconcileSucceeded`; success, but a generated VRouterConfig is in conflict with an older VRouterConfig of the same target (§7.2 "One VRouterConfig per target") → `Ready=False`, reason=`TargetConflict`, message names the generated config, the target and the active config; any error → `Ready=False`, reason=`ReconcileError`, message=error string.
    - `mode: FixedInterval` / `mode: WaitForApplied` — hand off to the shared **rollout walk** (`runRollout`), described in "Rollout modes" below. The walk writes at most one VRouterConfig per reconcile and always ends by requeuing or completing; it never falls through to the Disabled write-all path.
 
 > **Note on ownerReference**: Uses `controllerutil.SetControllerReference()` with `blockOwnerDeletion: true`. This ensures the binding stays in "Deleting" state (foreground delete) until all dependent VRouterConfigs are cleaned up, making it easier to debug deletion order and verify cleanup completion.
@@ -569,6 +573,8 @@ status:
 - The reconcile requeues at `pollInterval` purely to **observe** recovery — it never re-dispatches the failed apply itself (config-level `Failed` has no auto-retry, per §7.2's "Key semantics").
 - `Ready` is set to `False`, reason=`RolloutHalted`, message names the failed VRouterConfig (e.g. `VRouterConfig "mybinding.site-a-routers" is Failed`).
 
+A generated VRouterConfig whose spec matches the render and that is in conflict with an older VRouterConfig of the same target (§7.2 "One VRouterConfig per target") halts the walk in the same way, because it is never applied. The message then names the config, the target and the active config, e.g. `VRouterConfig "mybinding.site-a-routers" is not applied: VRouterTarget default/site-a-routers is used by the older VRouterConfig default/other.site-a-routers; only one VRouterConfig per target is applied`. The halt clears when the conflict ends (the other config is deleted or moves to another target, which queues the binding again) or when the target is removed from `targetRefs`.
+
 The halt is **not terminal**: it is re-evaluated fresh every reconcile, so it clears — and the very next reconcile proceeds normally — the moment either:
 - the failed config recovers to `Applied` **for its current generation** (out-of-band fix, or a reboot-forced re-apply that succeeds this time), or
 - a new render **changes the failed config's own spec** — this makes it a first-mismatch target again, and since it is also still the current frontier, the universal write gate's "first mismatch IS the frontier" rule lets it be overwritten immediately, with no wait.
@@ -582,7 +588,7 @@ Precisely **not** a resume path: a new render that changes only *other* targets'
 | Rollout state | Ready |
 |---|---|
 | in progress (from the first write until completion) | `False`, reason=`RolloutInProgress`, message reports progress (e.g. `2/5 targets updated`, or `waiting for all configs Applied` during the final completion check) |
-| halted on a Failed config | `False`, reason=`RolloutHalted`, message names the failed VRouterConfig |
+| halted on a Failed config, or on a config in target conflict | `False`, reason=`RolloutHalted`, message names the failed or conflicting VRouterConfig |
 | completed: every generated config `Applied` for its current generation | `True`, reason=`ReconcileSucceeded` |
 
 ```bash
@@ -593,17 +599,17 @@ now means "every router in this binding has successfully applied the current con
 
 The completion check (walk finished with no mismatch and the frontier's wait elapsed) additionally verifies **every** desired target's generated config is `Applied` for its current generation before setting `Ready=True` — not just the frontier the walk just finished waiting on. This is a **final consistency check**, not the primary failure-detection path: the any-Failed halt above already covers the common case; this additionally catches e.g. a target that is `Pending` (never `Applied`, never `Failed`) even though the frontier itself is `Applied`.
 
-This evaluation happens at reconcile time, not continuously — after completion, a router that breaks later only flips `Ready` back to `False` once something triggers another reconcile. There is no `Owns(&VRouterConfig{})` watch wired up today to make this near-real-time; the controller's watches are limited to VRouterBinding/VRouterTarget/VRouterTemplate/VRouterParams (see the table at the top of this section).
+This evaluation happens at reconcile time, not continuously — after completion, a router that breaks later only flips `Ready` back to `False` once something triggers another reconcile. There is no `Owns(&VRouterConfig{})` watch wired up today to make this near-real-time; the only VRouterConfig watch is the filtered one for target conflicts (create, delete, retarget — not status changes; see the table at the top of this section).
 
-**`FixedInterval` deliberately does not get this property**: because it ignores Applied/Failed by design, its `Ready=True` only means the staggered writes finished — it says nothing about whether any router actually applied its config successfully. `mode: Disabled` keeps the pre-rollout `Ready` semantics unchanged (success = all configs written this reconcile).
+**`FixedInterval` deliberately does not get this property**: because it ignores Applied/Failed by design, its `Ready=True` only means the staggered writes finished — it says nothing about whether any router actually applied its config successfully. A target conflict does not stop the `FixedInterval` walk (as a Failed config does not), but at the end of the walk `Ready` is `False`, reason=`TargetConflict`, instead of `True`. `mode: Disabled` keeps the pre-rollout `Ready` semantics unchanged (success = all configs written this reconcile).
 
 **Condition (for `kubectl wait`):**
 
 | Condition type | Status=True | Status=False |
 |----------------|-------------|--------------|
-| `Ready` (mode `Disabled`) | all VRouterConfigs reconciled successfully | any reconcile error |
-| `Ready` (mode `FixedInterval`) | the staggered writes for the current render finished (no health check) | rollout in progress (reason=`RolloutInProgress`), or a render/orphan-cleanup error (reason=`ReconcileError`) |
-| `Ready` (mode `WaitForApplied`) | every generated VRouterConfig is `Applied` for its current generation | rollout in progress (reason=`RolloutInProgress`), halted on a Failed config (reason=`RolloutHalted`), or a render/orphan-cleanup error (reason=`ReconcileError`) |
+| `Ready` (mode `Disabled`) | all VRouterConfigs reconciled successfully | any reconcile error, or a generated VRouterConfig in target conflict (reason=`TargetConflict`) |
+| `Ready` (mode `FixedInterval`) | the staggered writes for the current render finished (no health check) | rollout in progress (reason=`RolloutInProgress`), a generated VRouterConfig in target conflict at the end of the walk (reason=`TargetConflict`), or a render/orphan-cleanup error (reason=`ReconcileError`) |
+| `Ready` (mode `WaitForApplied`) | every generated VRouterConfig is `Applied` for its current generation | rollout in progress (reason=`RolloutInProgress`), halted on a Failed config or a config in target conflict (reason=`RolloutHalted`), or a render/orphan-cleanup error (reason=`ReconcileError`) |
 
 > `ReconcileError` is only set for a `renderAll`/`cleanupOrphans` failure, both of which happen before the mode dispatch. An error from *inside* the rollout walk itself (e.g. a failed get/write of a generated VRouterConfig) is returned as a plain reconcile error — triggering controller-runtime's default requeue-with-backoff — without touching the `Ready` condition, which is left at whatever it was last set to (typically `RolloutInProgress` or `RolloutHalted` from a previous successful reconcile).
 
@@ -635,7 +641,7 @@ for _, cfg := range existing.Items {
 
 | Item | Description |
 |------|-------------|
-| Watch | VRouterConfig |
+| Watch | VRouterConfig; also VRouterConfig create, delete, start of deletion and `spec.targetRef` change, mapped to the other VRouterConfigs of the same target (see "One VRouterConfig per target") |
 | Dependency | Provider-specific (KubeVirt: VMI + virt-launcher pod, local or in the remote cluster of `kubevirt.kubeconfig`; Proxmox: API endpoint) |
 | Apply | Pre-check → dispatch `ExecScript(config, commands, save)` (provider renders/writes/executes internally) → poll |
 | Status | `phase` is display-only; `observedGeneration` + `execPID` drive control flow |
@@ -659,7 +665,14 @@ Reconcile():
   → onChange
 
 onChange():
-  1. Fetch VRouterTarget, create provider
+  0. Target conflict (see "One VRouterConfig per target"): list the
+     VRouterConfigs from the cache. If another config is the active one of
+     this config's target → record the conflict (phase=Pending, execPID
+     cleared, Applied=False reason=TargetConflict), ask the active config to
+     apply again if this config has run on the router, return nil without
+     requeue and without any provider call
+  1. Fetch VRouterTarget, remove a TargetConflict report left from an
+     earlier conflict, create provider
   2. IsVMRunning()
      → false → skip (VM stopped, no action). A local KubeVirt VM start
        re-triggers this config through the VMI watch. A remote KubeVirt VM
@@ -741,6 +754,8 @@ onChange():
        return nil  ← already done for this generation
 
   7. (new spec, or a reboot not yet handled)
+     decide the target conflict of step 0 again on the cache, because
+     CheckReady can take seconds; on a conflict stop as in step 0
      set condition Applied=False (reason=Applying) for the generation about
      to be dispatched, before the script starts running
      pid = ExecScript(cfg.Spec.Config, cfg.Spec.Commands, save)
@@ -776,8 +791,51 @@ onDelete():
 
 | Condition type | Status=True | Status=False |
 |----------------|-------------|--------------|
-| `RouterBusy` | the last dispatch found another apply run holding the guest lock on the router; lastTransitionTime is since when | (the condition is removed once a result is recorded, or the config is marked Failed) |
-| `Applied` | phase=Applied (for the generation the exec was dispatched for) | phase=Failed (including apply-timeout and ConfigTooLarge), an apply for a new generation/reboot has just been dispatched (phase=Applying), or CheckReady failed on a config that was previously Applied (phase resets to Pending, reason=RouterNotReady) |
+| `RouterBusy` | the last dispatch found another apply run holding the guest lock on the router; lastTransitionTime is since when | (the condition is removed once a result is recorded, the config is marked Failed, or a target conflict is recorded) |
+| `Applied` | phase=Applied (for the generation the exec was dispatched for) | phase=Failed (including apply-timeout and ConfigTooLarge), an apply for a new generation/reboot has just been dispatched (phase=Applying), CheckReady failed on a config that was previously Applied (phase resets to Pending, reason=RouterNotReady), or an older VRouterConfig uses the same target (phase=Pending, reason=TargetConflict) |
+
+#### One VRouterConfig per target
+
+The apply loads a full configuration, so two VRouterConfigs on one router replace each other: the last apply wins, and a config never adds to another one. More than one VRouterConfig per VRouterTarget is therefore not supported. The controller applies one of them and reports the others.
+
+**Rule.** The VRouterConfigs of a target are all VRouterConfigs, in any namespace, whose `spec.targetRef` (namespace defaulted to the config's own) names that VRouterTarget object; a config that is being deleted does not count. The **active** config is the first in the order: older `creationTimestamp` first, then namespace, then name. Only the active config is dispatched. Every other config of the target is **in conflict**: the controller makes no provider call for it — no `IsVMRunning`, no `CheckReady`, no file write, no exec. The rule is per VRouterTarget object; two VRouterTargets that point at the same VM are not detected.
+
+**Status of a config in conflict.** `phase=Pending` (the `Failed` phase is not used: it has no automatic retry, and a conflict must end without user action), `execPID` and `execStartedTime` cleared, `status.message` and the `Applied` condition:
+
+```yaml
+status:
+  phase: Pending
+  message: 'VRouterTarget default/r1 is used by the older VRouterConfig default/a.r1; only one VRouterConfig per target is applied'
+  conditions:
+  - type: Applied
+    status: "False"
+    reason: TargetConflict
+    message: 'VRouterTarget default/r1 is used by the older VRouterConfig default/a.r1; only one VRouterConfig per target is applied'
+```
+
+`kubectl get vrc` shows the reason in the `Reason` column (the reason of the `Applied` condition):
+
+```
+NAME   PHASE     REASON           TARGET   AGE
+a.r1   Applied   ConfigApplied    r1       5m
+b.r1   Pending   TargetConflict   r1       1m
+```
+
+The owning VRouterBinding reports the conflict in its `Ready` condition (§7.1).
+
+**Recovery.** A create, a delete, the start of a deletion, and a `spec.targetRef` change of a VRouterConfig queue the other VRouterConfigs of the same target (for a retarget: of the old and of the new target), and the VRouterBindings that own them. When the active config is deleted, or moves to another target, or its binding stops listing the target, the next config in the order becomes active: its `TargetConflict` report is removed, and since its phase is `Pending` the generation check dispatches its apply. No action on the waiting config is needed.
+
+**Decision from the cache only.** The decision reads the informer cache, at the start of each reconcile and again just before `ExecScript`. One informer delivers the events of one kind in order, so when a config is reconciled, the cache already holds every config whose create event came before its own; a config created in an earlier second is always seen. After a manager restart the cache is synced in full before the first reconcile. The remaining windows, and how each converges:
+
+- **Same-second creation.** `creationTimestamp` has a resolution of one second. Two configs created in the same second are ordered by namespace and name, which can pick the config whose create event came later. The other config can then dispatch before it sees the active one.
+- **Retarget.** An older config whose `spec.targetRef` is changed onto a target becomes the active config there at once, while a younger config may have applied or still be applying there.
+- **API server clock skew.** With several API servers whose clocks differ, `creationTimestamp` can disagree with the event order across seconds too; the effect is as for the same-second case.
+
+In each case the config that lost learns it on its next reconcile (the create or retarget event of the active config queues it). It then records the conflict, drops its exec handle, removes a `RouterBusy` condition, and makes no further call to the router. A busy retry in progress (phase `Pending`, reason `ApplyBusy`, requeue after 3 s) ends the same way: the conflict check runs before any provider call, so the requeued reconcile records the conflict and does not dispatch. If its status shows that it has run on the router (an exec in flight, or phase `Applying` or `Applied`), it also resets `status.observedGeneration` of the active config to 0. The active config then applies once more, after any script it has in flight has finished, so the router ends with the active configuration. The extra apply loads the same full configuration and gives the same result. The script of the config that lost may still run in the guest when the active config dispatches; the guest lock of the apply script (KubeVirt and Proxmox; the vrouter-daemon provider runs no apply script and has no such lock) keeps the two runs from overlapping: the run of the active config exits busy, the active config dispatches again every 3 s, and its run loads after the run of the config that lost has ended. The same holds when the active config is deleted while its script runs and the next config dispatches.
+
+The reset of the active config's `observedGeneration` is a decision from the cached copy of the active config, not a fact record, so a write conflict is logged and returned and not retried on a newer copy. The config that lost writes its own conflict report only after this reset succeeded, so its next reconcile still sees that it ran on the router and asks again on a newer copy, until the reset is written or the active config shows `observedGeneration` 0. A fact record of the active config that lands in between keeps the reset (an exec result does not touch `observedGeneration`) or is dropped because the status changed (a dispatch record), and the next reconcile of the active config dispatches again.
+
+**Upgrade from a version without this rule.** A cluster can already have two or more VRouterConfigs for one target. After the upgrade, the oldest one stays active and keeps its status; every other one shows `Pending`, reason=`TargetConflict`, and is not applied again. The router may hold the configuration of a younger config if that one applied last. So when a younger config was `Applied` or `Applying` before the upgrade, the active config applies once more (see above) and the router ends with the active configuration. If no younger config had run, no extra apply happens.
 
 ```bash
 kubectl wait --for=condition=Applied vrouterconfig/myconfig --timeout=60s
@@ -1449,6 +1507,10 @@ const (
 
 const ConditionApplied = "Applied"  // VRouterConfig
 const ConditionReady   = "Ready"    // VRouterBinding
+
+// Reason of Applied=False on a VRouterConfig, and of Ready=False on a
+// VRouterBinding, when an older VRouterConfig uses the same VRouterTarget.
+const ReasonTargetConflict = "TargetConflict"
 ```
 
 ### 9.11 QGA Constants
