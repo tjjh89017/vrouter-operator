@@ -42,7 +42,9 @@ import (
 // the size limit through the operator, checks that the router commits it
 // within the apply timeout and that no transfer file stays in the guest. It
 // has its own VM, target and config, so it does not depend on the order of
-// the other suites.
+// the other suites. Only the oldest VRouterConfig of a target is applied, so
+// the suite keeps its config the only one of its target and waits until the
+// API server no longer has it before it ends.
 var _ = Describe("KubeVirt large config", Ordered, Label("kubevirt-e2e"), func() {
 	const (
 		ns         = "default"
@@ -77,7 +79,7 @@ var _ = Describe("KubeVirt large config", Ordered, Label("kubevirt-e2e"), func()
 		if e2eCluster != "k3s" {
 			return
 		}
-		_, _ = utils.Run(exec.Command("kubectl", "-n", ns, "delete", "vrouterconfig", configName, "--ignore-not-found"))
+		deleteConfigAndWaitGone(ns, configName)
 		_, _ = utils.Run(exec.Command("kubectl", "-n", ns, "delete", "vroutertarget", targetName, "--ignore-not-found"))
 		_, _ = utils.Run(exec.Command("kubectl", "-n", ns, "delete", "vm", vmName, "--ignore-not-found"))
 	})
@@ -155,6 +157,9 @@ var _ = Describe("KubeVirt large config", Ordered, Label("kubevirt-e2e"), func()
 		Expect(len(script)).To(BeNumerically(">", qga.MaxScriptBytes-16384))
 		Expect(len(script)).To(BeNumerically("<=", qga.MaxScriptBytes))
 
+		By("checking that no other VRouterConfig exists for the target")
+		Expect(configsOfTarget(Default, ns, targetName)).To(BeEmpty())
+
 		By(fmt.Sprintf("creating a VRouterConfig with %d bytes of config", len(config)))
 		start := time.Now()
 		Expect(createManifest(largeVRouterConfigManifest(configName, ns, targetName, config))).To(Succeed())
@@ -166,6 +171,7 @@ var _ = Describe("KubeVirt large config", Ordered, Label("kubevirt-e2e"), func()
 				dispatched = time.Since(start)
 			}
 			message := getJSONPath(g, configName, "{.status.message}")
+			g.Expect(configsOfTarget(g, ns, targetName)).To(Equal([]string{configName}))
 			g.Expect(phase).NotTo(Equal("Failed"), "the apply failed: %s", message)
 			g.Expect(phase).To(Equal("Applied"))
 		}, applyTimeout, time.Second).Should(Succeed())
@@ -191,6 +197,7 @@ var _ = Describe("KubeVirt large config", Ordered, Label("kubevirt-e2e"), func()
 		script, err := qga.RenderScript(config, "", true)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(script).To(HaveLen(qga.MaxScriptBytes + 1))
+		Expect(configsOfTarget(Default, ns, targetName)).To(Equal([]string{configName}))
 		Expect(replaceManifest(largeVRouterConfigManifest(configName, ns, targetName, config))).To(Succeed())
 
 		Eventually(func(g Gomega) {
@@ -201,8 +208,40 @@ var _ = Describe("KubeVirt large config", Ordered, Label("kubevirt-e2e"), func()
 			g.Expect(message).To(ContainSubstring(fmt.Sprintf("at most %d bytes", qga.MaxScriptBytes)))
 			g.Expect(getJSONPath(g, configName, "{.status.phase}")).To(Equal("Failed"))
 		}, failTimeout, applyPoll).Should(Succeed())
+
+		By("deleting the config and waiting until the API server no longer has it")
+		deleteConfigAndWaitGone(ns, configName)
 	})
 })
+
+// configsOfTarget returns the names of the VRouterConfigs in ns whose
+// targetRef names target.
+func configsOfTarget(g Gomega, ns, target string) []string {
+	out, err := utils.Run(exec.Command("kubectl", "-n", ns, "get", "vrouterconfig", "-o",
+		`jsonpath={range .items[*]}{.metadata.name}{"\t"}{.spec.targetRef.name}{"\n"}{end}`))
+	g.Expect(err).NotTo(HaveOccurred())
+	var names []string
+	for line := range strings.Lines(out) {
+		name, ref, _ := strings.Cut(strings.TrimSpace(line), "\t")
+		if ref == target {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// deleteConfigAndWaitGone deletes the VRouterConfig name and waits until a
+// get of it returns NotFound, so that its finalizer has run and a config
+// created next for the same target is the oldest one.
+func deleteConfigAndWaitGone(ns, name string) {
+	_, _ = utils.Run(exec.Command("kubectl", "-n", ns, "delete", "vrouterconfig", name,
+		"--ignore-not-found", "--wait=true", "--timeout=120s"))
+	Eventually(func(g Gomega) {
+		out, err := utils.Run(exec.Command("kubectl", "-n", ns, "get", "vrouterconfig", name))
+		g.Expect(err).To(HaveOccurred(), "VRouterConfig %s/%s still exists", ns, name)
+		g.Expect(out).To(ContainSubstring("NotFound"))
+	}, 2*time.Minute, 5*time.Second).Should(Succeed())
+}
 
 // scriptOverheadBytes returns the bytes that the apply script adds to a
 // config with no commands and save on.
