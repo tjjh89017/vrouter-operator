@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -221,5 +222,40 @@ func TestExecScript_ApplyConfigError(t *testing.T) {
 			t.Fatalf("exec pid %d never surfaced the ApplyConfig error", pid)
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// should refuse a config payload that the 4 MiB default gRPC receive limit
+// of the vrouter-daemon server would reject, before any call, and send one at
+// the limit.
+func TestExecScript_SizeLimit(t *testing.T) {
+	var calls atomic.Int32
+	client := &fakeControlServiceClient{
+		applyConfigFn: func(_ context.Context, _ *controlpb.ApplyConfigRequest) (*controlpb.ApplyConfigResponse, error) {
+			calls.Add(1)
+			return &controlpb.ApplyConfigResponse{Success: true}, nil
+		},
+	}
+	p := &Provider{client: client, agentID: "agent-1", timeoutSeconds: 60}
+	overhead := len(`{"config":""}`)
+
+	pid, err := p.ExecScript(context.Background(), strings.Repeat("x", maxPayloadBytes-overhead), "", true)
+	if err != nil {
+		t.Fatalf("ExecScript at the limit: %v", err)
+	}
+	if _, err := waitForExecDone(t, p, pid, 2*time.Second); err != nil || calls.Load() != 1 {
+		t.Fatalf("payload at the limit: err %v after %d calls, want one successful call", err, calls.Load())
+	}
+
+	_, err = p.ExecScript(context.Background(), strings.Repeat("x", maxPayloadBytes-overhead+1), "", true)
+	var tooLarge *types.ScriptTooLargeError
+	if !errors.Is(err, types.ErrScriptTooLarge) || !errors.As(err, &tooLarge) {
+		t.Fatalf("ExecScript error = %v, want ErrScriptTooLarge", err)
+	}
+	if tooLarge.Provider != "vrouter-daemon" || tooLarge.Size != maxPayloadBytes+1 || tooLarge.Limit != maxPayloadBytes {
+		t.Errorf("error = %+v, want provider vrouter-daemon, size %d, limit %d", tooLarge, maxPayloadBytes+1, maxPayloadBytes)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("ApplyConfig calls = %d, want no call for the large payload", n)
 	}
 }

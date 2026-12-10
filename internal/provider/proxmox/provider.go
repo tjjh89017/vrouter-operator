@@ -29,6 +29,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
@@ -265,6 +266,43 @@ func (p *Provider) CheckReady(ctx context.Context) error {
 	}
 }
 
+const (
+	// maxFileWriteContent is the maxLength, in characters, of the content
+	// parameter of POST .../agent/file-write (qemu-server
+	// PVE/API2/Qemu/Agent.pm). See issue #70.
+	maxFileWriteContent = 61440
+	// maxPostBody is the POST body limit of the PVE API daemon
+	// ($limit_max_post in libpve-http-server-perl before 5.2.1; 512 KiB from
+	// 5.2.1). JSON escaping can push a body past it before the content limit.
+	maxPostBody = 64 << 10
+)
+
+// checkFileWriteSize returns a *ScriptTooLargeError when PVE would refuse the
+// agent/file-write request for content with body payload.
+func checkFileWriteSize(content, payload []byte) error {
+	if n := utf8.RuneCount(content); n > maxFileWriteContent {
+		return &providertypes.ScriptTooLargeError{
+			Provider: "Proxmox",
+			Payload:  "rendered apply script",
+			Reason:   "maxLength of the agent/file-write content parameter",
+			Size:     n,
+			Limit:    maxFileWriteContent,
+			Unit:     "characters",
+		}
+	}
+	if len(payload) > maxPostBody {
+		return &providertypes.ScriptTooLargeError{
+			Provider: "Proxmox",
+			Payload:  "agent/file-write request body",
+			Reason:   "POST body limit of the PVE API before libpve-http-server-perl 5.2.1",
+			Size:     len(payload),
+			Limit:    maxPostBody,
+			Unit:     "bytes",
+		}
+	}
+	return nil
+}
+
 // ExecScript renders the vbash apply script, writes it to the router via the
 // Proxmox agent file-write endpoint, and executes it asynchronously via agent exec.
 // Returns the PID for polling via GetExecStatus.
@@ -273,12 +311,19 @@ func (p *Provider) ExecScript(ctx context.Context, config, commands string, save
 	if err != nil {
 		return 0, fmt.Errorf("render script: %w", err)
 	}
+	payload, err := fileWritePayload(qga.ScriptPath, content)
+	if err != nil {
+		return 0, err
+	}
+	if err := checkFileWriteSize(content, payload); err != nil {
+		return 0, err
+	}
 
 	node, err := p.resolveNode(ctx)
 	if err != nil {
 		return 0, err
 	}
-	if err := p.agentFileWrite(ctx, node, qga.ScriptPath, content); err != nil {
+	if err := p.agentFileWrite(ctx, node, payload); err != nil {
 		return 0, err
 	}
 	return p.agentExec(ctx, node, []string{"/bin/vbash", qga.ScriptPath})
@@ -310,16 +355,18 @@ func (p *Provider) agentPing(ctx context.Context, node string) error {
 	return err
 }
 
-// agentFileWrite writes content to path on the guest via the agent file-write endpoint.
-func (p *Provider) agentFileWrite(ctx context.Context, node, path string, content []byte) error {
-	payload, err := json.Marshal(map[string]string{
+// fileWritePayload returns the agent/file-write request body that writes
+// content to path.
+func fileWritePayload(path string, content []byte) ([]byte, error) {
+	return json.Marshal(map[string]string{
 		"file":    path,
 		"content": string(content),
 	})
-	if err != nil {
-		return err
-	}
-	_, err = p.post(ctx, fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/file-write", node, p.vmid), payload)
+}
+
+// agentFileWrite sends a fileWritePayload body to the agent file-write endpoint.
+func (p *Provider) agentFileWrite(ctx context.Context, node string, payload []byte) error {
+	_, err := p.post(ctx, fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/file-write", node, p.vmid), payload)
 	return err
 }
 

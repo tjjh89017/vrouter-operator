@@ -447,6 +447,9 @@ func (r *VRouterConfigReconciler) applyConfig(ctx context.Context, cfg *vrouterv
 	log := logf.FromContext(ctx)
 
 	pid, err := prov.ExecScript(ctx, cfg.Spec.Config, cfg.Spec.Commands, vrouterv1.BoolValue(cfg.Spec.Save, true))
+	if errors.Is(err, providertypes.ErrScriptTooLarge) {
+		return r.failConfigTooLarge(ctx, cfg, targetRebootTime, err)
+	}
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("exec script: %w", err)
 	}
@@ -476,6 +479,34 @@ func (r *VRouterConfigReconciler) applyConfig(ctx context.Context, cfg *vrouterv
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+// reasonConfigTooLarge is the Applied=False reason for an apply payload that
+// passes a size limit of the provider's transport.
+const reasonConfigTooLarge = "ConfigTooLarge"
+
+// failConfigTooLarge fails the current generation when the provider refused
+// its apply payload as too large before any guest call. Setting
+// observedGeneration stops a retry of the same generation, as for any Failed
+// config; a spec change or a target reboot dispatches again.
+func (r *VRouterConfigReconciler) failConfigTooLarge(ctx context.Context, cfg *vrouterv1.VRouterConfig,
+	targetRebootTime *metav1.Time, tooLarge error) (ctrl.Result, error) {
+	logf.FromContext(ctx).Info("apply script too large, marking failed", "reason", tooLarge.Error())
+	patch := client.MergeFrom(cfg.DeepCopy())
+	cfg.Status.ExecPID = 0
+	cfg.Status.ExecStartedTime = nil
+	cfg.Status.ObservedGeneration = cfg.Generation
+	cfg.Status.Phase = vrouterv1.PhaseFailed
+	cfg.Status.Message = statusMessage(tooLarge.Error())
+	cfg.Status.LastRebootHandledTime = targetRebootTime
+	meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
+		Type:               vrouterv1.ConditionApplied,
+		Status:             metav1.ConditionFalse,
+		Reason:             reasonConfigTooLarge,
+		Message:            cfg.Status.Message,
+		ObservedGeneration: cfg.Generation,
+	})
+	return ctrl.Result{}, r.Status().Patch(ctx, cfg, patch)
 }
 
 // vmiToVRouterConfigs maps a VirtualMachineInstance change event to VRouterConfig reconcile requests.
