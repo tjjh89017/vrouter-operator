@@ -160,7 +160,7 @@ func TestGetExecStatus_PendingThenDone(t *testing.T) {
 	client := &fakeControlServiceClient{
 		applyConfigFn: func(_ context.Context, _ *controlpb.ApplyConfigRequest) (*controlpb.ApplyConfigResponse, error) {
 			<-release // held open until the test observes the pending state
-			return &controlpb.ApplyConfigResponse{ExitCode: 0, Stdout: "ok"}, nil
+			return &controlpb.ApplyConfigResponse{Success: true, ExitCode: 0, Stdout: "ok"}, nil
 		},
 	}
 	p := &Provider{client: client, agentID: "agent-1", timeoutSeconds: 60}
@@ -194,6 +194,7 @@ func TestGetExecStatus_PendingThenDone(t *testing.T) {
 // remote script) is surfaced through GetExecStatus as an error, not folded
 // into a successful ExecStatus.
 func TestExecScript_ApplyConfigError(t *testing.T) {
+	setUnavailableRetryDelay(t, 0)
 	client := &fakeControlServiceClient{
 		applyConfigFn: func(_ context.Context, _ *controlpb.ApplyConfigRequest) (*controlpb.ApplyConfigResponse, error) {
 			return nil, errors.New("connection reset by peer")

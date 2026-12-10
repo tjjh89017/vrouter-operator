@@ -751,6 +751,18 @@ onChange():
          retries. An exit code 75 from the vrouter-daemon provider, which runs
          no apply script, is an ordinary exit code. A recorded result removes
          RouterBusy.
+       → vrouter-daemon only: the ApplyConfig call failed (§9.8 lists the
+         mapping). A final rejection (ErrApplyRejected) → clear execPID, set
+         phase=Failed, condition Applied=False (reason ApplyRejected, message
+         with the gRPC code and the daemon's text), return nil (no retry; a
+         WaitForApplied rollout halts on it). A DeadlineExceeded
+         (ErrApplyTimedOut) → the same with reason ApplyTimeout. A failure of
+         the daemon or its connection (ErrApplyUnavailable) → clear execPID,
+         set phase=Pending, condition Applied=False and RouterBusy=True (both
+         reason DaemonUnavailable; RouterBusy keeps the last error and, in its
+         lastTransitionTime, since when, across the next dispatches),
+         requeue(3s), so the same generation is dispatched again. All three
+         are fact records, retried on a conflict like the exec result.
        → normal exit with exitCode == 0 (no signal) and no failure marker in
          the apply output → clear execPID, set phase=Applied, condition
          Applied=True (stamped with the generation this exec was dispatched
@@ -1510,6 +1522,18 @@ type DaemonConfig struct {
 ```
 
 The vrouter-daemon provider targets bare metal or any VM without KubeVirt or Proxmox VE, via a gRPC agent that connects back to a server deployed in the cluster. See README.md for deployment and the required Redis-backed server component; it is otherwise out of scope for this design doc, which focuses on the operator's controller/webhook/CRD layer.
+
+**Apply failures.** `ExecScript` runs the `ApplyConfig` call in the background; `GetExecStatus` reports its outcome once. A router that rejects the configuration is not an RPC error: the response carries the exit code of the agent's apply, and the controller marks the config Failed (reason ConfigFailed) as for the other providers. A failed RPC, or a response that says the configuration was not delivered, maps as follows (gRPC status codes of the vrouter-daemon ControlService v0.1.0):
+
+| ApplyConfig outcome | Daemon meaning | Result |
+|---|---|---|
+| `InvalidArgument`, `FailedPrecondition`, `OutOfRange`, `PermissionDenied`, `Unauthenticated`, `Unimplemented`, `ResourceExhausted` | the request is malformed (no agent ID or payload), too large, not allowed, or the method is missing | Failed, reason ApplyRejected, no retry |
+| `DeadlineExceeded` | the agent sent no result within `timeoutSeconds`; it may still run the apply | Failed, reason ApplyTimeout, no retry |
+| `Unavailable`, `NotFound`, `Internal`, `Aborted`, `Canceled`, `Unknown`, every other code, a non-gRPC error | the server, its Redis broker, the agent connection or the network failed | retry: Pending, reason DaemonUnavailable |
+| response with `success` false and `exit_code` 0 | the server could not hand the configuration to the agent, or got no answer (the agent sets `success` whenever its apply exits 0) | retry: Pending, reason DaemonUnavailable |
+| response with `exit_code` ≠ 0 | the router rejected the configuration | Failed, reason ConfigFailed |
+
+The status message carries the gRPC code and the daemon's text, cut to 2048 bytes inside the message. The provider reports a retried failure no earlier than 30 seconds after the start of its call. The controller dispatches again as soon as it reads the failure (its own status write starts that reconcile), so this delay bounds the retries to one `ApplyConfig` call per config every 30 seconds; the rate does not grow, and the retries do not end. A daemon that also fails the `IsConnected` call of `IsVMRunning` stops the reconcile before the dispatch, and the controller's rate limiter backs off (exponential, up to 1000 seconds). The daemon API has no field that says whether the agent started the apply, so a `DeadlineExceeded` is not retried.
 
 ### 9.9 ProxmoxCluster Types
 

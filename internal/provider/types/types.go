@@ -39,6 +39,23 @@ import (
 // matches.
 var ErrExecResultLost = errors.New("exec result lost (handle unknown to provider)")
 
+// ErrApplyRejected is the error that GetExecStatus wraps when the remote
+// service refused the apply for a cause that a new dispatch of the same
+// configuration does not change, for example a request it rejects as
+// invalid. The result is final.
+var ErrApplyRejected = errors.New("apply rejected")
+
+// ErrApplyTimedOut is the error that GetExecStatus wraps when the remote
+// service reports that the apply did not finish within its time bound. The
+// result is final, like the controller's own apply timeout.
+var ErrApplyTimedOut = errors.New("apply timed out")
+
+// ErrApplyUnavailable is the error that GetExecStatus wraps when the apply
+// did not reach the router, or its result did not come back, because the
+// remote service or its connection was not available. The provider has
+// released the handle: the caller dispatches the same configuration again.
+var ErrApplyUnavailable = errors.New("apply service unavailable")
+
 // ErrScriptTooLarge is the error that ExecScript wraps when the apply payload
 // passes a size limit of the provider's transport. The provider returns it
 // before any guest call. Use errors.As with *ScriptTooLargeError for details.

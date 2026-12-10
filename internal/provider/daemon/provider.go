@@ -21,13 +21,16 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	controlpb "github.com/tjjh89017/vrouter-daemon/gen/go/controlpb"
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
@@ -50,6 +53,42 @@ type execEntry struct {
 	result *types.ExecStatus
 	err    error
 	done   chan struct{}
+	// reportAt is the earliest time GetExecStatus reports the result.
+	reportAt time.Time
+}
+
+// unavailableRetryDelay is the shortest time from the start of an
+// ApplyConfig call to the report of a failure that the controller retries.
+// The controller dispatches again as soon as it reads such a failure, and
+// its own status write starts that reconcile at once, so this delay is what
+// bounds the retry rate: one ApplyConfig call per config every 30 seconds.
+var unavailableRetryDelay = 30 * time.Second
+
+// classifyApplyError maps the gRPC status of a failed ApplyConfig call to the
+// meaning of the failure for the controller. The vrouter-daemon server
+// answers InvalidArgument for a request without agent or payload, NotFound
+// for an agent that is not connected, Internal for a failure of its Redis
+// broker and DeadlineExceeded when the agent sends no result within
+// timeoutSeconds. A router that rejects the configuration is not an RPC
+// error: the response carries its exit code.
+func classifyApplyError(err error) error {
+	text := types.Truncate(err.Error(), types.MaxEmbeddedText)
+	switch status.Code(err) {
+	case codes.InvalidArgument, codes.FailedPrecondition, codes.OutOfRange, codes.PermissionDenied,
+		codes.Unauthenticated, codes.Unimplemented, codes.ResourceExhausted:
+		// The same request gets the same answer: the request is malformed,
+		// too large, not allowed, or the server lacks the method.
+		return fmt.Errorf("%w: ApplyConfig: %s", types.ErrApplyRejected, text)
+	case codes.DeadlineExceeded:
+		// The agent may still run the apply; sending it again could start a
+		// second run of a configuration that hangs.
+		return fmt.Errorf("%w: ApplyConfig: %s", types.ErrApplyTimedOut, text)
+	default:
+		// Unavailable, NotFound, Internal, Aborted, Canceled, Unknown and the
+		// rest: the daemon, its broker, the agent connection or the network
+		// failed, not the configuration.
+		return fmt.Errorf("%w: ApplyConfig: %s", types.ErrApplyUnavailable, text)
+	}
 }
 
 // Provider implements types.Provider via the vrouter-daemon ControlService.
@@ -158,13 +197,26 @@ func (p *Provider) ExecScript(_ context.Context, config, commands string, _ bool
 		)
 		defer cancel()
 
+		started := time.Now()
 		resp, err := client.ApplyConfig(ctx, &controlpb.ApplyConfigRequest{
 			AgentId:        agentID,
 			ConfigPayload:  payload,
 			TimeoutSeconds: timeoutSec,
 		})
+		if err == nil && !resp.Success && resp.ExitCode == 0 {
+			// The agent sets success whenever its apply exits 0. The server
+			// answers success false with exit code 0 only when it could not
+			// hand the configuration to the agent or got no answer from it.
+			err = fmt.Errorf("%w: ApplyConfig: vrouter-daemon did not deliver the configuration to agent %q: %s",
+				types.ErrApplyUnavailable, agentID, types.Truncate(resp.ErrorMessage, types.MaxEmbeddedText))
+		} else if err != nil {
+			err = classifyApplyError(err)
+		}
 		if err != nil {
-			entry.err = fmt.Errorf("ApplyConfig: %w", err)
+			entry.err = err
+			if errors.Is(err, types.ErrApplyUnavailable) {
+				entry.reportAt = started.Add(unavailableRetryDelay)
+			}
 			return
 		}
 
@@ -188,7 +240,8 @@ func (p *Provider) ExecScript(_ context.Context, config, commands string, _ bool
 }
 
 // GetExecStatus checks whether the background ApplyConfig call has completed.
-// Returns {Exited: false} while still running, or the final result once done.
+// Returns {Exited: false} while still running, or while a retryable failure
+// waits for unavailableRetryDelay, then the final result or error once.
 func (p *Provider) GetExecStatus(_ context.Context, pid int64) (*types.ExecStatus, error) {
 	v, ok := execMap.Load(pid)
 	if !ok {
@@ -198,6 +251,9 @@ func (p *Provider) GetExecStatus(_ context.Context, pid int64) (*types.ExecStatu
 
 	select {
 	case <-entry.done:
+		if time.Now().Before(entry.reportAt) {
+			return &types.ExecStatus{Exited: false}, nil
+		}
 		execMap.Delete(pid)
 		if entry.err != nil {
 			return nil, entry.err
