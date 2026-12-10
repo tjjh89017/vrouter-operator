@@ -30,11 +30,21 @@ type KubeVirtConfig struct {
 	// explicit cross-namespace value is allowed by design.
 	// +optional
 	Namespace string `json:"namespace,omitempty"`
+	// Kubeconfig selects a remote KubeVirt cluster that runs the VM. When
+	// omitted, the VM runs in the cluster the operator runs in. When set,
+	// the VMI lookup, the virt-launcher Pod lookup and the pod exec all go to
+	// the cluster in the kubeconfig's current-context, and Namespace names a
+	// namespace in that cluster.
 	// +optional
 	Kubeconfig *KubeconfigRef `json:"kubeconfig,omitempty"`
 }
 
 // KubeconfigRef references a kubeconfig stored in a Secret.
 type KubeconfigRef struct {
+	// SecretRef names the Secret and the data key that hold the kubeconfig.
+	// The Secret must be in the VRouterTarget's own namespace. Only the
+	// current-context is used, and it must carry inline credentials: exec,
+	// auth-provider, tokenFile, client-certificate, client-key and
+	// certificate-authority are rejected.
 	SecretRef SecretKeyRef `json:"secretRef"`
 }
