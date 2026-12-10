@@ -56,6 +56,13 @@ var ErrApplyTimedOut = errors.New("apply timed out")
 // released the handle: the caller dispatches the same configuration again.
 var ErrApplyUnavailable = errors.New("apply service unavailable")
 
+// ErrApplyUnconfirmed is the error that GetExecStatus wraps when the call
+// that carried the apply failed after the router may have received it, so
+// the caller cannot know whether the router applied the configuration. The
+// provider has released the handle. A new dispatch can run the apply a
+// second time, so the caller retries it only a few times.
+var ErrApplyUnconfirmed = errors.New("apply outcome unconfirmed")
+
 // ErrScriptTooLarge is the error that ExecScript wraps when the apply payload
 // passes a size limit of the provider's transport. The provider returns it
 // before any guest call. Use errors.As with *ScriptTooLargeError for details.

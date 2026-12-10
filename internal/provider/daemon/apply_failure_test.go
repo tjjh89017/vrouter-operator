@@ -74,7 +74,7 @@ func TestGetExecStatus_ApplyConfigFailureMapping(t *testing.T) {
 		{"PermissionDenied", nil, status.Error(codes.PermissionDenied, "x"), types.ErrApplyRejected},
 		{"Unauthenticated", nil, status.Error(codes.Unauthenticated, "x"), types.ErrApplyRejected},
 		{"Unimplemented", nil, status.Error(codes.Unimplemented, "method ApplyConfig not implemented"), types.ErrApplyRejected},
-		{"ResourceExhausted", nil, status.Error(codes.ResourceExhausted, "message larger than max"), types.ErrApplyRejected},
+		{"ResourceExhausted", nil, status.Error(codes.ResourceExhausted, "message larger than max"), types.ErrApplyUnconfirmed},
 		{"DeadlineExceeded", nil, status.Error(codes.DeadlineExceeded, "apply_config timed out"), types.ErrApplyTimedOut},
 		{"Unavailable", nil, status.Error(codes.Unavailable, "connection refused"), types.ErrApplyUnavailable},
 		{"NotFound", nil, status.Error(codes.NotFound, `agent "agent-1" not connected`), types.ErrApplyUnavailable},
@@ -85,9 +85,9 @@ func TestGetExecStatus_ApplyConfigFailureMapping(t *testing.T) {
 		{"DataLoss", nil, status.Error(codes.DataLoss, "x"), types.ErrApplyUnavailable},
 		{"AlreadyExists", nil, status.Error(codes.AlreadyExists, "x"), types.ErrApplyUnavailable},
 		{"not a gRPC status", nil, errors.New("connection reset by peer"), types.ErrApplyUnavailable},
-		{"success false, exit code 0", notDelivered, nil, types.ErrApplyUnavailable},
+		{"success false, exit code 0", notDelivered, nil, types.ErrApplyUnconfirmed},
 	}
-	finals := []error{types.ErrApplyRejected, types.ErrApplyTimedOut, types.ErrApplyUnavailable}
+	finals := []error{types.ErrApplyRejected, types.ErrApplyTimedOut, types.ErrApplyUnavailable, types.ErrApplyUnconfirmed}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			err := applyOnce(t, tt.resp, tt.err)
@@ -110,6 +110,32 @@ func TestGetExecStatus_ApplyConfigFailureMapping(t *testing.T) {
 	}
 }
 
+// should treat a DeadlineExceeded from the operator's own expired context as
+// unconfirmed: the daemon did not answer at all, so the agent may have run
+// the apply. A DeadlineExceeded that the server returns stays ApplyTimeout.
+func TestGetExecStatus_OwnDeadlineIsUnconfirmed(t *testing.T) {
+	setUnavailableRetryDelay(t, 0)
+	client := &fakeControlServiceClient{
+		applyConfigFn: func(ctx context.Context, _ *controlpb.ApplyConfigRequest) (*controlpb.ApplyConfigResponse, error) {
+			<-ctx.Done()
+			return nil, status.FromContextError(ctx.Err()).Err()
+		},
+	}
+	// timeoutSeconds -10 gives the call a context that expires at once.
+	p := &Provider{client: client, agentID: "agent-1", timeoutSeconds: -10}
+	pid, err := p.ExecScript(context.Background(), "set system host-name test", "", true)
+	if err != nil {
+		t.Fatalf("ExecScript: %v", err)
+	}
+	_, err = waitForExecDone(t, p, pid, 2*time.Second)
+	if !errors.Is(err, types.ErrApplyUnconfirmed) || errors.Is(err, types.ErrApplyTimedOut) {
+		t.Fatalf("error = %v, want only ErrApplyUnconfirmed", err)
+	}
+	if !strings.Contains(err.Error(), "DeadlineExceeded") {
+		t.Errorf("error = %q, want the gRPC code", err.Error())
+	}
+}
+
 // should keep a router exit code in the response an exec result: the router
 // rejected the configuration, and the controller reads the exit code.
 func TestGetExecStatus_RouterRejectionIsExecResult(t *testing.T) {
@@ -122,11 +148,26 @@ func TestGetExecStatus_RouterRejectionIsExecResult(t *testing.T) {
 // should hold a retryable failure back until unavailableRetryDelay after the
 // start of the call, so that the controller, which dispatches again as soon
 // as it reads the failure, calls the daemon at most once per delay.
-func TestGetExecStatus_UnavailableIsHeldBack(t *testing.T) {
+func TestGetExecStatus_RetryableFailureIsHeldBack(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		resp *controlpb.ApplyConfigResponse
+		err  error
+		want error
+	}{
+		{"unavailable", nil, status.Error(codes.Unavailable, "connection refused"), types.ErrApplyUnavailable},
+		{"unconfirmed", &controlpb.ApplyConfigResponse{ErrorMessage: "context canceled"}, nil, types.ErrApplyUnconfirmed},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkHeldBack(t, tc.resp, tc.err, tc.want) })
+	}
+}
+
+func checkHeldBack(t *testing.T, resp *controlpb.ApplyConfigResponse, applyErr, want error) {
+	t.Helper()
 	setUnavailableRetryDelay(t, 300*time.Millisecond)
 	client := &fakeControlServiceClient{
 		applyConfigFn: func(context.Context, *controlpb.ApplyConfigRequest) (*controlpb.ApplyConfigResponse, error) {
-			return nil, status.Error(codes.Unavailable, "connection refused")
+			return resp, applyErr
 		},
 	}
 	p := &Provider{client: client, agentID: "agent-1", timeoutSeconds: 60}
@@ -141,8 +182,8 @@ func TestGetExecStatus_UnavailableIsHeldBack(t *testing.T) {
 		t.Fatalf("GetExecStatus 50ms after the call = %+v, %v; want not exited", st, err)
 	}
 	_, err = waitForExecDone(t, p, pid, 2*time.Second)
-	if !errors.Is(err, types.ErrApplyUnavailable) {
-		t.Fatalf("GetExecStatus error = %v, want ErrApplyUnavailable", err)
+	if !errors.Is(err, want) {
+		t.Fatalf("GetExecStatus error = %v, want %v", err, want)
 	}
 	if held := time.Since(start); held < 300*time.Millisecond {
 		t.Errorf("failure reported after %s, want at least 300ms", held)
