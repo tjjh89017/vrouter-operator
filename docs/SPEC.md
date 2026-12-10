@@ -150,7 +150,7 @@ spec:
     kubevirt:
       name: vyos-router-a
       namespace: production
-      # kubeconfig:           # optional; omitted = the operator's own cluster
+      # kubeconfig:           # experimental; optional; omitted = the operator's own cluster
       #   secretRef:          # Secret in this VRouterTarget's namespace
       #     name: remote-cluster-kubeconfig
       #     key: kubeconfig
@@ -1240,6 +1240,8 @@ type KubeconfigRef struct {
 ```
 
 `kubeconfig` is optional. When it is omitted, the VM runs in the operator's own cluster, exactly as before the field was implemented. When it is set, the provider reaches the VM through the remote cluster that the kubeconfig names (§2.3), and `kubevirt.namespace` names a namespace in that remote cluster. `secretRef.name` and `secretRef.key` are both required (CRD schema and validating webhook, §6.2). The Secret is read through the manager client from the VRouterTarget's own namespace; there is no way to name a Secret in another namespace.
+
+**Experimental.** Managing VMs in a remote KubeVirt cluster through `kubevirt.kubeconfig` is an experimental feature. The field and its behavior can change in a later release without a deprecation period. Known limits: [#73](https://github.com/tjjh89017/vrouter-operator/issues/73), [#74](https://github.com/tjjh89017/vrouter-operator/issues/74).
 
 **Kubeconfig rules.** The kubeconfig comes from a Secret that a namespace tenant controls, and the operator uses it inside its own pod. The provider therefore:
 
