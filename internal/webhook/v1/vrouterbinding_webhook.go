@@ -84,7 +84,7 @@ func (v *VRouterBindingCustomValidator) ValidateCreate(ctx context.Context, obj 
 	if err := validateBinding(ctx, v.Client, vrouterbinding); err != nil {
 		return warnings, err
 	}
-	return append(warnings, bindingTargetWarnings(ctx, v.Client, vrouterbinding)...), nil
+	return append(warnings, bindingTargetWarnings(ctx, v.Client, vrouterbinding, bindingTargets(vrouterbinding))...), nil
 }
 
 // ValidateUpdate implements admission.Validator so a webhook will be registered for the type VRouterBinding.
@@ -102,7 +102,8 @@ func (v *VRouterBindingCustomValidator) ValidateUpdate(ctx context.Context, oldO
 	if err := validateBinding(ctx, v.Client, vrouterbinding); err != nil {
 		return warnings, err
 	}
-	return append(warnings, bindingTargetWarnings(ctx, v.Client, vrouterbinding)...), nil
+	added := addedTargets(oldObj, vrouterbinding)
+	return append(warnings, bindingTargetWarnings(ctx, v.Client, vrouterbinding, added)...), nil
 }
 
 // ValidateDelete implements admission.Validator so a webhook will be registered for the type VRouterBinding.

@@ -23,3 +23,17 @@ func ResolveNamespace(ref NameRef, defaultNS string) string {
 	}
 	return defaultNS
 }
+
+// ConfigAppliesBefore reports whether VRouterConfig a comes before b in the
+// order that picks the one VRouterConfig applied to a VRouterTarget: the
+// older creationTimestamp first, then the namespace, then the name. The order
+// is total, so every reader picks the same config from the same set.
+func ConfigAppliesBefore(a, b *VRouterConfig) bool {
+	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+		return a.CreationTimestamp.Before(&b.CreationTimestamp)
+	}
+	if a.Namespace != b.Namespace {
+		return a.Namespace < b.Namespace
+	}
+	return a.Name < b.Name
+}
