@@ -18,7 +18,6 @@ package controller
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -28,9 +27,11 @@ import (
 	"k8s.io/client-go/rest"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
@@ -84,7 +85,6 @@ func (r *VRouterTargetReconciler) poll(ctx context.Context, target *vrouterv1.VR
 		return ctrl.Result{RequeueAfter: vmRunningPollInterval}, nil
 	}
 
-	patch := client.MergeFrom(target.DeepCopy())
 	changed := false
 	if running != target.Status.VMRunning {
 		log.Info("VM running state changed", "running", running)
@@ -109,11 +109,16 @@ func (r *VRouterTargetReconciler) poll(ctx context.Context, target *vrouterv1.VR
 	}
 
 	if changed {
-		if err := r.Status().Patch(ctx, target, patch); err != nil {
-			return ctrl.Result{}, fmt.Errorf("patch VRouterTarget status: %w", err)
+		// Every value of this write is observed again by the next poll,
+		// which a conflict starts at once: the running state, and the boot
+		// ID, which the guest keeps for the whole boot while the stored ID
+		// stays the old one. That poll takes the same decision, so a
+		// conflict drops the write and is returned.
+		if err := writeStatus(ctx, r.Client, target, "record VM state and boot ID"); err != nil {
+			return ctrl.Result{}, err
 		}
 		// VRC controller watches VRouterTarget via configsForTarget; the status
-		// patch above will automatically trigger reconciles for all referencing
+		// write above will automatically trigger reconciles for all referencing
 		// VRouterConfigs — no explicit enqueue needed here.
 	}
 
@@ -163,7 +168,10 @@ func (r *VRouterTargetReconciler) secretToVRouterTargets(ctx context.Context, ob
 // SetupWithManager sets up the controller with the Manager.
 func (r *VRouterTargetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	b := ctrl.NewControllerManagedBy(mgr).
-		For(&vrouterv1.VRouterTarget{}).
+		// A status write, of this controller or of the ProxmoxCluster
+		// controller, changes no input of the poll; the requeue of every
+		// poll and the watches below cover the VM itself.
+		For(&vrouterv1.VRouterTarget{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.secretToVRouterTargets))
 	if !r.SkipVMIWatch {
 		b = b.Watches(&kubevirtv1.VirtualMachineInstance{}, handler.EnqueueRequestsFromMapFunc(r.vmiToVRouterTargets))
