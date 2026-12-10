@@ -229,8 +229,14 @@ func TestExecScript_SmallScriptUsesOneWrite(t *testing.T) {
 	if calls := f.executed(); !slices.Equal(calls, want) {
 		t.Fatalf("guest calls = %v, want %v", calls, want)
 	}
-	if ran := f.guest.Ran()[pid]; !strings.Contains(string(ran), "set system host-name r1\n") {
+	ran := string(f.guest.Ran()[pid])
+	if !strings.Contains(ran, "set system host-name r1\n") {
 		t.Fatalf("the start ran %q, want the script with the config", ran)
+	}
+	// The script came as a transfer in parts, so its sweep removes stale
+	// part files as well.
+	if !strings.Contains(ran, "-o -path '/root/vrouter-apply-*.part'") {
+		t.Errorf("the script does not sweep part files:\n%s", ran)
 	}
 }
 
