@@ -34,6 +34,7 @@ import (
 	"k8s.io/client-go/rest"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -158,9 +159,18 @@ func (r *VRouterConfigReconciler) reconcile(ctx context.Context, req ctrl.Reques
 func (r *VRouterConfigReconciler) onChange(ctx context.Context, _ ctrl.Request, cfg *vrouterv1.VRouterConfig) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
+	// A config in conflict makes no provider call.
+	if done, err := r.stopOnTargetConflict(ctx, cfg); done || err != nil {
+		return ctrl.Result{}, err
+	}
+
 	var target vrouterv1.VRouterTarget
 	if err := r.Get(ctx, k8stypes.NamespacedName{Name: cfg.Spec.TargetRef.Name, Namespace: vrouterv1.ResolveNamespace(cfg.Spec.TargetRef, cfg.Namespace)}, &target); err != nil {
 		return ctrl.Result{}, fmt.Errorf("get target %q: %w", cfg.Spec.TargetRef.Name, err)
+	}
+
+	if err := r.clearTargetConflict(ctx, cfg); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	prov, err := provider.New(ctx, &target, r.Client, r.RestConfig, r.KubeVirtClients)
@@ -243,26 +253,147 @@ func (r *VRouterConfigReconciler) dispatchOrPoll(ctx context.Context, cfg *vrout
 		return r.pollExecStatus(ctx, cfg, prov)
 	}
 
-	// If the VM was rebooted more recently than the last reboot-forced apply
-	// we dispatched, force re-apply by resetting observedGeneration so the
-	// generation check below triggers the apply path. shouldForceReapplyForReboot
-	// only fires for a reboot we have not yet dispatched an attempt for, so a
-	// single reboot forces at most one re-apply — even if that apply fails —
-	// instead of hot-looping, because a Failed config is never retried
-	// automatically.
-	effectiveObservedGen := cfg.Status.ObservedGeneration
-	if shouldForceReapplyForReboot(cfg.Status.LastRebootHandledTime, target.Status.LastRebootTime) {
-		effectiveObservedGen = 0
+	if !dispatchDue(cfg, target) {
+		return ctrl.Result{}, nil
 	}
 
-	// Skip only when this generation is conclusively done (Applied or Failed).
-	if cfg.Generation == effectiveObservedGen &&
-		(cfg.Status.Phase == vrouterv1.PhaseApplied || cfg.Status.Phase == vrouterv1.PhaseFailed) {
-		return ctrl.Result{}, nil
+	if done, err := r.confirmTargetFree(ctx, cfg); done || err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// Step 3: phase is Pending or spec changed — render and apply.
 	return r.applyConfig(ctx, cfg, prov, target.Status.LastRebootTime)
+}
+
+// confirmTargetFree runs just before a dispatch and decides the conflict rule
+// again, because the readiness check before it can take seconds, and a config
+// that sorts first can arrive in the cache meanwhile. It returns true, after
+// recording the conflict, when the dispatch must not happen.
+func (r *VRouterConfigReconciler) confirmTargetFree(ctx context.Context, cfg *vrouterv1.VRouterConfig) (bool, error) {
+	return r.stopOnTargetConflict(ctx, cfg)
+}
+
+// dispatchDue reports whether the next step for cfg is a new apply dispatch:
+// no script is in flight, and the current generation is not conclusively
+// done (Applied or Failed) or a target reboot asks for a re-apply.
+//
+// If the VM was rebooted more recently than the last reboot-forced apply we
+// dispatched, re-apply as if observedGeneration were reset.
+// shouldForceReapplyForReboot only fires for a reboot we have not yet
+// dispatched an attempt for, so a single reboot forces at most one re-apply —
+// even if that apply fails — instead of hot-looping, because a Failed config
+// is never retried automatically.
+func dispatchDue(cfg *vrouterv1.VRouterConfig, target *vrouterv1.VRouterTarget) bool {
+	if cfg.Status.ExecPID > 0 {
+		return false
+	}
+	effectiveObservedGen := cfg.Status.ObservedGeneration
+	if shouldForceReapplyForReboot(cfg.Status.LastRebootHandledTime, target.Status.LastRebootTime) {
+		effectiveObservedGen = 0
+	}
+	return cfg.Generation != effectiveObservedGen ||
+		(cfg.Status.Phase != vrouterv1.PhaseApplied && cfg.Status.Phase != vrouterv1.PhaseFailed)
+}
+
+// stopOnTargetConflict lists the VRouterConfigs from the cache and, when
+// another config is the active one of cfg's target, records the conflict on
+// cfg and returns true: the reconcile must then stop without any provider
+// call. It does not requeue. A create, delete or retarget of another config of
+// the same target queues cfg again (see configsOnSameTarget).
+//
+// The informer delivers the VRouterConfig events in order, so when cfg is
+// reconciled the cache holds every config created before cfg. A config can
+// still learn late that it is not the active one: after a tie in
+// creationTimestamp that the name decides against it, or when an older config
+// is retargeted onto its target. If cfg has already run its apply on the
+// router, the router may hold cfg's configuration, so the active config is
+// made to apply once more (see requestReapply). cfg drops its exec handle and
+// makes no further call to the router.
+func (r *VRouterConfigReconciler) stopOnTargetConflict(ctx context.Context, cfg *vrouterv1.VRouterConfig) (bool, error) {
+	configs, err := listAllConfigs(ctx, r.Client)
+	if err != nil {
+		return false, err
+	}
+	active := activeConfigOtherThan(cfg, configs)
+	if active == nil {
+		return false, nil
+	}
+	msg := targetConflictMessage(cfg, active)
+	cond := meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionApplied)
+	if cfg.Status.Phase == vrouterv1.PhasePending && cfg.Status.ExecPID == 0 && cfg.Status.Message == msg &&
+		cond != nil && cond.Reason == vrouterv1.ReasonTargetConflict && cond.Message == msg &&
+		cond.ObservedGeneration == cfg.Generation &&
+		meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionRouterBusy) == nil {
+		return true, nil
+	}
+	logf.FromContext(ctx).Info("not applying: an older VRouterConfig uses the same target",
+		"target", configTarget(cfg).String(), "active", client.ObjectKeyFromObject(active).String())
+	if ranOnRouter(cfg) {
+		if err := r.requestReapply(ctx, active); err != nil {
+			return true, err
+		}
+	}
+	// A busy retry of cfg ends here too: the conflict wins, and the
+	// RouterBusy condition no longer applies to a config that is not
+	// dispatched.
+	cfg.Status.Phase = vrouterv1.PhasePending
+	cfg.Status.ExecPID = 0
+	cfg.Status.ExecStartedTime = nil
+	cfg.Status.Message = msg
+	meta.RemoveStatusCondition(&cfg.Status.Conditions, vrouterv1.ConditionRouterBusy)
+	meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
+		Type:               vrouterv1.ConditionApplied,
+		Status:             metav1.ConditionFalse,
+		Reason:             vrouterv1.ReasonTargetConflict,
+		Message:            msg,
+		ObservedGeneration: cfg.Generation,
+	})
+	return true, r.updateStatus(ctx, cfg, "record target conflict")
+}
+
+// ranOnRouter reports whether cfg has started an apply on the router that its
+// status still records: a script in flight, or one that ran to success.
+func ranOnRouter(cfg *vrouterv1.VRouterConfig) bool {
+	return cfg.Status.ExecPID > 0 || cfg.Status.Phase == vrouterv1.PhaseApplying ||
+		cfg.Status.Phase == vrouterv1.PhaseApplied
+}
+
+// requestReapply makes the active config apply once more, after any script
+// it has in flight: it resets status.observedGeneration, so the generation
+// check dispatches again. The apply loads the full configuration, so an
+// extra apply gives the same result.
+//
+// This is a decision from the cached copy of the active config, not a fact,
+// so a conflict is returned and not retried here. The caller has not yet
+// recorded its own conflict, so the next reconcile of the caller still sees
+// that it ran on the router and asks again, on a newer copy. A record of the
+// active config that lands in between (a dispatch or an exec result) keeps
+// the reset or is itself rejected; either way the active config dispatches
+// once more, and the guest lock makes that run wait for any run still in
+// the guest.
+func (r *VRouterConfigReconciler) requestReapply(ctx context.Context, active *vrouterv1.VRouterConfig) error {
+	if active.Status.ObservedGeneration == 0 {
+		return nil
+	}
+	logf.FromContext(ctx).Info("asking the active VRouterConfig to apply again",
+		"active", client.ObjectKeyFromObject(active).String())
+	reapply := active.DeepCopy()
+	reapply.Status.ObservedGeneration = 0
+	return r.updateStatus(ctx, reapply, "ask the active VRouterConfig "+client.ObjectKeyFromObject(active).String()+" to apply again")
+}
+
+// clearTargetConflict removes the conflict report from a config that has
+// become the active one of its target, so that its status no longer names a
+// config that may be gone. Phase stays Pending, so the generation check
+// dispatches the apply.
+func (r *VRouterConfigReconciler) clearTargetConflict(ctx context.Context, cfg *vrouterv1.VRouterConfig) error {
+	cond := meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionApplied)
+	if cond == nil || cond.Reason != vrouterv1.ReasonTargetConflict {
+		return nil
+	}
+	cfg.Status.Message = ""
+	meta.RemoveStatusCondition(&cfg.Status.Conditions, vrouterv1.ConditionApplied)
+	return r.updateStatus(ctx, cfg, "remove target conflict report")
 }
 
 // shouldForceReapplyForReboot decides whether a target reboot should force a
@@ -766,6 +897,18 @@ func (r *VRouterConfigReconciler) configsForTarget(ctx context.Context, obj clie
 	return requests
 }
 
+// configsOnSameTarget maps a create, delete or retarget of a VRouterConfig to
+// the other VRouterConfigs of the same target, whose active config may have
+// changed. A retarget is mapped for both the old and the new target.
+func (r *VRouterConfigReconciler) configsOnSameTarget(ctx context.Context, obj client.Object) []reconcile.Request {
+	configs := configsSharingTarget(ctx, r.Client, obj)
+	requests := make([]reconcile.Request, 0, len(configs))
+	for i := range configs {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&configs[i])})
+	}
+	return requests
+}
+
 // secretToVRouterConfigs maps a Secret event to the VRouterConfigs whose
 // target's provider.kubevirt.kubeconfig references it. A config whose provider
 // build failed on a bad kubeconfig then retries without its error backoff.
@@ -782,6 +925,8 @@ func (r *VRouterConfigReconciler) secretToVRouterConfigs(ctx context.Context, ob
 func (r *VRouterConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&vrouterv1.VRouterConfig{}).
+		Watches(&vrouterv1.VRouterConfig{}, handler.EnqueueRequestsFromMapFunc(r.configsOnSameTarget),
+			builder.WithPredicates(targetUseChanged)).
 		Watches(&vrouterv1.VRouterTarget{}, handler.EnqueueRequestsFromMapFunc(r.configsForTarget)).
 		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.secretToVRouterConfigs))
 	if !r.SkipVMIWatch {

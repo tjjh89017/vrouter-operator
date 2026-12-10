@@ -39,6 +39,12 @@ const ConditionApplied = "Applied"
 // lastTransitionTime tells since when.
 const ConditionRouterBusy = "RouterBusy"
 
+// ReasonTargetConflict is the reason of a VRouterConfig's Applied=False
+// condition, and of a VRouterBinding's Ready=False condition, when the
+// VRouterConfig is not applied because an older VRouterConfig uses the same
+// VRouterTarget. Only the oldest VRouterConfig of a target is applied.
+const ReasonTargetConflict = "TargetConflict"
+
 // ConditionReady is the condition type for VRouterBinding.
 // Status=True when all VRouterConfigs were reconciled successfully; Status=False on any reconcile error.
 const ConditionReady = "Ready"
