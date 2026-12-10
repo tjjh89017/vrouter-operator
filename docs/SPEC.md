@@ -73,6 +73,11 @@ There is no separate `WriteFile` step on the interface: each provider's `ExecScr
 
 Uses client-go SPDY exec into the virt-launcher pod to run QGA commands. No libvirt TCP API required.
 
+The VM can run in the operator's own cluster (the default) or in a remote KubeVirt cluster that `spec.provider.kubevirt.kubeconfig` selects (§9.6). Both cases share one code path: `provider.New` builds a `kubevirt.Clients` set (a reader for the VMI Get and the virt-launcher Pod List, plus a clientset and `rest.Config` for the pod exec) and passes it to `kubevirt.New`.
+
+- **Local** (`kubeconfig` omitted): the reader is the manager's cached client and the exec uses the manager's `rest.Config`, as before.
+- **Remote** (`kubeconfig` set): the clients come from a remote client cache (§9.6.1). The VMI Get, the Pod List and the pod exec all go to the remote cluster; the reader is an uncached controller-runtime client. Nothing falls back to the local cluster: a missing or rejected kubeconfig is a provider build error.
+
 ```go
 req := clientset.CoreV1().RESTClient().Post().
     Resource("pods").
@@ -139,8 +144,8 @@ spec:
     kubevirt:
       name: vyos-router-a
       namespace: production
-      # kubeconfig:           # optional, defaults to same cluster
-      #   secretRef:
+      # kubeconfig:           # optional; omitted = the operator's own cluster
+      #   secretRef:          # Secret in this VRouterTarget's namespace
       #     name: remote-cluster-kubeconfig
       #     key: kubeconfig
     # --- Proxmox VE example ---
@@ -175,7 +180,7 @@ spec:
 ```
 
 - `provider.type` defaults to `kubevirt` if omitted
-- For KubeVirt, `kubevirt.name` identifies the VM; `kubevirt.namespace` defaults to this VRouterTarget's own namespace if omitted (an explicit different namespace is allowed, see §9.6); defaults to same cluster; optionally specify a remote kubeconfig via Secret
+- For KubeVirt, `kubevirt.name` identifies the VM; `kubevirt.namespace` defaults to this VRouterTarget's own namespace if omitted (an explicit different namespace is allowed, see §9.6); defaults to same cluster; optionally `kubevirt.kubeconfig.secretRef` selects a remote KubeVirt cluster through a kubeconfig stored in a Secret in this VRouterTarget's namespace. With `kubeconfig` set, `kubevirt.namespace` names a namespace in the remote cluster. See §9.6 for the kubeconfig rules and §8 for the permissions the remote identity needs
 - For Proxmox, `proxmox.vmid` identifies the VM; `clusterRef` references a ProxmoxCluster resource
 - For vrouter-daemon, `daemon.address` (gRPC endpoint) and `daemon.agentID` identify the target router agent; see README.md for deployment details
 - **Same-namespace-only references**: `proxmox.clusterRef.namespace`, if set, must equal the VRouterTarget's own namespace. The validating webhook rejects a `clusterRef` pointing at a different namespace — see §6.2 for the full same-namespace policy and why it exists.
@@ -426,7 +431,7 @@ Performs cross-field validation and reference checks that kubebuilder JSON schem
 
 | Resource | Validation |
 |----------|------------|
-| VRouterTarget | `provider.kubevirt` (with non-empty `name`) must be set when `type=kubevirt`; `provider.proxmox` must be set when `type=proxmox`; `provider.daemon` (with non-empty `address` and `agentID`) must be set when `type=vrouter-daemon`; for Proxmox, `clusterRef.name` is mandatory and `clusterRef.namespace`, if set, must equal the VRouterTarget's own namespace (cross-namespace references are rejected). On **delete**, rejected if any VRouterBinding's `targetRefs` or any VRouterConfig's `targetRef` in the same namespace still resolves to this VRouterTarget (error names one referencing object and, if more exist, how many others) — VRouterTarget and VRouterParams (below) are the only two CRDs in this table whose webhooks register the `delete` verb. This check fails closed: a `List` error on either kind blocks the deletion rather than letting it through, and a referencing object that is itself already terminating (non-nil `deletionTimestamp`) still counts as a blocker until its own finalizer is removed |
+| VRouterTarget | `provider.kubevirt` (with non-empty `name`) must be set when `type=kubevirt`; if `provider.kubevirt.kubeconfig` is set, `kubeconfig.secretRef.name` and `kubeconfig.secretRef.key` must be non-empty (the webhook does not check that the Secret exists or parse the kubeconfig; the provider does that at reconcile time, §9.6.1); `provider.proxmox` must be set when `type=proxmox`; `provider.daemon` (with non-empty `address` and `agentID`) must be set when `type=vrouter-daemon`; for Proxmox, `clusterRef.name` is mandatory and `clusterRef.namespace`, if set, must equal the VRouterTarget's own namespace (cross-namespace references are rejected). On **delete**, rejected if any VRouterBinding's `targetRefs` or any VRouterConfig's `targetRef` in the same namespace still resolves to this VRouterTarget (error names one referencing object and, if more exist, how many others) — VRouterTarget and VRouterParams (below) are the only two CRDs in this table whose webhooks register the `delete` verb. This check fails closed: a `List` error on either kind blocks the deletion rather than letting it through, and a referencing object that is itself already terminating (non-nil `deletionTimestamp`) still counts as a blocker until its own finalizer is removed |
 | VRouterConfig | `spec.targetRef` must resolve to an existing VRouterTarget; `spec.targetRef.namespace`, if set, must equal the VRouterConfig's own namespace (cross-namespace references are rejected). VRouterConfig does **not** carry its own `provider` block, so there is no provider cross-field validation here — only the targetRef checks above. |
 | VRouterBinding | `spec.targetRefs` must not be empty; at least one of `spec.templateRef` (deprecated) or `spec.templateRefs` must be set; every entry in `spec.templateRef`, `spec.templateRefs[]`, `spec.paramsRefs[]`, and `spec.targetRefs[]` must resolve to an existing object, and each entry's `namespace`, if set, must equal the VRouterBinding's own namespace (cross-namespace references are rejected); `spec.paramsRefs` is optional — an empty or absent list is valid and simply skips this check. `spec.rollout` (§7.1): a nil `rollout`, an empty `rollout: {}`, or an explicit `mode: Disabled` skip every check below entirely — an otherwise-invalid Disabled rollout must never block a create/update. Only the fields belonging to the *selected* mode are checked; fields belonging to the other mode are ignored regardless of their value. `mode: FixedInterval` requires `waitInterval` greater than zero; `mode: WaitForApplied` requires `pollInterval` and `waitAfterApplied` to not be negative (both default and are otherwise unconstrained) |
 | VRouterTemplate | `spec.config` and `spec.commands`, when set, must each parse as valid Go `text/template` syntax (parsed with the same sprig FuncMap used at render time — see §5.1); a syntax error is rejected at admission instead of surfacing later as a render failure |
@@ -439,7 +444,7 @@ Webhooks are disabled when `ENABLE_WEBHOOKS=false` (env var, checked in `cmd/mai
 
 #### Same-namespace-only references (standing policy)
 
-`VRouterBinding.spec.templateRef` / `templateRefs` / `paramsRefs` / `targetRefs`, `VRouterConfig.spec.targetRef`, and `VRouterTarget.spec.provider.proxmox.clusterRef` may only reference objects in the same namespace as the referencing object. If a reference's `namespace` field is left empty it resolves to the referencing object's own namespace (via `ResolveNamespace`, unchanged); if it is set to any *other* namespace, the validating webhook rejects the create/update.
+`VRouterBinding.spec.templateRef` / `templateRefs` / `paramsRefs` / `targetRefs`, `VRouterConfig.spec.targetRef`, and `VRouterTarget.spec.provider.proxmox.clusterRef` may only reference objects in the same namespace as the referencing object. `VRouterTarget.spec.provider.kubevirt.kubeconfig.secretRef` has no `namespace` field at all: its Secret is always read from the VRouterTarget's own namespace. If a reference's `namespace` field is left empty it resolves to the referencing object's own namespace (via `ResolveNamespace`, unchanged); if it is set to any *other* namespace, the validating webhook rejects the create/update.
 
 This is a **deliberate, standing design decision**, not a temporary limitation to be lifted later. Allowing an object in one namespace to reference credentials or targets in another namespace — with no authorization check beyond "the name resolves to something" — lets a tenant who can only create objects in their own namespace borrow another namespace's Proxmox API credentials or bind to another namespace's routers, and QGA `guest-exec` reaches the guest as root. Rejecting cross-namespace references at admission removes this confused-deputy path entirely, at the cost of not supporting shared credentials across namespaces.
 
@@ -609,7 +614,7 @@ for _, cfg := range existing.Items {
 | Item | Description |
 |------|-------------|
 | Watch | VRouterConfig |
-| Dependency | Provider-specific (KubeVirt: VMI + virt-launcher pod; Proxmox: API endpoint) |
+| Dependency | Provider-specific (KubeVirt: VMI + virt-launcher pod, local or in the remote cluster of `kubevirt.kubeconfig`; Proxmox: API endpoint) |
 | Apply | Pre-check → dispatch `ExecScript(config, commands, save)` (provider renders/writes/executes internally) → poll |
 | Status | `phase` is display-only; `observedGeneration` + `execPID` drive control flow |
 
@@ -624,7 +629,11 @@ Reconcile():
 onChange():
   1. Fetch VRouterTarget, create provider
   2. IsVMRunning()
-     → false → skip (VM stopped, no action)
+     → false → skip (VM stopped, no action). A local KubeVirt VM start
+       re-triggers this config through the VMI watch. A remote KubeVirt VM
+       (kubevirt.kubeconfig set) has no local VMI event, and the target's
+       vmRunning may not change if the VM restarts between two target polls,
+       so this path returns requeue(60s) for a remote KubeVirt target.
   3. CheckReady()
      → fail → if an exec is in flight (execPID > 0) and it has been running
        longer than the apply timeout (measured from execStartedTime, backfilled
@@ -848,7 +857,7 @@ GET /api2/json/nodes/{node}/qemu/{vmid}/agent/exec-status?pid={pid}
 
 | Item | Description |
 |------|-------------|
-| Watch | VRouterTarget (primary); VirtualMachineInstance (KubeVirt only, mapped by name+namespace) |
+| Watch | VRouterTarget (primary); VirtualMachineInstance (local KubeVirt only, mapped by name+namespace); Secret metadata (mapped to the targets whose `kubevirt.kubeconfig.secretRef` names it) |
 | Output | Updates `VRouterTarget.status.vmRunning` |
 | Requeue | `RequeueAfter(60s)` on every path (poll interval), regardless of outcome |
 | Finalizer | None — this controller only reports status on an object other controllers reference; it does not own external resources to clean up |
@@ -858,7 +867,7 @@ GET /api2/json/nodes/{node}/qemu/{vmid}/agent/exec-status?pid={pid}
 ```
 1. Get VRouterTarget; NotFound → return (nothing to do)
 
-2. Build provider via provider.New(ctx, target, client, restConfig) (§2.2)
+2. Build provider via provider.New(ctx, target, client, restConfig, kubeVirtClients) (§2.2, §9.6.1)
    → error (e.g. referenced Secret/ProxmoxCluster not yet available) →
      log + requeue(60s); status.vmRunning is left at its last value
 
@@ -878,11 +887,13 @@ GET /api2/json/nodes/{node}/qemu/{vmid}/agent/exec-status?pid={pid}
 5. return requeue(60s)
 ```
 
-**VMI watch mapping** (`vmiToVRouterTargets`, KubeVirt only): on any VirtualMachineInstance event, lists all VRouterTargets and enqueues the ones whose `spec.provider.kubevirt.name` and resolved namespace (defaulting to the target's own namespace, the same rule the provider factory applies, §2.2) match the VMI's name and namespace. This makes a VM start/stop transition visible immediately instead of waiting up to 60s for the next poll. Proxmox targets have no equivalent watch and rely solely on the 60s interval here; `status.proxmoxNode` and reboot detection for Proxmox are instead driven by ProxmoxClusterController's own poll (§7.3).
+**VMI watch mapping** (`vmiToVRouterTargets`, KubeVirt only): on any VirtualMachineInstance event, lists all VRouterTargets and enqueues the ones whose `spec.provider.kubevirt.name` and resolved namespace (defaulting to the target's own namespace, the same rule the provider factory applies, §2.2) match the VMI's name and namespace. This makes a VM start/stop transition visible immediately instead of waiting up to 60s for the next poll. A target with `kubevirt.kubeconfig` set never matches: the VMI watch sees only the local cluster, and a local VMI with the same name and namespace is a different VM. Remote KubeVirt targets therefore rely on the 60s poll here, and VRouterConfigController requeues a config whose remote VM is not running (§7.2 step 2). VRouterConfigController's `vmiToVRouterConfigs` applies the same skip. Proxmox targets have no equivalent watch and rely solely on the 60s interval here; `status.proxmoxNode` and reboot detection for Proxmox are instead driven by ProxmoxClusterController's own poll (§7.3).
 
 **Error handling and staleness**: a persistent `IsVMRunning` error (as distinct from a clean "not found") leaves `status.vmRunning` at its last observed value with no signal that the value may now be stale — there is no `lastProbeTime`/`Unknown` state today. `status.vmRunning` is display-only (a printer column, §9.2); no controller gates behavior on it, so this is a documented gap rather than a live bug. See the "VRouterTarget Health Probe" item in `docs/TODO.md` for the proposed fix and why it has not been implemented yet.
 
-**Relationship to the provider factory**: `provider.New` (§2.2) is called fresh on every reconcile rather than caching a provider instance across reconciles, so a change to `target.spec.provider` or the underlying Secret/ProxmoxCluster takes effect on the very next poll with no separate rebuild step.
+**Kubeconfig Secret watch** (`secretToVRouterTargets`): a metadata-only watch on Secrets enqueues the VRouterTargets in the Secret's namespace whose `kubevirt.kubeconfig.secretRef.name` names it, so a rotated kubeconfig takes effect without waiting for the next poll. VRouterConfigController has the same watch (`secretToVRouterConfigs`), mapped through those targets to their VRouterConfigs, so a config whose provider build failed on a bad kubeconfig retries at once instead of after its error backoff. The watch caches Secret metadata only, not Secret data.
+
+**Relationship to the provider factory**: `provider.New` (§2.2) is called fresh on every reconcile rather than caching a provider instance across reconciles, so a change to `target.spec.provider` or the underlying Secret/ProxmoxCluster takes effect on the very next poll with no separate rebuild step. The remote KubeVirt clients are the one cached part; the cache rebuilds them when the kubeconfig Secret's `resourceVersion` changes (§9.6.1), so the same rule holds.
 
 ---
 
@@ -915,6 +926,25 @@ rules:
               "proxmoxclusters/finalizers"]
   verbs: ["update"]
 ```
+
+The operator's own cluster needs no extra rule for remote KubeVirt targets: the existing `secrets` get/list/watch rule covers reading the kubeconfig Secret and the metadata-only Secret watch.
+
+**Remote KubeVirt identity**: the identity in a `kubevirt.kubeconfig` Secret (§9.6) needs these permissions in the remote cluster, in each namespace that holds a managed VM (a Role per namespace, or a ClusterRole):
+
+```yaml
+rules:
+- apiGroups: ["kubevirt.io"]
+  resources: ["virtualmachineinstances"]
+  verbs: ["get"]            # IsVMRunning
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["list"]           # find the virt-launcher pod by label vm.kubevirt.io/name
+- apiGroups: [""]
+  resources: ["pods/exec"]
+  verbs: ["create"]         # virsh qemu-agent-command in the compute container
+```
+
+The first request to the remote cluster also runs API discovery (the controller-runtime REST mapper), which every authenticated identity may do by default.
 
 The `/finalizers` update rule is only needed for the three CRDs whose controllers add/remove a finalizer (VRouterConfig, VRouterBinding, ProxmoxCluster — see §7). VRouterTarget, VRouterTemplate, and VRouterParams have no finalizer logic (nothing owns cascade-deletable children through them), so they carry no `/finalizers` rule. VRouterParams also has no status subresource, so it carries no `/status` rule either.
 
@@ -1198,6 +1228,21 @@ type KubeconfigRef struct {
     SecretRef SecretKeyRef `json:"secretRef"`
 }
 ```
+
+`kubeconfig` is optional. When it is omitted, the VM runs in the operator's own cluster, exactly as before the field was implemented. When it is set, the provider reaches the VM through the remote cluster that the kubeconfig names (§2.3), and `kubevirt.namespace` names a namespace in that remote cluster. `secretRef.name` and `secretRef.key` are both required (CRD schema and validating webhook, §6.2). The Secret is read through the manager client from the VRouterTarget's own namespace; there is no way to name a Secret in another namespace.
+
+**Kubeconfig rules.** The kubeconfig comes from a Secret that a namespace tenant controls, and the operator uses it inside its own pod. The provider therefore:
+
+- parses the Secret data with `clientcmd.Load` and builds the `rest.Config` with a non-interactive client config. It uses no loading rules, so it reads no files and no environment variables (`KUBECONFIG`, in-cluster service account);
+- uses the `current-context` only; a missing `current-context`, context, cluster or user, or a cluster without `server`, is an error;
+- accepts inline credentials only, and rejects these fields of the current-context's cluster and user, naming the field in the error: `exec` and `auth-provider` (would run a binary or a plugin in the operator pod), `tokenFile`, `client-certificate`, `client-key` and `certificate-authority` (would read a file in the operator pod, for example its own service account token). Use `token`, `client-certificate-data`, `client-key-data` and `certificate-authority-data` instead;
+- allows `insecure-skip-tls-verify` and `proxy-url`.
+
+Entries that the current-context does not reference are not checked, because they are never used.
+
+#### 9.6.1 Remote client cache
+
+`provider.KubeVirtClientCache` (`kubevirt.RemoteClientCache`) holds one client set per kubeconfig Secret, keyed by Secret namespace, name and key. `cmd/main.go` creates one cache and injects it into VRouterTargetReconciler and VRouterConfigReconciler (`KubeVirtClients` field); it is not a package global. On every `provider.New` for a remote target, the cache reads the Secret through the manager client and compares its `resourceVersion` with the stored one: equal returns the cached clients, different rebuilds them. A mutex makes it safe for concurrent reconciles. If `provider.New` gets a remote target but no cache, it returns an error instead of using the local cluster.
 
 `kubevirt.namespace` is optional and defaults to the VRouterTarget's own namespace when omitted (applied consistently by `provider.New`, and by the VMI-watch mapping functions in VRouterTargetController and VRouterConfigController). Unlike `proxmox.clusterRef` (§9.7), this is not a same-namespace-restricted reference to another CRD in this cluster — it identifies where the remote VMI itself lives, optionally in a different cluster via `kubeconfig` — so an explicit cross-namespace value is accepted and not rejected by the validating webhook.
 

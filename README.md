@@ -187,6 +187,49 @@ spec:
     hostname: "my-router"
 ```
 
+**KubeVirt in another cluster:** set `kubevirt.kubeconfig.secretRef` to a Secret in the VRouterTarget's namespace that holds a kubeconfig for the remote cluster. `kubevirt.namespace` then names a namespace in the remote cluster. The operator uses the kubeconfig's `current-context` and accepts inline credentials only (`token`, `client-certificate-data`, `client-key-data`, `certificate-authority-data`); `exec`, `auth-provider` and file-path fields are rejected. The remote identity needs `get` on `virtualmachineinstances`, `list` on `pods` and `create` on `pods/exec` in the VM's namespace. See [docs/SPEC.md §9.6](docs/SPEC.md) and §8.
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: remote-kubevirt
+  namespace: default
+stringData:
+  kubeconfig: |
+    apiVersion: v1
+    kind: Config
+    current-context: remote
+    contexts:
+    - name: remote
+      context: {cluster: remote, user: vrouter-operator}
+    clusters:
+    - name: remote
+      cluster:
+        server: https://remote-cluster.example.com:6443
+        certificate-authority-data: <base64 CA>
+    users:
+    - name: vrouter-operator
+      user:
+        token: <service account token>
+---
+apiVersion: vrouter.kojuro.date/v1
+kind: VRouterTarget
+metadata:
+  name: router-remote
+  namespace: default
+spec:
+  provider:
+    type: kubevirt
+    kubevirt:
+      name: router-kubevirt
+      namespace: routers        # namespace in the remote cluster
+      kubeconfig:
+        secretRef:
+          name: remote-kubevirt
+          key: kubeconfig
+```
+
 **Proxmox VE** (requires a `ProxmoxCluster`, see below):
 
 ```yaml
@@ -429,7 +472,7 @@ The agent supports a `--disconnect-policy` flag that controls behavior when the 
 
 ## VRouterTarget Status
 
-The `VRouterTarget` controller polls `IsVMRunning` every 60 seconds and updates `status.vmRunning`. For KubeVirt, VMI watch events trigger an immediate check without waiting for the next poll.
+The `VRouterTarget` controller polls `IsVMRunning` every 60 seconds and updates `status.vmRunning`. For KubeVirt in the operator's own cluster, VMI watch events trigger an immediate check without waiting for the next poll. A KubeVirt VM in a remote cluster (`kubevirt.kubeconfig`) relies on the 60-second poll.
 
 | Field | Description |
 |-------|-------------|
@@ -520,7 +563,7 @@ The KubeVirt provider auto-detects the guest flavor by reading `/etc/os-release`
 
 | Provider | Status | Notes |
 |----------|--------|-------|
-| KubeVirt | ✅ Supported | Same-cluster KubeVirt; SPDY exec into virt-launcher pod |
+| KubeVirt | ✅ Supported | Same-cluster or remote KubeVirt (kubeconfig Secret); SPDY exec into virt-launcher pod |
 | Proxmox VE | ✅ Supported | REST API + QGA; credentials via ProxmoxCluster |
 | vrouter-daemon (gRPC) | ✅ Supported | Standalone daemon; bare metal or any VM |
 
