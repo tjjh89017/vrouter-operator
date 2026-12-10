@@ -100,6 +100,8 @@ req := clientset.CoreV1().RESTClient().Post().
 
 Uses Proxmox REST API to execute QGA commands on remote Proxmox nodes. API credentials and endpoints are managed by a `ProxmoxCluster` CRD; `VRouterTarget` references the cluster via `spec.provider.proxmox.clusterRef`. Supports endpoint failover (tries endpoints in order).
 
+HTTP client: the operator keeps two shared Proxmox API clients for the life of the process, one that verifies TLS certificates and one for `insecureSkipTLSVerify: true` (`proxmox.HTTPClient` in `internal/provider/proxmox/httpclient.go`). The Proxmox provider and the ProxmoxClusterController pick one of the two from the cluster's current `insecureSkipTLSVerify` on every reconcile, so a change to that field or to `endpoints` takes effect at the next reconcile. Both clients use a 30s per-request timeout and the proxy settings from the environment. Reusing them lets every reconcile reuse pooled keep-alive connections instead of opening a new TLS connection per reconcile. The clients hold no credentials and no cookie jar: every request carries its own cluster's API token in the `Authorization` header, so clusters that share an endpoint can share a pooled connection but never each other's token. The two clients never share a connection pool, so a connection set up without certificate verification is never reused for a cluster that requires it. The pool is bounded: at most 16 idle connections per endpoint and 100 in total per client, and an idle connection closes after 90s, so endpoints of deleted clusters do not accumulate.
+
 ---
 
 ## 3. CRD Design
@@ -749,7 +751,7 @@ kubectl wait --for=condition=Applied vrouterconfig/myconfig --timeout=60s
 1. Check if syncInterval has elapsed since lastSyncTime; if not, requeue(remaining)
 
 2. Read credentials from Secret (api-token-id + api-token-secret)
-   Build HTTP client (respect insecureSkipTLSVerify)
+   Select the shared HTTP client for insecureSkipTLSVerify (see §2.4)
 
 3. GET /api2/json/cluster/resources?type=vm  (tries endpoints in order)
    → Build map: vmid → {node, uptime}

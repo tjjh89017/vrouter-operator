@@ -21,7 +21,6 @@ package proxmox
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -75,15 +74,12 @@ func New(ctx context.Context, cfg *vrouterv1.ProxmoxConfig, cluster *vrouterv1.P
 		return nil, fmt.Errorf("secret %q must contain api-token-id and api-token-secret keys", cluster.Spec.CredentialsRef.Name)
 	}
 
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: cluster.Spec.InsecureSkipTLSVerify} //nolint:gosec
-
 	endpoints := make([]string, len(cluster.Spec.Endpoints))
 	for i, e := range cluster.Spec.Endpoints {
 		endpoints[i] = strings.TrimRight(e, "/")
 	}
 	return &Provider{
-		httpClient:  &http.Client{Transport: transport, Timeout: 30 * time.Second},
+		httpClient:  HTTPClient(cluster.Spec.InsecureSkipTLSVerify),
 		endpoints:   endpoints,
 		tokenID:     tokenID,
 		tokenSecret: tokenSecret,
