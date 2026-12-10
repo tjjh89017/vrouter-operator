@@ -88,7 +88,7 @@ func (r *VRouterBindingReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	if !controllerutil.ContainsFinalizer(&binding, vrouterv1.FinalizerName) {
 		controllerutil.AddFinalizer(&binding, vrouterv1.FinalizerName)
-		if err := r.Update(ctx, &binding); err != nil {
+		if err := writeObject(ctx, r.Client, &binding, "add finalizer"); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{RequeueAfter: time.Millisecond}, nil
@@ -99,30 +99,34 @@ func (r *VRouterBindingReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 func (r *VRouterBindingReconciler) onDelete(ctx context.Context, _ ctrl.Request, binding *vrouterv1.VRouterBinding) (ctrl.Result, error) {
 	controllerutil.RemoveFinalizer(binding, vrouterv1.FinalizerName)
-	return ctrl.Result{}, r.Update(ctx, binding)
+	return ctrl.Result{}, writeObject(ctx, r.Client, binding, "remove finalizer")
 }
 
-// setReadyCondition patches the Ready condition on the binding status. It
-// returns the patch error (matching stampRolloutFrontier's convention)
-// rather than swallowing it: a caller on a terminal path with no other
-// scheduled requeue (a rollout-completion True, for instance) must propagate
-// this error so controller-runtime retries with backoff -- otherwise a
-// transient patch failure (409 conflict, apiserver hiccup) leaves Ready
-// stuck False/RolloutInProgress forever despite the rollout having actually
-// completed. Callers that already have a more specific error to return (the
-// ReconcileError paths) should ignore this one rather than mask it; callers
-// paired with an explicit RequeueAfter may also ignore it since the
-// scheduled requeue re-attempts regardless.
+// setReadyCondition writes the Ready condition into the binding status, as
+// read in this reconcile. A condition that is already there as given is not
+// written again: a poll that finds nothing new makes no request. It returns
+// the write error (matching stampRolloutFrontier's convention) rather than
+// swallowing it: a caller on a terminal path with no other scheduled requeue
+// (a rollout-completion True, for instance) must propagate this error so
+// controller-runtime retries with backoff -- otherwise a failed write (a
+// conflict, an apiserver hiccup) leaves Ready stuck False/RolloutInProgress
+// forever despite the rollout having actually completed. Callers that
+// already have a more specific error to return (the ReconcileError paths)
+// should ignore this one rather than mask it; callers paired with an
+// explicit RequeueAfter may also ignore it since the scheduled requeue
+// re-attempts regardless. The Ready condition is decided again from the
+// cache on every reconcile, so a conflict drops the write.
 func (r *VRouterBindingReconciler) setReadyCondition(ctx context.Context, binding *vrouterv1.VRouterBinding, status metav1.ConditionStatus, reason, message string) error {
-	patch := client.MergeFrom(binding.DeepCopy())
-	meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{
+	if !meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{
 		Type:               vrouterv1.ConditionReady,
 		Status:             status,
 		Reason:             reason,
 		Message:            message,
 		ObservedGeneration: binding.Generation,
-	})
-	return r.Status().Patch(ctx, binding, patch)
+	}) {
+		return nil
+	}
+	return writeStatus(ctx, r.Client, binding, "set Ready "+string(status)+" "+reason)
 }
 
 // effectiveTemplateRefs returns the merged template ref list: templateRef (if set) prepended to templateRefs.
@@ -434,8 +438,13 @@ func postWriteRequeueInterval(mode string, rollout *vrouterv1.RolloutSpec) time.
 // between the stamp and the config write leaves the config still mismatched,
 // so the next reconcile finds the same first mismatch and retries — there is
 // never a state where a config was updated but unrecorded.
+//
+// The walk decided from the frontier in binding, a cached copy that can
+// miss the last stamp while the cache already shows the config written
+// after it. The update carries the resourceVersion of that copy, so the API
+// server rejects a stamp decided from an old frontier, and the walk returns
+// the conflict before it writes any config.
 func (r *VRouterBindingReconciler) stampRolloutFrontier(ctx context.Context, binding *vrouterv1.VRouterBinding, targetName string, now time.Time, message string) error {
-	patch := client.MergeFrom(binding.DeepCopy())
 	binding.Status.Rollout = &vrouterv1.RolloutStatus{
 		LastUpdatedTarget: targetName,
 		LastUpdateTime:    metav1.NewTime(now),
@@ -447,7 +456,7 @@ func (r *VRouterBindingReconciler) stampRolloutFrontier(ctx context.Context, bin
 		Message:            message,
 		ObservedGeneration: binding.Generation,
 	})
-	return r.Status().Patch(ctx, binding, patch)
+	return writeStatus(ctx, r.Client, binding, "stamp rollout frontier")
 }
 
 // firstHaltingFailedConfig scans desired in targetRefs order and returns the
@@ -534,14 +543,7 @@ func (r *VRouterBindingReconciler) setReadyUnlessConflict(ctx context.Context, b
 	if conflict == "" {
 		return r.setReadyCondition(ctx, binding, metav1.ConditionTrue, "ReconcileSucceeded", message)
 	}
-	meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{
-		Type:               vrouterv1.ConditionReady,
-		Status:             metav1.ConditionFalse,
-		Reason:             vrouterv1.ReasonTargetConflict,
-		Message:            conflict,
-		ObservedGeneration: binding.Generation,
-	})
-	return r.updateBindingStatus(ctx, binding, "record target conflict")
+	return r.setReadyCondition(ctx, binding, metav1.ConditionFalse, vrouterv1.ReasonTargetConflict, conflict)
 }
 
 // firstNotAppliedConfig scans desired in targetRefs order and returns the
@@ -597,7 +599,7 @@ func (r *VRouterBindingReconciler) runRollout(ctx context.Context, binding *vrou
 			// Requeue at pollInterval purely to observe recovery -- config-level
 			// Failed has no auto-retry, so this never re-dispatches the failed
 			// apply itself.
-			// Patch error ignored: the scheduled RequeueAfter below re-attempts
+			// Write error ignored: the scheduled RequeueAfter below re-attempts
 			// this same Ready write on the next poll regardless.
 			_ = r.setReadyCondition(ctx, binding, metav1.ConditionFalse, ReasonRolloutHalted, message)
 			return ctrl.Result{RequeueAfter: binding.Spec.Rollout.PollInterval.Duration}, nil
@@ -658,13 +660,13 @@ func (r *VRouterBindingReconciler) runRollout(ctx context.Context, binding *vrou
 			return ctrl.Result{}, err
 		}
 		if notApplied != nil {
-			// Patch error ignored: the scheduled RequeueAfter below re-attempts
+			// Write error ignored: the scheduled RequeueAfter below re-attempts
 			// this same Ready write on the next poll regardless.
 			_ = r.setReadyCondition(ctx, binding, metav1.ConditionFalse, ReasonRolloutInProgress, "waiting for all configs Applied")
 			return ctrl.Result{RequeueAfter: binding.Spec.Rollout.PollInterval.Duration}, nil
 		}
 		// Terminal path with no other scheduled requeue: propagate a failed
-		// patch so controller-runtime retries with backoff, instead of
+		// write so controller-runtime retries with backoff, instead of
 		// reporting a completed rollout that never actually reached Ready=True.
 		message := fmt.Sprintf("All %d VRouterConfigs applied.", len(desired))
 		if err := r.setReadyCondition(ctx, binding, metav1.ConditionTrue, "ReconcileSucceeded", message); err != nil {
@@ -685,8 +687,8 @@ func (r *VRouterBindingReconciler) onChange(ctx context.Context, _ ctrl.Request,
 	// (the universal write gate then preserves the stagger across renders).
 	desired, err := r.renderAll(ctx, binding)
 	if err != nil {
-		// The render error, not a status patch failure, is the real cause:
-		// return it unmasked even if the Ready-condition patch also fails.
+		// The render error, not a status write failure, is the real cause:
+		// return it unmasked even if the Ready-condition write also fails.
 		_ = r.setReadyCondition(ctx, binding, metav1.ConditionFalse, "ReconcileError", err.Error())
 		return ctrl.Result{}, err
 	}
@@ -711,7 +713,7 @@ func (r *VRouterBindingReconciler) onChange(ctx context.Context, _ ctrl.Request,
 
 	// Terminal path with no other scheduled requeue (mode: Disabled writes
 	// everything in one pass, same as the rollout walk's completion above):
-	// propagate a failed patch instead of reporting success with the write
+	// propagate a failed write instead of reporting success with the write
 	// lost.
 	return ctrl.Result{}, r.setReadyUnlessConflict(ctx, binding, desired, "All VRouterConfigs reconciled successfully.")
 }
@@ -773,22 +775,6 @@ func (r *VRouterBindingReconciler) bindingsForTarget(ctx context.Context, obj cl
 		}
 	}
 	return reqs
-}
-
-// updateBindingStatus writes the status of binding, as read in this
-// reconcile, with Update, so that a write decided from a stale copy fails
-// with a conflict. A conflict is logged with the object and the rejected
-// write, and returned, so that the manager queues the binding again.
-func (r *VRouterBindingReconciler) updateBindingStatus(ctx context.Context, binding *vrouterv1.VRouterBinding, write string) error {
-	err := r.Status().Update(ctx, binding)
-	if err == nil {
-		return nil
-	}
-	if apierrors.IsConflict(err) {
-		logf.FromContext(ctx).Info("write rejected because the VRouterBinding changed since it was read; reconcile queued again",
-			"kind", "VRouterBinding", "object", client.ObjectKeyFromObject(binding).String(), "write", write)
-	}
-	return fmt.Errorf("%s on VRouterBinding %s: %w", write, client.ObjectKeyFromObject(binding), err)
 }
 
 // bindingsOnSameTarget returns reconcile requests for the bindings that own
