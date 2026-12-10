@@ -20,6 +20,7 @@ package proxmox
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -56,6 +57,9 @@ type Provider struct {
 	tokenSecret string
 	vmid        int
 	cachedNode  string
+	// transferTimeout bounds the requests of one apply transfer. Zero means
+	// qga.TransferTimeout.
+	transferTimeout time.Duration
 }
 
 // New creates a Proxmox provider bound to the given VM.
@@ -295,8 +299,10 @@ func (p *Provider) ExecScript(ctx context.Context, config, commands string, save
 	if err != nil {
 		return 0, err
 	}
+	tctx, cancel := context.WithTimeout(ctx, cmp.Or(p.transferTimeout, qga.TransferTimeout))
+	defer cancel()
 
-	node, err := p.resolveNode(ctx)
+	node, err := p.resolveNode(tctx)
 	if err != nil {
 		return 0, err
 	}
@@ -304,12 +310,12 @@ func (p *Provider) ExecScript(ctx context.Context, config, commands string, save
 	parts := make([]string, 0, len(chunks))
 	for i, chunk := range chunks {
 		parts = append(parts, tr.PartPath(i))
-		if err := p.agentFileWrite(ctx, node, parts[i], chunk); err != nil {
+		if err := p.agentFileWrite(tctx, node, parts[i], chunk); err != nil {
 			p.removeFiles(ctx, node, tr.CleanupArgs(parts))
 			return 0, fmt.Errorf("agent/file-write part %d of %d: %w", i+1, len(chunks), err)
 		}
 	}
-	pid, err := p.agentExec(ctx, node, tr.StartArgs(parts))
+	pid, err := p.agentExec(tctx, node, tr.StartArgs(parts))
 	if err != nil {
 		p.removeFiles(ctx, node, tr.CleanupArgs(parts))
 		return 0, err
@@ -318,10 +324,12 @@ func (p *Provider) ExecScript(ctx context.Context, config, commands string, save
 }
 
 // removeFiles runs a removal command for files that no start will use, best
-// effort. The stale-file sweep of a later apply script removes them if this
-// fails.
+// effort, also after ctx ended. The stale-file sweep of a later apply script
+// removes them if this fails.
 func (p *Provider) removeFiles(ctx context.Context, node string, argv []string) {
-	_, _ = p.agentExec(ctx, node, argv)
+	cctx, cancel := qga.CleanupContext(ctx)
+	defer cancel()
+	_, _ = p.agentExec(cctx, node, argv)
 }
 
 // GetExecStatus polls the result of a previously started script.

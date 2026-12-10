@@ -18,6 +18,7 @@ package kubevirt
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -86,6 +87,9 @@ type Provider struct {
 	// spare later API requests without going stale for long.
 	vmi *kubevirtv1.VirtualMachineInstance
 	pod *corev1.Pod
+	// transferTimeout bounds the guest calls of one apply transfer. Zero
+	// means qga.TransferTimeout.
+	transferTimeout time.Duration
 }
 
 // New creates a KubeVirt provider bound to the given VM. The same code path
@@ -246,17 +250,19 @@ func (p *Provider) ExecScript(ctx context.Context, config, commands string, save
 	if err != nil {
 		return 0, err
 	}
+	tctx, cancel := context.WithTimeout(ctx, cmp.Or(p.transferTimeout, qga.TransferTimeout))
+	defer cancel()
 
 	chunks := tr.Chunks(p.writeChunk())
 	parts := []string{tr.PartPath(0)}
-	if created, err := p.writeFile(ctx, parts[0], chunks); err != nil {
+	if created, err := p.writeFile(tctx, parts[0], chunks); err != nil {
 		if created {
 			p.removeFiles(ctx, tr.CleanupArgs(parts))
 		}
 		return 0, err
 	}
 
-	resp, err := p.runQGA(ctx, qga.GuestExec(tr.StartArgs(parts), true))
+	resp, err := p.runQGA(tctx, qga.GuestExec(tr.StartArgs(parts), true))
 	if err != nil {
 		p.removeFiles(ctx, tr.CleanupArgs(parts))
 		return 0, fmt.Errorf("guest-exec: %w", err)
@@ -273,9 +279,11 @@ func (p *Provider) ExecScript(ctx context.Context, config, commands string, save
 }
 
 // writeFile writes chunks in order to the guest file path on one QGA file
-// handle. It closes the handle on a failed write, best effort. created
-// reports whether the guest agent opened the file, so that the caller
-// removes it after a failure.
+// handle. A write that the guest agent reports shorter than its chunk fails
+// the transfer, so that the start is not sent for a file with a gap. It
+// closes the handle on a failed write, best effort. created reports whether
+// the guest agent opened the file, so that the caller removes it after a
+// failure.
 func (p *Provider) writeFile(ctx context.Context, path string, chunks [][]byte) (created bool, err error) {
 	openResp, err := p.runQGA(ctx, fmt.Sprintf(qga.CmdFileOpen, path))
 	if err != nil {
@@ -290,9 +298,11 @@ func (p *Provider) writeFile(ctx context.Context, path string, chunks [][]byte) 
 	handle := openResult.Return
 
 	for i, chunk := range chunks {
-		if _, err := p.runQGA(ctx, guestFileWriteArg(handle, chunk)); err != nil {
+		if err := p.writeChunkTo(ctx, handle, chunk); err != nil {
 			// Best effort: an open handle stays in the guest agent until closed.
-			_, _ = p.runQGA(ctx, fmt.Sprintf(qga.CmdFileClose, handle))
+			cctx, cancel := qga.CleanupContext(ctx)
+			_, _ = p.runQGA(cctx, fmt.Sprintf(qga.CmdFileClose, handle))
+			cancel()
 			return true, fmt.Errorf("guest-file-write %d of %d: %w", i+1, len(chunks), err)
 		}
 	}
@@ -302,11 +312,34 @@ func (p *Provider) writeFile(ctx context.Context, path string, chunks [][]byte) 
 	return true, nil
 }
 
+// writeChunkTo writes chunk on the guest file handle and checks the count
+// of bytes that the guest agent reports written.
+func (p *Provider) writeChunkTo(ctx context.Context, handle int64, chunk []byte) error {
+	resp, err := p.runQGA(ctx, guestFileWriteArg(handle, chunk))
+	if err != nil {
+		return err
+	}
+	var result struct {
+		Return struct {
+			Count int `json:"count"`
+		} `json:"return"`
+	}
+	if err := json.Unmarshal([]byte(resp), &result); err != nil {
+		return fmt.Errorf("parse: %w", err)
+	}
+	if result.Return.Count != len(chunk) {
+		return fmt.Errorf("the guest agent wrote %d of %d bytes", result.Return.Count, len(chunk))
+	}
+	return nil
+}
+
 // removeFiles runs a removal command for files that no start will use, best
-// effort. The stale-file sweep of a later apply script removes them if this
-// fails.
+// effort, also after ctx ended. The stale-file sweep of a later apply script
+// removes them if this fails.
 func (p *Provider) removeFiles(ctx context.Context, argv []string) {
-	_, _ = p.runQGA(ctx, qga.GuestExec(argv, false))
+	cctx, cancel := qga.CleanupContext(ctx)
+	defer cancel()
+	_, _ = p.runQGA(cctx, qga.GuestExec(argv, false))
 }
 
 // GetExecStatus polls the result of a previously started script via guest-exec-status.

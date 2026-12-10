@@ -19,11 +19,13 @@ package qga
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
 )
@@ -43,6 +45,29 @@ import (
 // groups or rules took 150 to 160 seconds, and one of 500 KB took 300 to 350
 // seconds.
 const MaxScriptBytes = 256 << 10
+
+// TransferTimeout bounds the guest calls of one transfer, from the first
+// write to the start. A provider transfers inside the reconcile, and the
+// VRouterConfig controller has one reconcile worker, so a slow path to the
+// guest must not hold every other router for long. The slowest expected
+// transfer, a script at MaxScriptBytes that does not compress on a remote
+// cluster, takes 68 pod execs, about 10 seconds at 0.15 seconds each. The
+// bound also keeps a transfer far shorter than StaleScriptMinutes, so the
+// stale-file sweep of another run never removes a part file that a transfer
+// still writes.
+const TransferTimeout = 60 * time.Second
+
+// CleanupTimeout bounds the removal of the files of a transfer that failed.
+// The removal runs after the transfer ended, also when TransferTimeout ended
+// it.
+const CleanupTimeout = 10 * time.Second
+
+// CleanupContext returns the context for the removal after a failed
+// transfer: it does not end with ctx, which may have passed its deadline,
+// and ends after CleanupTimeout.
+func CleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), CleanupTimeout)
+}
 
 // PartSuffix ends the name of a part file of a transfer. The stale-file sweep
 // of the apply script removes part files that no start removed.
