@@ -22,6 +22,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
@@ -52,6 +53,7 @@ type VRouterTargetReconciler struct {
 
 // +kubebuilder:rbac:groups=vrouter.kojuro.date,resources=vroutertargets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=vrouter.kojuro.date,resources=vroutertargets/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=vrouter.kojuro.date,resources=vrouterconfigs,verbs=get;list;watch
 
 func (r *VRouterTargetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
@@ -90,11 +92,19 @@ func (r *VRouterTargetReconciler) poll(ctx context.Context, target *vrouterv1.VR
 		changed = true
 	}
 	if running {
-		previous := target.Status.BootID
-		if observeBoot(ctx, prov, target) {
-			log.Info("guest boot ID recorded", "bootID", target.Status.BootID, "previous", previous,
-				"lastRebootTime", target.Status.LastRebootTime)
+		previous, previousReboot := target.Status.BootID, target.Status.LastRebootTime
+		dispatched := func() (*metav1.Time, error) { return earliestDispatch(ctx, r.Client, target) }
+		if observeBoot(ctx, prov, target, dispatched) {
 			changed = true
+			if target.Status.LastRebootTime != previousReboot {
+				log.Info("guest reboot detected", "bootID", target.Status.BootID, "previous", previous,
+					"lastRebootTime", target.Status.LastRebootTime)
+			} else {
+				// A CRD without the bootID field drops the ID on every write,
+				// so this line repeats each poll there; debug level keeps it
+				// out of the default log.
+				log.V(1).Info("guest boot ID recorded", "bootID", target.Status.BootID)
+			}
 		}
 	}
 
