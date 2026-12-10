@@ -41,6 +41,7 @@ import (
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
 	"github.com/tjjh89017/vrouter-operator/internal/controller"
+	"github.com/tjjh89017/vrouter-operator/internal/provider"
 	webhookv1 "github.com/tjjh89017/vrouter-operator/internal/webhook/v1"
 	// +kubebuilder:scaffold:imports
 )
@@ -206,6 +207,10 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Shared by the VRouterTarget and VRouterConfig controllers so both reuse
+	// one client set per remote KubeVirt kubeconfig Secret.
+	kubeVirtClients := provider.NewKubeVirtClientCache(mgr.GetScheme())
+
 	if err := (&controller.VRouterTemplateReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
@@ -221,9 +226,10 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&controller.VRouterTargetReconciler{
-		Client:     mgr.GetClient(),
-		Scheme:     mgr.GetScheme(),
-		RestConfig: mgr.GetConfig(),
+		Client:          mgr.GetClient(),
+		Scheme:          mgr.GetScheme(),
+		RestConfig:      mgr.GetConfig(),
+		KubeVirtClients: kubeVirtClients,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "VRouterTarget")
 		os.Exit(1)
@@ -236,9 +242,10 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&controller.VRouterConfigReconciler{
-		Client:     mgr.GetClient(),
-		Scheme:     mgr.GetScheme(),
-		RestConfig: mgr.GetConfig(),
+		Client:          mgr.GetClient(),
+		Scheme:          mgr.GetScheme(),
+		RestConfig:      mgr.GetConfig(),
+		KubeVirtClients: kubeVirtClients,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "VRouterConfig")
 		os.Exit(1)

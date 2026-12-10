@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
@@ -42,6 +43,8 @@ type VRouterTargetReconciler struct {
 	client.Client
 	Scheme     *runtime.Scheme
 	RestConfig *rest.Config
+	// KubeVirtClients caches clients for remote KubeVirt clusters.
+	KubeVirtClients *provider.KubeVirtClientCache
 }
 
 // +kubebuilder:rbac:groups=vrouter.kojuro.date,resources=vroutertargets,verbs=get;list;watch;create;update;patch;delete
@@ -55,7 +58,7 @@ func (r *VRouterTargetReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	prov, err := provider.New(ctx, &target, r.Client, r.RestConfig)
+	prov, err := provider.New(ctx, &target, r.Client, r.RestConfig, r.KubeVirtClients)
 	if err != nil {
 		// Provider config incomplete (e.g. secret not yet available) — retry later.
 		log.Error(err, "failed to build provider, will retry")
@@ -97,15 +100,7 @@ func (r *VRouterTargetReconciler) vmiToVRouterTargets(ctx context.Context, obj c
 	var requests []reconcile.Request
 	for i := range targetList.Items {
 		tgt := &targetList.Items[i]
-		kv := tgt.Spec.Provider.KubeVirt
-		if kv == nil {
-			continue
-		}
-		ns := kv.Namespace
-		if ns == "" {
-			ns = tgt.Namespace
-		}
-		if kv.Name == vmiName && ns == vmiNS {
+		if localKubeVirtVMIMatches(tgt, vmiName, vmiNS) {
 			requests = append(requests, reconcile.Request{
 				NamespacedName: k8stypes.NamespacedName{
 					Namespace: tgt.Namespace,
@@ -117,11 +112,26 @@ func (r *VRouterTargetReconciler) vmiToVRouterTargets(ctx context.Context, obj c
 	return requests
 }
 
+// secretToVRouterTargets maps a Secret event to the VRouterTargets whose
+// provider.kubevirt.kubeconfig references it, so a rotated kubeconfig takes
+// effect without waiting for the next poll.
+func (r *VRouterTargetReconciler) secretToVRouterTargets(ctx context.Context, obj client.Object) []reconcile.Request {
+	targets := targetsForKubeconfigSecret(ctx, r.Client, obj)
+	requests := make([]reconcile.Request, 0, len(targets))
+	for _, t := range targets {
+		requests = append(requests, reconcile.Request{
+			NamespacedName: k8stypes.NamespacedName{Namespace: t.Namespace, Name: t.Name},
+		})
+	}
+	return requests
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *VRouterTargetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&vrouterv1.VRouterTarget{}).
 		Watches(&kubevirtv1.VirtualMachineInstance{}, handler.EnqueueRequestsFromMapFunc(r.vmiToVRouterTargets)).
+		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.secretToVRouterTargets)).
 		Named("vroutertarget").
 		Complete(r)
 }

@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -47,6 +48,8 @@ type VRouterConfigReconciler struct {
 	client.Client
 	Scheme     *runtime.Scheme
 	RestConfig *rest.Config
+	// KubeVirtClients caches clients for remote KubeVirt clusters.
+	KubeVirtClients *provider.KubeVirtClientCache
 }
 
 // +kubebuilder:rbac:groups=vrouter.kojuro.date,resources=vrouterconfigs,verbs=get;list;watch;create;update;patch;delete
@@ -96,7 +99,7 @@ func (r *VRouterConfigReconciler) onChange(ctx context.Context, _ ctrl.Request, 
 		return ctrl.Result{}, fmt.Errorf("get target %q: %w", cfg.Spec.TargetRef.Name, err)
 	}
 
-	prov, err := provider.New(ctx, &target, r.Client, r.RestConfig)
+	prov, err := provider.New(ctx, &target, r.Client, r.RestConfig, r.KubeVirtClients)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("build provider: %w", err)
 	}
@@ -111,6 +114,12 @@ func (r *VRouterConfigReconciler) onChange(ctx context.Context, _ ctrl.Request, 
 	}
 	if !running {
 		log.Info("VM is stopped, skipping reconcile")
+		if isRemoteKubeVirt(&target) {
+			// No local VMI event announces a remote VM start, and the
+			// target's vmRunning may not change if the VM restarts between
+			// two target polls, so poll here too.
+			return ctrl.Result{RequeueAfter: vmRunningPollInterval}, nil
+		}
 		return ctrl.Result{}, nil
 	}
 
@@ -470,15 +479,7 @@ func (r *VRouterConfigReconciler) vmiToVRouterConfigs(ctx context.Context, obj c
 		if err := r.Get(ctx, k8stypes.NamespacedName{Name: cfg.Spec.TargetRef.Name, Namespace: vrouterv1.ResolveNamespace(cfg.Spec.TargetRef, cfg.Namespace)}, &target); err != nil {
 			continue
 		}
-		kv := target.Spec.Provider.KubeVirt
-		if kv == nil {
-			continue
-		}
-		ns := kv.Namespace
-		if ns == "" {
-			ns = target.Namespace
-		}
-		if kv.Name == vmiName && ns == vmiNS {
+		if localKubeVirtVMIMatches(&target, vmiName, vmiNS) {
 			requests = append(requests, reconcile.Request{
 				NamespacedName: k8stypes.NamespacedName{
 					Namespace: cfg.Namespace,
@@ -510,12 +511,25 @@ func (r *VRouterConfigReconciler) configsForTarget(ctx context.Context, obj clie
 	return requests
 }
 
+// secretToVRouterConfigs maps a Secret event to the VRouterConfigs whose
+// target's provider.kubevirt.kubeconfig references it. A config whose provider
+// build failed on a bad kubeconfig then retries without its error backoff.
+func (r *VRouterConfigReconciler) secretToVRouterConfigs(ctx context.Context, obj client.Object) []reconcile.Request {
+	targets := targetsForKubeconfigSecret(ctx, r.Client, obj)
+	requests := make([]reconcile.Request, 0, len(targets))
+	for i := range targets {
+		requests = append(requests, r.configsForTarget(ctx, &targets[i])...)
+	}
+	return requests
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *VRouterConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&vrouterv1.VRouterConfig{}).
 		Watches(&kubevirtv1.VirtualMachineInstance{}, handler.EnqueueRequestsFromMapFunc(r.vmiToVRouterConfigs)).
 		Watches(&vrouterv1.VRouterTarget{}, handler.EnqueueRequestsFromMapFunc(r.configsForTarget)).
+		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.secretToVRouterConfigs)).
 		Named("vrouterconfig").
 		Complete(r)
 }
