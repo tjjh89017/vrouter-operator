@@ -452,3 +452,19 @@ func TestRemoteClientCache_DeleteOnNotFound(t *testing.T) {
 		t.Fatalf("cache has %d entries after the Secret was deleted, want 0", len(cache.entries))
 	}
 }
+
+// should give remote clients the small write chunk, and leave the local
+// clients with the largest one.
+func TestRemoteClients_WriteChunk(t *testing.T) {
+	clients := hangingClients(t, time.Second)
+	if clients.WriteChunk != RemoteWriteChunk {
+		t.Errorf("remote WriteChunk = %d, want %d", clients.WriteChunk, RemoteWriteChunk)
+	}
+	local, err := LocalClients(nil, &rest.Config{Host: "https://local.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if local.WriteChunk != 0 {
+		t.Errorf("local WriteChunk = %d, want 0", local.WriteChunk)
+	}
+}

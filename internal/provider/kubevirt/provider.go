@@ -60,6 +60,10 @@ type Clients struct {
 	// of a pod exec. Passing it stops the exec with an error. Zero means no
 	// bound.
 	ExecOutputLimit int
+	// WriteChunk is the number of bytes of the apply transfer that one
+	// guest-file-write carries. Zero means the largest that fits in one
+	// virsh argument.
+	WriteChunk int
 }
 
 // LocalClients returns Clients for the cluster the operator runs in. reader is
@@ -209,46 +213,52 @@ func parseOSReleaseID(content string) string {
 // virt-launcher container.
 const maxArgStrlen = 32*4096 - 1
 
-// maxScriptBytes is the largest apply script whose guest-file-write command
-// (base64 content, fixed JSON, handle of up to 20 characters) fits in
-// maxArgStrlen. See issue #70.
-var maxScriptBytes = (maxArgStrlen - len(guestFileWriteArg(math.MinInt64, nil))) / 4 * 3
+// maxWriteChunk is the largest piece of the transfer whose guest-file-write
+// command (base64 content, fixed JSON, handle of up to 20 characters) fits in
+// maxArgStrlen. It is the write size for the local cluster.
+var maxWriteChunk = (maxArgStrlen - len(guestFileWriteArg(math.MinInt64, nil))) / 4 * 3
 
 // guestFileWriteArg returns the guest-file-write command for content.
 func guestFileWriteArg(handle int64, content []byte) string {
 	return fmt.Sprintf(qga.CmdFileWrite, handle, base64.StdEncoding.EncodeToString(content))
 }
 
-// ExecScript renders the vbash apply script, writes it via QGA to a new
-// router file for this call only, and executes it asynchronously. Returns the guest-exec PID for polling.
+// writeChunk returns the bytes of the transfer that one guest-file-write
+// carries on this provider's path to the guest.
+func (p *Provider) writeChunk() int {
+	if p.clients.WriteChunk > 0 {
+		return min(p.clients.WriteChunk, maxWriteChunk)
+	}
+	return maxWriteChunk
+}
+
+// ExecScript renders the vbash apply script, writes it compressed via QGA to
+// a new part file for this call only, in as many guest-file-write calls as it
+// needs, and starts it asynchronously with the start command that rebuilds
+// and checks the script before it runs it. Returns the guest-exec PID for
+// polling.
 func (p *Provider) ExecScript(ctx context.Context, config, commands string, save bool) (int64, error) {
 	content, err := qga.RenderScript(config, commands, save)
 	if err != nil {
 		return 0, fmt.Errorf("render script: %w", err)
 	}
-	if len(content) > maxScriptBytes {
-		return 0, &providertypes.ScriptTooLargeError{
-			Provider: "KubeVirt",
-			Payload:  "rendered apply script",
-			Reason:   "one guest-file-write command must fit in one virsh argument, Linux MAX_ARG_STRLEN",
-			Size:     len(content),
-			Limit:    maxScriptBytes,
-			Unit:     "bytes",
+	tr, err := qga.NewTransfer("KubeVirt", content)
+	if err != nil {
+		return 0, err
+	}
+
+	chunks := tr.Chunks(p.writeChunk())
+	parts := []string{tr.PartPath(0)}
+	if created, err := p.writeFile(ctx, parts[0], chunks); err != nil {
+		if created {
+			p.removeFiles(ctx, tr.CleanupArgs(parts))
 		}
-	}
-
-	scriptPath, err := qga.NewScriptPath()
-	if err != nil {
-		return 0, err
-	}
-	if err := p.writeScript(ctx, scriptPath, content); err != nil {
 		return 0, err
 	}
 
-	// Execute the script asynchronously, capturing output.
-	resp, err := p.runQGA(ctx, fmt.Sprintf(qga.CmdExecScript, scriptPath))
+	resp, err := p.runQGA(ctx, qga.GuestExec(tr.StartArgs(parts), true))
 	if err != nil {
-		p.removeScript(ctx, scriptPath)
+		p.removeFiles(ctx, tr.CleanupArgs(parts))
 		return 0, fmt.Errorf("guest-exec: %w", err)
 	}
 	var result struct {
@@ -262,38 +272,41 @@ func (p *Provider) ExecScript(ctx context.Context, config, commands string, save
 	return result.Return.PID, nil
 }
 
-// writeScript writes content to the guest file scriptPath via QGA file
-// operations. On a failed write it removes the file, best effort.
-func (p *Provider) writeScript(ctx context.Context, scriptPath string, content []byte) error {
-	openResp, err := p.runQGA(ctx, fmt.Sprintf(qga.CmdFileOpen, scriptPath))
+// writeFile writes chunks in order to the guest file path on one QGA file
+// handle. It closes the handle on a failed write, best effort. created
+// reports whether the guest agent opened the file, so that the caller
+// removes it after a failure.
+func (p *Provider) writeFile(ctx context.Context, path string, chunks [][]byte) (created bool, err error) {
+	openResp, err := p.runQGA(ctx, fmt.Sprintf(qga.CmdFileOpen, path))
 	if err != nil {
-		return fmt.Errorf("guest-file-open: %w", err)
+		return false, fmt.Errorf("guest-file-open: %w", err)
 	}
 	var openResult struct {
 		Return int64 `json:"return"`
 	}
 	if err := json.Unmarshal([]byte(openResp), &openResult); err != nil {
-		return fmt.Errorf("guest-file-open parse: %w", err)
+		return true, fmt.Errorf("guest-file-open parse: %w", err)
 	}
 	handle := openResult.Return
 
-	if _, err := p.runQGA(ctx, guestFileWriteArg(handle, content)); err != nil {
-		// Best effort: an open handle stays in the guest agent until closed.
-		_, _ = p.runQGA(ctx, fmt.Sprintf(qga.CmdFileClose, handle))
-		p.removeScript(ctx, scriptPath)
-		return fmt.Errorf("guest-file-write: %w", err)
+	for i, chunk := range chunks {
+		if _, err := p.runQGA(ctx, guestFileWriteArg(handle, chunk)); err != nil {
+			// Best effort: an open handle stays in the guest agent until closed.
+			_, _ = p.runQGA(ctx, fmt.Sprintf(qga.CmdFileClose, handle))
+			return true, fmt.Errorf("guest-file-write %d of %d: %w", i+1, len(chunks), err)
+		}
 	}
 	if _, err := p.runQGA(ctx, fmt.Sprintf(qga.CmdFileClose, handle)); err != nil {
-		p.removeScript(ctx, scriptPath)
-		return fmt.Errorf("guest-file-close: %w", err)
+		return true, fmt.Errorf("guest-file-close: %w", err)
 	}
-	return nil
+	return true, nil
 }
 
-// removeScript removes a script file that no run will start, best effort.
-// The stale-file sweep of a later apply script removes it if this fails.
-func (p *Provider) removeScript(ctx context.Context, scriptPath string) {
-	_, _ = p.runQGA(ctx, fmt.Sprintf(qga.CmdExecRemoveFile, scriptPath))
+// removeFiles runs a removal command for files that no start will use, best
+// effort. The stale-file sweep of a later apply script removes them if this
+// fails.
+func (p *Provider) removeFiles(ctx context.Context, argv []string) {
+	_, _ = p.runQGA(ctx, qga.GuestExec(argv, false))
 }
 
 // GetExecStatus polls the result of a previously started script via guest-exec-status.
@@ -431,19 +444,7 @@ func (p *Provider) execInPod(ctx context.Context, namespace, podName string, com
 	// reading, so a buffer past its limit cancels the exec itself.
 	ctx, cancelCause := context.WithCancelCause(ctx)
 	defer cancelCause(nil)
-	req := p.clients.Clientset.CoreV1().RESTClient().Post().
-		Resource("pods").
-		Name(podName).
-		Namespace(namespace).
-		SubResource("exec").
-		VersionedParams(&corev1.PodExecOptions{
-			Container: virtLauncherContainer,
-			Command:   command,
-			Stdout:    true,
-			Stderr:    true,
-		}, k8sscheme.ParameterCodec)
-
-	exec, err := remotecommand.NewWebSocketExecutor(p.clients.RestConfig, "GET", req.URL().String())
+	exec, err := remotecommand.NewWebSocketExecutor(p.clients.RestConfig, "GET", p.execURL(namespace, podName, command))
 	if err != nil {
 		return "", "", fmt.Errorf("WebSocket executor: %w", err)
 	}
@@ -457,6 +458,23 @@ func (p *Provider) execInPod(ctx context.Context, namespace, podName string, com
 		err = cause
 	}
 	return stdout.String(), stderr.String(), explainUpgradeFailure(err)
+}
+
+// execURL returns the URL of the exec request; the command travels in its
+// query.
+func (p *Provider) execURL(namespace, podName string, command []string) string {
+	return p.clients.Clientset.CoreV1().RESTClient().Post().
+		Resource("pods").
+		Name(podName).
+		Namespace(namespace).
+		SubResource("exec").
+		VersionedParams(&corev1.PodExecOptions{
+			Container: virtLauncherContainer,
+			Command:   command,
+			Stdout:    true,
+			Stderr:    true,
+		}, k8sscheme.ParameterCodec).
+		URL().String()
 }
 
 // errExecOutputTooLarge reports that a pod exec passed ExecOutputLimit.

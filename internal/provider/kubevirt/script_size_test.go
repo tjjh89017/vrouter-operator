@@ -18,6 +18,7 @@ package kubevirt
 
 import (
 	"errors"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -27,14 +28,27 @@ import (
 )
 
 // configForScript returns a config that renders, with no commands and save
-// on, to a script of exactly size bytes.
+// on, to a script of exactly size bytes. The config compresses poorly, so a
+// large one needs several writes.
 func configForScript(t *testing.T, size int) string {
 	t.Helper()
 	script, err := qga.RenderScript("x", "", true)
 	if err != nil {
 		t.Fatalf("RenderScript: %v", err)
 	}
-	return strings.Repeat("x", size-(len(script)-1))
+	n := size - (len(script) - 1)
+	b := make([]byte, 0, n)
+	for x := uint32(7); len(b) < n; {
+		x ^= x << 13
+		x ^= x >> 17
+		x ^= x << 5
+		if x%61 == 0 {
+			b = append(b, '\n')
+		} else {
+			b = append(b, byte('a'+x%26))
+		}
+	}
+	return string(b)
 }
 
 // applyReplies answers the QGA commands of one ExecScript call.
@@ -50,48 +64,183 @@ func applyReplies(execute string) string {
 	return `{"return":{}}`
 }
 
-// should derive the script limit from Linux MAX_ARG_STRLEN: the
-// guest-file-write argument of a script at the limit fits in 131071 bytes
-// with the longest handle, and one more base64 group does not.
-func TestMaxScriptBytes_FitsOneArgument(t *testing.T) {
-	arg := func(n int) int {
-		return len(guestFileWriteArg(-9223372036854775808, make([]byte, n)))
+// writeCalls returns the guest-file-write calls of f, and checks the order
+// of a whole transfer: open, the writes, close, then the start.
+func writeCalls(t *testing.T, f *fakeGuestFS) []int {
+	t.Helper()
+	calls := f.executed()
+	n := len(calls) - 3
+	want := append(append([]string{"guest-file-open"}, slices.Repeat([]string{"guest-file-write"}, n)...),
+		"guest-file-close", "guest-exec")
+	if n < 1 || !slices.Equal(calls, want) {
+		t.Fatalf("guest calls = %v, want open, writes, close, exec", calls)
 	}
-	if got := arg(maxScriptBytes); got > 131071 {
-		t.Fatalf("argument at the limit is %d bytes, want at most 131071", got)
-	}
-	if got := arg(maxScriptBytes + 1); got <= 131071 {
-		t.Fatalf("argument one byte above the limit is %d bytes, want more than 131071", got)
-	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.writeLen)
 }
 
-// should dispatch a script exactly at the limit.
-func TestExecScript_AtLimitIsDispatched(t *testing.T) {
-	f := &fakeQGA{reply: applyReplies}
-	p := New(qgaClients(t, f.server(t)), "vm1", "ns")
-	pid, err := p.ExecScript(t.Context(), configForScript(t, maxScriptBytes), "", true)
-	if err != nil || pid != 5 {
-		t.Fatalf("ExecScript = %d, %v; want pid 5", pid, err)
-	}
-	for i, n := range f.argLen {
-		if n > 131071 {
-			t.Errorf("argument of %s is %d bytes, want at most 131071", f.executed()[i], n)
+// checkChunks checks that every write but the last carries exactly chunk
+// bytes and the last at most chunk bytes.
+func checkChunks(t *testing.T, writes []int, chunk int) {
+	t.Helper()
+	for i, n := range writes {
+		if (i < len(writes)-1 && n != chunk) || n > chunk || n == 0 {
+			t.Fatalf("write %d of %d carries %d bytes, want chunks of %d: %v", i+1, len(writes), n, chunk, writes)
 		}
 	}
 }
 
+// should derive the local chunk from Linux MAX_ARG_STRLEN: the
+// guest-file-write argument of a full chunk fits in 131071 bytes with the
+// longest handle, and one more base64 group does not.
+func TestMaxWriteChunk_FitsOneArgument(t *testing.T) {
+	arg := func(n int) int {
+		return len(guestFileWriteArg(-9223372036854775808, make([]byte, n)))
+	}
+	if got := arg(maxWriteChunk); got > 131071 {
+		t.Fatalf("argument of a full chunk is %d bytes, want at most 131071", got)
+	}
+	if got := arg(maxWriteChunk + 3); got <= 131071 {
+		t.Fatalf("argument of a chunk one base64 group larger is %d bytes, want more than 131071", got)
+	}
+}
+
+// should write a script larger than one chunk in full chunks on one handle,
+// each within the argument limit, and run the whole script.
+func TestExecScript_LargeScriptArrivesWholeAndRuns(t *testing.T) {
+	f := newFakeGuestFS(t)
+	p := New(qgaClients(t, f.server(t)), "vm1", "ns")
+	config := configForScript(t, qga.MaxScriptBytes)
+	pid, err := p.ExecScript(t.Context(), config, "", true)
+	if err != nil {
+		t.Fatalf("ExecScript: %v", err)
+	}
+	writes := writeCalls(t, f)
+	if len(writes) < 2 {
+		t.Fatalf("%d writes, want a script that needs several", len(writes))
+	}
+	checkChunks(t, writes, maxWriteChunk)
+	for i, n := range f.argLen {
+		if n > maxArgStrlen {
+			t.Errorf("argument of call %d is %d bytes, want at most %d", i, n, maxArgStrlen)
+		}
+	}
+	ran := f.guest.Ran()[pid]
+	if len(ran) != qga.MaxScriptBytes || !strings.Contains(string(ran), "\n"+config+"\n") {
+		t.Fatalf("the start ran %d bytes, want the whole script of %d bytes", len(ran), qga.MaxScriptBytes)
+	}
+	if files := f.guest.Files(); len(files) != 0 {
+		t.Errorf("files after the run: %q, want none", files)
+	}
+}
+
+// should write in RemoteWriteChunk pieces for a remote cluster, so that the
+// exec request URI of each write stays below the 8 KiB request line of a
+// common reverse proxy.
+func TestExecScript_RemoteChunksFitSmallRequestLine(t *testing.T) {
+	f := newFakeGuestFS(t)
+	clients := qgaClients(t, f.server(t))
+	clients.WriteChunk = RemoteWriteChunk
+	p := New(clients, "vm1", "ns")
+	config := configForScript(t, 40_000)
+	pid, err := p.ExecScript(t.Context(), config, "", true)
+	if err != nil {
+		t.Fatalf("ExecScript: %v", err)
+	}
+	writes := writeCalls(t, f)
+	if len(writes) < 3 {
+		t.Fatalf("%d writes, want a script that needs several", len(writes))
+	}
+	checkChunks(t, writes, RemoteWriteChunk)
+	for i, n := range f.uriLen {
+		if n > 7<<10 {
+			t.Errorf("request URI of call %d (%s) is %d bytes, want at most 7 KiB", i, f.calls[i], n)
+		}
+	}
+	if ran := f.guest.Ran()[pid]; !strings.Contains(string(ran), "\n"+config+"\n") {
+		t.Fatalf("the start ran %d bytes without the config", len(ran))
+	}
+}
+
+// should close the handle, remove the part file and start nothing when a
+// write in the middle fails.
+func TestExecScript_FailedMiddleWriteLeavesNothing(t *testing.T) {
+	f := newFakeGuestFS(t)
+	f.failWrite = 2
+	p := New(qgaClients(t, f.server(t)), "vm1", "ns")
+	_, err := p.ExecScript(t.Context(), configForScript(t, qga.MaxScriptBytes), "", true)
+	if err == nil || !strings.Contains(err.Error(), "guest-file-write") {
+		t.Fatalf("ExecScript error = %v, want the write error", err)
+	}
+	want := []string{"guest-file-open", "guest-file-write", "guest-file-write", "guest-file-close", "guest-exec"}
+	if got := f.executed(); !slices.Equal(got, want) {
+		t.Fatalf("guest calls = %v, want %v", got, want)
+	}
+	for _, argv := range f.guest.Execs() {
+		if argv[0] != "/bin/rm" {
+			t.Errorf("guest command %q ran, want only the removal", argv[:2])
+		}
+	}
+	if files := f.guest.Files(); len(files) != 0 {
+		t.Errorf("files after the failed write: %q, want none", files)
+	}
+}
+
+// should run nothing and leave no file when a chunk changes on the way: the
+// start finds that the sha256 does not match, and the status tells why.
+func TestExecScript_CorruptChunkRunsNothing(t *testing.T) {
+	f := newFakeGuestFS(t)
+	f.corruptWrite = 2
+	p := New(qgaClients(t, f.server(t)), "vm1", "ns")
+	pid, err := p.ExecScript(t.Context(), configForScript(t, qga.MaxScriptBytes), "", true)
+	if err != nil {
+		t.Fatalf("ExecScript: %v", err)
+	}
+	st, err := p.GetExecStatus(t.Context(), pid)
+	if err != nil {
+		t.Fatalf("GetExecStatus: %v", err)
+	}
+	if !st.Exited || st.ExitCode != qga.ScriptMismatchExitCode || !strings.Contains(st.Stderr, qga.ScriptMismatchMessage) {
+		t.Fatalf("status = %+v, want exit %d with the mismatch message", st, qga.ScriptMismatchExitCode)
+	}
+	if ran := f.guest.Ran(); len(ran) != 0 {
+		t.Errorf("scripts ran: %d, want none", len(ran))
+	}
+	if files := f.guest.Files(); len(files) != 0 {
+		t.Errorf("files after the mismatch: %q, want none", files)
+	}
+}
+
+// should keep the guest calls of a small script: open, one write, close and
+// the start.
+func TestExecScript_SmallScriptUsesOneWrite(t *testing.T) {
+	f := newFakeGuestFS(t)
+	p := New(qgaClients(t, f.server(t)), "vm1", "ns")
+	pid, err := p.ExecScript(t.Context(), "set system host-name r1", "", true)
+	if err != nil {
+		t.Fatalf("ExecScript: %v", err)
+	}
+	if writes := writeCalls(t, f); len(writes) != 1 {
+		t.Fatalf("%d writes, want 1", len(writes))
+	}
+	if ran := f.guest.Ran()[pid]; !strings.Contains(string(ran), "set system host-name r1\n") {
+		t.Fatalf("the start ran %q, want the script with the config", ran)
+	}
+}
+
 // should refuse a script above the limit with ErrScriptTooLarge before any
-// guest call, so the old script on the guest stays and no handle opens.
+// guest call.
 func TestExecScript_TooLargeMakesNoGuestCall(t *testing.T) {
 	f := &fakeQGA{reply: applyReplies}
 	p := New(qgaClients(t, f.server(t)), "vm1", "ns")
-	_, err := p.ExecScript(t.Context(), configForScript(t, maxScriptBytes+1), "", true)
+	_, err := p.ExecScript(t.Context(), configForScript(t, qga.MaxScriptBytes+1), "", true)
 	var tooLarge *providertypes.ScriptTooLargeError
 	if !errors.Is(err, providertypes.ErrScriptTooLarge) || !errors.As(err, &tooLarge) {
 		t.Fatalf("ExecScript error = %v, want ErrScriptTooLarge", err)
 	}
-	if tooLarge.Size != maxScriptBytes+1 || tooLarge.Limit != maxScriptBytes || tooLarge.Provider != "KubeVirt" {
-		t.Errorf("error = %+v, want size %d, limit %d, provider KubeVirt", tooLarge, maxScriptBytes+1, maxScriptBytes)
+	if tooLarge.Size != qga.MaxScriptBytes+1 || tooLarge.Limit != qga.MaxScriptBytes || tooLarge.Provider != "KubeVirt" {
+		t.Errorf("error = %+v, want size %d, limit %d, provider KubeVirt", tooLarge, qga.MaxScriptBytes+1, qga.MaxScriptBytes)
 	}
 	if cmds := f.executed(); len(cmds) != 0 {
 		t.Errorf("guest calls = %v, want none", cmds)
@@ -114,5 +263,46 @@ func TestExecScript_ClosesHandleWhenWriteFails(t *testing.T) {
 	want := []string{"guest-file-open", "guest-file-write", "guest-file-close", "guest-exec"}
 	if got := f.executed(); !slices.Equal(got, want) {
 		t.Fatalf("guest calls = %v, want %v", got, want)
+	}
+}
+
+// should keep the request line of a remote write below 7 KiB with the
+// longest names that Kubernetes allows: a namespace and a VM name of 63
+// characters and a pod name of 253, and compressed data that the query
+// escapes as it would escape random bytes.
+func TestRemoteWriteChunk_RequestLineWithLongestNames(t *testing.T) {
+	p := New(qgaClients(t, "https://api.example.com:6443"), strings.Repeat("v", 63), strings.Repeat("n", 63))
+	data := []byte(configForScript(t, 200_000))
+	tr, err := qga.NewTransfer("KubeVirt", data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := p.namespace + "_" + p.vmName
+	for i, chunk := range tr.Chunks(RemoteWriteChunk) {
+		u := p.execURL(p.namespace, strings.Repeat("p", 253), []string{"virsh", "qemu-agent-command", domain,
+			guestFileWriteArg(math.MinInt64, chunk)})
+		line := len("GET ") + len(u) + len(" HTTP/1.1\r\n")
+		if line > 7<<10 {
+			t.Fatalf("request line of write %d is %d bytes, want at most 7 KiB", i+1, line)
+		}
+	}
+}
+
+// should make no further guest call when guest-file-open fails: no file
+// exists to remove, and a guest agent that does not answer would make each
+// further call wait for its timeout.
+func TestExecScript_FailedOpenMakesNoFurtherCall(t *testing.T) {
+	f := &fakeQGA{reply: func(execute string) string {
+		if execute == "guest-file-open" {
+			return `{"error":{"class":"GenericError","desc":"open failed"}}`
+		}
+		return applyReplies(execute)
+	}}
+	p := New(qgaClients(t, f.server(t)), "vm1", "ns")
+	if _, err := p.ExecScript(t.Context(), "set system host-name r1", "", true); err == nil {
+		t.Fatal("ExecScript returned nil error, want the open error")
+	}
+	if got := f.executed(); !slices.Equal(got, []string{"guest-file-open"}) {
+		t.Fatalf("guest calls = %v, want only guest-file-open", got)
 	}
 }

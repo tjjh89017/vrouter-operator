@@ -31,8 +31,6 @@ const (
 	// The command exits 0 and prints the SubState string (e.g. "exited", "running").
 	// Use this instead of "is-active" to distinguish active(exited) from active(running).
 	CmdExecServiceSubState = `{"execute":"guest-exec","arguments":{"path":"/usr/bin/systemctl","arg":["show","-p","SubState","--value",%q],"capture-output":true}}`
-	// CmdExecScript runs /bin/vbash with the given script path, capturing output.
-	CmdExecScript = `{"execute":"guest-exec","arguments":{"path":"/bin/vbash","arg":[%q],"capture-output":true}}`
 	// CmdExecOSRelease reads /etc/os-release from the guest, capturing output.
 	// Its ID= field selects the guest OS flavor (see internal/provider/flavor).
 	CmdExecOSRelease = `{"execute":"guest-exec","arguments":{"path":"/bin/cat","arg":["/etc/os-release"],"capture-output":true}}`
@@ -43,11 +41,9 @@ const (
 // VyOSService is the systemd service that must be active before config can be applied.
 const VyOSService = "vyos-router.service"
 
-// CmdExecRemoveFile removes one guest file with rm, without capturing output.
-const CmdExecRemoveFile = `{"execute":"guest-exec","arguments":{"path":"/bin/rm","arg":["-f","--",%q]}}`
-
 // Apply script files on the router. Each dispatch writes its own file,
-// ScriptDir/ScriptPrefix<random hex>.sh, and the script removes it when it starts.
+// ScriptDir/ScriptPrefix<random hex>.sh, rebuilt from part files next to it,
+// and the script removes it when it starts.
 //
 // guest-file-open creates a file with mode 0666 whatever the umask, so only
 // the directory keeps other local users from reading the configuration in the
