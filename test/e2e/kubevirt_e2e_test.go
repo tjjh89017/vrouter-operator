@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -637,7 +638,8 @@ func qgaGuestExecOn(kubeconfig, ns, launcher, domain, path string, args ...strin
 		var status struct {
 			Return struct {
 				Exited   bool   `json:"exited"`
-				ExitCode int    `json:"exitcode"`
+				ExitCode *int   `json:"exitcode"`
+				Signal   int    `json:"signal"`
 				OutData  string `json:"out-data"`
 				ErrData  string `json:"err-data"`
 			} `json:"return"`
@@ -646,10 +648,14 @@ func qgaGuestExecOn(kubeconfig, ns, launcher, domain, path string, args ...strin
 			return "", fmt.Errorf("parse guest-exec-status from %q: %w", statusResp, err)
 		}
 		if status.Return.Exited {
-			if status.Return.ExitCode != 0 {
+			if status.Return.ExitCode == nil || *status.Return.ExitCode != 0 {
 				stderr, _ := base64.StdEncoding.DecodeString(status.Return.ErrData)
-				return "", fmt.Errorf("guest-exec %s exited non-zero (exitCode=%d stderr=%s)",
-					path, status.Return.ExitCode, strings.TrimSpace(string(stderr)))
+				code := "none"
+				if status.Return.ExitCode != nil {
+					code = strconv.Itoa(*status.Return.ExitCode)
+				}
+				return "", fmt.Errorf("guest-exec %s did not exit with code 0 (exitCode=%s signal=%d stderr=%s)",
+					path, code, status.Return.Signal, strings.TrimSpace(string(stderr)))
 			}
 			if status.Return.OutData == "" {
 				return "", nil

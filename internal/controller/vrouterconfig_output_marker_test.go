@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,6 +33,7 @@ import (
 // drive the output-marker scanning path in pollExecStatus.
 type fakeOutputProvider struct {
 	exitCode int
+	signal   int
 	stdout   string
 	stderr   string
 }
@@ -42,7 +44,7 @@ func (fakeOutputProvider) ExecScript(_ context.Context, _, _ string, _ bool) (in
 	return 0, nil
 }
 func (p fakeOutputProvider) GetExecStatus(_ context.Context, _ int64) (*providertypes.ExecStatus, error) {
-	return &providertypes.ExecStatus{Exited: true, ExitCode: p.exitCode, Stdout: p.stdout, Stderr: p.stderr}, nil
+	return &providertypes.ExecStatus{Exited: true, ExitCode: p.exitCode, Signal: p.signal, Stdout: p.stdout, Stderr: p.stderr}, nil
 }
 
 // TestPollExecStatus_ZeroExitWithFailureMarker_SetsAppliedFalse is the
@@ -141,5 +143,32 @@ func TestPollExecStatus_ZeroExitCleanOutput_StaysApplied(t *testing.T) {
 	cond := findAppliedCondition(cfg.Status.Conditions)
 	if cond == nil || cond.Status != metav1.ConditionTrue {
 		t.Errorf("Applied condition = %+v, want status True", cond)
+	}
+}
+
+// should fail an apply script that a signal ended, even when the exit code
+// reads 0 and the output has no failure marker, and name the signal.
+func TestPollExecStatus_KilledBySignal_SetsFailed(t *testing.T) {
+	cfg := &vrouterv1.VRouterConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: "c1", Namespace: "default", Generation: 1},
+		Spec:       vrouterv1.VRouterConfigSpec{TargetRef: vrouterv1.NameRef{Name: "r1"}},
+		Status: vrouterv1.VRouterConfigStatus{
+			Phase:              vrouterv1.PhaseApplying,
+			ExecPID:            42,
+			ObservedGeneration: 1,
+		},
+	}
+	r, _ := newFakeReconciler(t, cfg)
+
+	prov := fakeOutputProvider{signal: 9, stdout: "Load complete. Use 'commit' to make changes effective."}
+	if _, err := r.pollExecStatus(context.Background(), cfg, prov); err != nil {
+		t.Fatalf("pollExecStatus returned error: %v", err)
+	}
+	if cfg.Status.Phase != vrouterv1.PhaseFailed {
+		t.Errorf("status.phase = %q, want %q", cfg.Status.Phase, vrouterv1.PhaseFailed)
+	}
+	cond := findAppliedCondition(cfg.Status.Conditions)
+	if cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "killed by signal 9") {
+		t.Errorf("Applied condition = %+v, want status False with a message that names signal 9", cond)
 	}
 }

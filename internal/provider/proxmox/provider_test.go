@@ -507,3 +507,47 @@ func TestNew_ValidCredentials_TrimsEndpointTrailingSlash(t *testing.T) {
 		t.Errorf("cachedNode = %q, want %q", p.cachedNode, "cachedNode1")
 	}
 }
+
+// killedStatus is the exec-status body of a process that SIGKILL ended: QGA,
+// and so PVE, sets signal and leaves out exitcode.
+const killedStatus = `{"data":{"exited":1,"signal":9,"out-data":"ZXhpdGVkCg=="}}`
+
+// should not read an exec-status reply without exitcode as exit code 0.
+func TestGetExecStatus_SignalIsNotSuccess(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec-status", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(killedStatus))
+	})
+	p, srv := newCachedNodeProvider(mux)
+	defer srv.Close()
+
+	status, err := p.GetExecStatus(context.Background(), 123)
+	if err != nil {
+		t.Fatalf("GetExecStatus() returned error: %v", err)
+	}
+	if !status.Exited || status.Signal != 9 || status.ExitCode == 0 || status.Succeeded() {
+		t.Fatalf("ExecStatus = %+v, want exited, signal 9, a non-zero exit code and no success", status)
+	}
+}
+
+// should reject readiness when a signal ended the substate check, even when
+// its partial output reads "exited".
+func TestCheckReady_SubstateCheckKilledBySignal(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/ping", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{}}`))
+	})
+	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{"pid":123}}`))
+	})
+	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec-status", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(killedStatus))
+	})
+	p, srv := newCachedNodeProvider(mux)
+	defer srv.Close()
+
+	err := p.CheckReady(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "signal 9") {
+		t.Fatalf("CheckReady() = %v, want an error that names signal 9", err)
+	}
+}
