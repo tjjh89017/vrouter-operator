@@ -218,7 +218,7 @@ func (p *scriptedExecProvider) GetExecStatus(_ context.Context, pid int64) (*pro
 }
 
 // should dispatch the same generation again after the daemon was not
-// available, keep the last error in the RouterBusy condition across the
+// available, keep the last error in the ApplyDeferred condition across the
 // next dispatch, and remove it once the apply succeeds.
 func TestPollExecStatus_DaemonUnavailableRetriesAndRecovers(t *testing.T) {
 	cfg := newDaemonTestConfig()
@@ -244,9 +244,9 @@ func TestPollExecStatus_DaemonUnavailableRetriesAndRecovers(t *testing.T) {
 			// Move the first failure an hour back, so that a condition set
 			// anew at the second failure would show a different time.
 			cur := get()
-			meta.FindStatusCondition(cur.Status.Conditions, vrouterv1.ConditionRouterBusy).LastTransitionTime = since
+			meta.FindStatusCondition(cur.Status.Conditions, vrouterv1.ConditionApplyDeferred).LastTransitionTime = since
 			if err := cl.Status().Update(ctx, cur); err != nil {
-				t.Fatalf("age RouterBusy: %v", err)
+				t.Fatalf("age ApplyDeferred: %v", err)
 			}
 		}
 		result, err := r.dispatchOrPoll(ctx, get(), prov, &vrouterv1.VRouterTarget{})
@@ -254,19 +254,19 @@ func TestPollExecStatus_DaemonUnavailableRetriesAndRecovers(t *testing.T) {
 			t.Fatalf("poll %d = %+v, %v; want a requeue and no error", attempt, result, err)
 		}
 		got := get()
-		busy := meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionRouterBusy)
+		busy := meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionApplyDeferred)
 		applied := findAppliedCondition(got.Status.Conditions)
 		if got.Status.Phase != vrouterv1.PhasePending || got.Status.ExecPID != 0 ||
 			busy == nil || busy.Status != metav1.ConditionTrue || busy.Reason != "DaemonUnavailable" ||
 			applied == nil || applied.Reason != "DaemonUnavailable" {
-			t.Fatalf("after failure %d: phase %q, execPID %d, RouterBusy %+v, Applied %+v; want Pending, 0, True and DaemonUnavailable",
+			t.Fatalf("after failure %d: phase %q, execPID %d, ApplyDeferred %+v, Applied %+v; want Pending, 0, True and DaemonUnavailable",
 				attempt, got.Status.Phase, got.Status.ExecPID, busy, applied)
 		}
 		if !strings.Contains(got.Status.Message, "connection refused") || !strings.Contains(busy.Message, "connection refused") {
-			t.Errorf("after failure %d: message %q, RouterBusy message %q; want the daemon's error", attempt, got.Status.Message, busy.Message)
+			t.Errorf("after failure %d: message %q, ApplyDeferred message %q; want the daemon's error", attempt, got.Status.Message, busy.Message)
 		}
 		if attempt == 2 && !busy.LastTransitionTime.Equal(&since) {
-			t.Errorf("RouterBusy lastTransitionTime moved from %v to %v; want the time of the first failure", since, busy.LastTransitionTime)
+			t.Errorf("ApplyDeferred lastTransitionTime moved from %v to %v; want the time of the first failure", since, busy.LastTransitionTime)
 		}
 	}
 
@@ -274,17 +274,17 @@ func TestPollExecStatus_DaemonUnavailableRetriesAndRecovers(t *testing.T) {
 	if _, err := r.dispatchOrPoll(ctx, get(), prov, &vrouterv1.VRouterTarget{}); err != nil {
 		t.Fatalf("dispatch 3: %v", err)
 	}
-	if busy := meta.FindStatusCondition(get().Status.Conditions, vrouterv1.ConditionRouterBusy); busy == nil ||
+	if busy := meta.FindStatusCondition(get().Status.Conditions, vrouterv1.ConditionApplyDeferred); busy == nil ||
 		!strings.Contains(busy.Message, "connection refused") {
-		t.Errorf("RouterBusy while dispatch 3 runs = %+v, want the last error kept", busy)
+		t.Errorf("ApplyDeferred while dispatch 3 runs = %+v, want the last error kept", busy)
 	}
 	if _, err := r.dispatchOrPoll(ctx, get(), prov, &vrouterv1.VRouterTarget{}); err != nil {
 		t.Fatalf("poll 3: %v", err)
 	}
 	got := get()
 	if got.Status.Phase != vrouterv1.PhaseApplied || prov.dispatches != 3 ||
-		meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionRouterBusy) != nil {
-		t.Fatalf("final: phase %q, %d dispatches, conditions %+v; want Applied, 3, no RouterBusy",
+		meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionApplyDeferred) != nil {
+		t.Fatalf("final: phase %q, %d dispatches, conditions %+v; want Applied, 3, no ApplyDeferred",
 			got.Status.Phase, prov.dispatches, got.Status.Conditions)
 	}
 }
@@ -358,9 +358,9 @@ func TestPollExecStatus_UnconfirmedEndsFailedAfterThreeDispatches(t *testing.T) 
 	for n := 1; n <= 2; n++ {
 		dispatchAndPoll(t, r, cl, prov, target)
 		got := getC1(t, cl)
-		busy := meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionRouterBusy)
+		busy := meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionApplyDeferred)
 		if got.Status.Phase != vrouterv1.PhasePending || busy == nil || busy.Reason != "ApplyUnconfirmed" {
-			t.Fatalf("after unconfirmed dispatch %d: phase %q, RouterBusy %+v; want Pending, ApplyUnconfirmed", n, got.Status.Phase, busy)
+			t.Fatalf("after unconfirmed dispatch %d: phase %q, ApplyDeferred %+v; want Pending, ApplyUnconfirmed", n, got.Status.Phase, busy)
 		}
 	}
 	dispatchAndPoll(t, r, cl, prov, target)
@@ -371,8 +371,8 @@ func TestPollExecStatus_UnconfirmedEndsFailedAfterThreeDispatches(t *testing.T) 
 		t.Fatalf("after 3 dispatches: phase %q, Applied %+v, message %q; want Failed, ApplyUnconfirmed, may have applied",
 			got.Status.Phase, cond, got.Status.Message)
 	}
-	if meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionRouterBusy) != nil {
-		t.Errorf("RouterBusy kept on a Failed config")
+	if meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionApplyDeferred) != nil {
+		t.Errorf("ApplyDeferred kept on a Failed config")
 	}
 	if n := r.unconfirmed.len(); n != 0 {
 		t.Errorf("unconfirmed records = %d after Failed, want 0", n)

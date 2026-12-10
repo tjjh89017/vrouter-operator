@@ -160,7 +160,7 @@ var _ = Describe("KubeVirt provider data path", Ordered, Label("kubevirt-e2e"), 
 	// Runs first and deletes its own VRouterConfig at the end, so each later
 	// spec finds the target without a config.
 	It("dispatches an apply again while the router is busy and applies it once the guest lock is free", func() {
-		checkApplyRetriedWhileRouterBusy(busyRouterGuest{
+		checkApplyRetriedWhileGuestLocked(busyRouterGuest{
 			ns: kvNamespace, target: targetName, vmName: vmName, launcher: launcherPod, domain: qgaDomain,
 		})
 	})
