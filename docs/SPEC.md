@@ -287,7 +287,8 @@ spec:
   syncInterval: 60s                  # how often to poll /cluster/resources
   checkGuestUptime: true             # enable guest-agent uptime check for soft-reboot detection (default: true)
 status:
-  lastSyncTime: "2026-01-01T00:00:00Z"
+  lastSyncTime: "2026-01-01T00:00:00Z"     # last successful poll
+  lastAttemptTime: "2026-01-01T00:00:00Z"  # start of the last poll, successful or not
   conditions: []
 ```
 
@@ -535,12 +536,9 @@ else:
 
 **reconcileDelete (onDelete)**:
 
-VRouterConfigs are owned by the binding via ownerRef, so K8s GC handles cascade deletion automatically. The controller simply removes the finalizer to unblock deletion:
+VRouterConfigs are owned by the binding via ownerRef, so K8s GC handles cascade deletion automatically. The controller simply removes the finalizer to unblock deletion (an `Update` of the binding, write `remove finalizer`).
 
-```go
-controllerutil.RemoveFinalizer(binding, FinalizerName)
-return ctrl.Result{}, r.Update(ctx, binding)
-```
+**Writes of the binding.** The reconcile reads the binding from the informer cache. Every write of the binding is an `Update` that carries the `resourceVersion` of that copy: the finalizer (`add finalizer`, `remove finalizer`), the frontier stamp (`stamp rollout frontier`) and the `Ready` condition (write `set Ready <status> <reason>`). A write decided from a copy that is stale, or that changed since it was read (another status write, a spec change), is rejected with a conflict. The controller logs one info line (kind, object, write) and returns the conflict, so the manager queues the binding again, and the next reconcile decides again from a newer copy. None of these writes is a fact that would be lost: each one is decided again from the cache on the next reconcile, so none is retried on a newer copy. The `Ready` condition is written only when it differs from the condition in the copy: a poll of a halted rollout, or of a rollout that waits for every config to be `Applied`, makes no write when nothing changed. A copy that is stale can hide a change; the update event of the binding that brings the newer copy queues the binding again.
 
 #### Rollout modes (spec.rollout)
 
@@ -571,6 +569,8 @@ status:
 4. If the walk reaches the end with no mismatch and the frontier's wait has elapsed, the rollout is finished for this render: `status.rollout` is left in place (a stale frontier is harmless — its wait has already elapsed) rather than cleared.
 
 **Write-ahead stamping** is what makes the walk resumable and crash-safe: the stamp and the config write are two separate API calls (one status update, one spec write) that cannot be made atomic, so the stamp always goes out first. If the process crashes between them, the config spec is still mismatched on the next reconcile, so the walk re-detects the same first mismatch, re-stamps (refreshing the interval's start time), and retries — there is never a state where a config was updated but unrecorded, and the guaranteed gap between writes never shrinks.
+
+**A stale frontier cannot advance the walk.** The walk decides from the binding in the informer cache. Right after a stamp and a config write, the cache can already show the written config but still the binding from before the stamp, with the old frontier (or none). From that copy the walk would pass the written config and write the next target in the same interval. The stamp is an `Update` with the `resourceVersion` of that copy, so it is rejected with a conflict, and the walk returns before it writes any config. The next reconcile reads a newer copy with the current frontier and waits for it. No uncached read is needed: the `resourceVersion` check also covers a stamp that another reconcile writes between the read and the write. The rule "at most one config written per wait" therefore holds on stale reads too; a config can only be written right after a stamp that the API server accepted for the current frontier.
 
 **Universal write gate**: the same wait that gates advancing past the frontier also gates the **first write of every render**, not just the walk's own in-progress advance — a re-render arriving mid-rollout must not let its first write overlap with the still-in-flight previous frontier's commit (exactly the invariant rollout exists to enforce), and in FixedInterval mode skipping the gate could undershoot `waitInterval` between two consecutive writes. Concretely, before writing any first-mismatch target that is **not** the current frontier, the same wait computed for the frontier is applied. Two special cases:
    - **First mismatch IS the frontier itself** (the render changed while that target was still being waited on) → written immediately, no wait — single-router commits are already serialized by the VRouterConfig controller's `execPID` handling (§7.2).
@@ -899,19 +899,30 @@ kubectl wait --for=condition=Applied vrouterconfig/myconfig --timeout=60s
 | Item | Description |
 |------|-------------|
 | Watch | ProxmoxCluster (primary), VRouterTarget (informer for mapping) |
-| Output | Updates `VRouterTarget.status.proxmoxNode` and `VRouterTarget.status.lastRebootTime` |
-| Requeue | `RequeueAfter(spec.syncInterval)` on success |
+| Output | Updates `VRouterTarget.status.proxmoxNode` and `VRouterTarget.status.lastRebootTime`; `VRouterTarget.status.vmRunning=false` when Proxmox is unreachable |
+| Requeue | `RequeueAfter(spec.syncInterval)` after a poll, successful or not; `RequeueAfter(remaining)` before the interval has passed |
 
 **Reconcile flow (onChange):**
 
 ```
-1. Check if syncInterval has elapsed since lastSyncTime; if not, requeue(remaining)
+1. Check if syncInterval has elapsed since the later of lastSyncTime and
+   lastAttemptTime; if not, requeue(remaining). A time more than one
+   interval in the future (a clock set back) does not hold the poll back.
 
 2. Read credentials from Secret (api-token-id + api-token-secret)
+   → missing: set Synced=False (only when the condition changes), return
+     the error; no poll
    Select the shared HTTP client for insecureSkipTLSVerify (see §2.4)
+
+2b. Record the attempt: status.lastAttemptTime = now, written before the
+   poll (write "record sync attempt"). A conflict ends the reconcile with
+   no poll.
 
 3. GET /api2/json/cluster/resources?type=vm  (tries endpoints in order)
    → Build map: vmid → {node, uptime}
+   → failure: Synced=False, reason=FetchFailed (write "record failed
+     sync"), then vmRunning=false on every running target of the cluster
+     (write "mark VM stopped after a failed sync"); requeue(syncInterval)
 
 4. List all VRouterTargets referencing this ProxmoxCluster (clusterRef.name == cluster.Name)
    For each target:
@@ -927,11 +938,24 @@ kubectl wait --for=condition=Applied vrouterconfig/myconfig --timeout=60s
           lastRebootTime using the same rule as 4b (using the time the guest
           uptime value was actually read back, not the time the sync started,
           since the QGA poll can itself take up to the full 10s timeout)
-     d. Patch VRouterTarget.status
+     d. If the status changes: write VRouterTarget.status
+        (write "record Proxmox node and reboot time")
 
 5. Set status.lastSyncTime = now, update Synced condition
-   Return RequeueAfter(syncInterval)
+   (write "record sync result")
+   Return RequeueAfter(syncInterval); after any failed write, return the
+   errors instead (the next reconcile waits in step 1)
 ```
+
+**One poll per sync interval.** Every status write of a sync queues the cluster again at once: the cluster writes through the `For` watch, the target writes through the VRouterTarget watch. These reconciles must not poll Proxmox again. Step 1 checks a time in the status, not the requeue: `lastAttemptTime` is written in step 2b, before the poll, so every later write of the sync, on the cluster or on a target, comes after it, and the reconcile it queues finds the attempt and waits. A failed poll counts as an attempt, so an unreachable Proxmox is polled once per `syncInterval`, even when the error text differs on every call (each `Synced=False` write with a new message is a real change and queues a reconcile). `lastSyncTime` keeps its meaning, the last successful poll; a new field was needed because no existing field records a failed attempt (`lastTransitionTime` of `Synced` changes only when the status flips). The step 2b write carries the `resourceVersion` of the cluster copy read in this reconcile, so a reconcile that read a copy from before the last attempt (a lagging cache) gets a conflict there and does not poll. A spec change (for example a fixed endpoint) also waits for the rest of the interval.
+
+**Writes and conflicts.** Every write is an `Update` that carries the `resourceVersion` of the copy read in this reconcile (finalizer: `add finalizer`, `remove finalizer`). A conflict logs one info line (kind, object, write). The VRouterTarget status has two writers: this controller and the VRouterTarget controller (`vmRunning`, §7.6). A merge patch would write a value decided from an old copy over a newer one; with `Update`, each writer that decided from an old copy gets a conflict, and neither loses the field of the other. Per write:
+
+- `record sync attempt`, `set Synced False <reason>` (credentials): decided again on the next reconcile; a conflict is returned, no poll is made.
+- `record Proxmox node and reboot time`, `record sync result`, `record failed sync`: facts. The next poll is a full interval away, and a reboot is seen only while the uptime is low (at most 1.5 × `syncInterval`): a late or failed next sync loses it, and the VRouterConfig controller then does not apply the configuration again after the reboot. On a conflict these are written again on a newer copy, with the same budget as the fact records of the VRouterConfig controller (about one second, §7.2). The target result is written only while the newer copy is still the same VMID of this cluster; the reboot time goes through the same tolerance rule as 4b on the newer copy, so a reboot the copy already holds is not moved. The cluster result is written only while the newer copy shows the same `lastAttemptTime`.
+- `mark VM stopped after a failed sync`: not a fact to keep. The newer copy can hold a newer `vmRunning` from the VRouterTarget controller, which asks the VM itself; the write is dropped, and the next sync decides again.
+
+A conflict on one target does not stop the other targets; the errors are returned together after the last target and the cluster result are written, and the requeued reconcile waits in step 1.
 
 **Purpose of `proxmoxNode` and `lastRebootTime`:**
 - `proxmoxNode`: The provider factory reads this to build the Proxmox provider with the correct node name, since Proxmox QGA commands are node-scoped. Step 4a clears it to `""` (rather than leaving the previous value) when the VMID is absent from `/cluster/resources` — e.g. the VM was destroyed. Leaving a stale node cached here would otherwise let the provider factory's cached-node fallback target the wrong host if the same VMID is later reused on a different node. When `proxmoxNode` is `""`, the Proxmox provider falls back to a live `/cluster/resources` lookup on the next operation; if that lookup still cannot find the VMID (VM genuinely gone, not just moved), `IsVMRunning` reports "not running" rather than surfacing an error, so VRouterTargetController and VRouterConfigController take the same clean stopped path as an ordinary 404 from `/status/current` instead of looping on a reconcile error.
@@ -1050,7 +1074,7 @@ Other bounds apply to every provider: one VRouterConfig object must fit in the e
 
 | Item | Description |
 |------|-------------|
-| Watch | VRouterTarget (primary); VirtualMachineInstance (local KubeVirt only, mapped by name+namespace; registered only when the local cluster serves the kind at startup, see "Clusters without KubeVirt" below); Secret metadata (mapped to the targets whose `kubevirt.kubeconfig.secretRef` names it) |
+| Watch | VRouterTarget (primary; only a create or a `metadata.generation` change, so a status write, of this controller or of the ProxmoxCluster controller, does not start an extra poll); VirtualMachineInstance (local KubeVirt only, mapped by name+namespace; registered only when the local cluster serves the kind at startup, see "Clusters without KubeVirt" below); Secret metadata (mapped to the targets whose `kubevirt.kubeconfig.secretRef` names it) |
 | Output | Updates `VRouterTarget.status.vmRunning`; for a running VM in a remote KubeVirt cluster also `status.bootID` and `status.lastRebootTime` |
 | Requeue | `RequeueAfter(60s)` on every path (poll interval), regardless of outcome |
 | Finalizer | None — this controller only reports status on an object other controllers reference; it does not own external resources to clean up |
@@ -1086,10 +1110,18 @@ Other bounds apply to every provider: one VRouterConfig object must fit in the e
      status.lastRebootTime = max(bootTime, previous lastRebootTime + 1s),
      both in whole seconds
 
-6. if step 4 or 5 changed the status: one patch (client.MergeFrom on a deep
-   copy)
+6. if step 4 or 5 changed the status: one Update of the status that
+   carries the resourceVersion of the cached copy (write "record VM state
+   and boot ID"). A conflict logs one info line and is returned; the
+   manager runs the poll again at once on a newer copy. The write is not
+   retried on a newer copy: the next poll observes every value again (the
+   guest keeps its boot ID for the whole boot, and the stored ID stays
+   the old one), and takes the same decision. For the first boot ID the
+   earliest dispatch is read again; it can only have moved past bootTime
+   if a config dispatched in the current boot meanwhile, and that apply
+   already covers the boot, so no re-apply is lost or doubled
      — VRouterConfigController watches VRouterTarget via configsForTarget,
-       so this status patch alone re-triggers reconciles of every
+       so this status write alone re-triggers reconciles of every
        VRouterConfig referencing this target; no explicit enqueue needed
 
 7. return requeue(60s)
@@ -1108,7 +1140,7 @@ Other bounds apply to every provider: one VRouterConfig object must fit in the e
 - Not covered: a guest without `/bin/cat` or the boot ID file fails every read, so detection stays off for it (the guest images in use are Linux and have both).
 - Cost: one guest call per poll of a running remote VM, which is two pod execs (`guest-exec`, `guest-exec-status`; more if `cat` has not exited at the first status call) and one virt-launcher pod List, next to the VMI Get of `IsVMRunning`. Before this change a poll made the VMI Get only. A first ID also lists the VRouterConfigs of the namespace from the informer cache.
 - Scale (an estimate, not a measurement): a poll of a running remote target took one VMI Get before and now takes a VMI Get, a Pod List and two pod execs, about 0.3 to 1 second. A guest agent that does not answer costs up to 10 seconds (`bootIDReadTimeout`). VRouterTargetController has a single worker for every target, local, remote and Proxmox. With about 60 to 120 running remote targets, or about 6 guests that do not answer, one round of polls takes longer than 60 seconds. The poll period of every target then grows to the length of the round. Restart detection of remote targets is late by that time, and `vmRunning` of local and Proxmox targets is updated late. The queue does not grow, because it holds each target once. No code bound exists for this.
-- CRDs: an operator of this version with an older VRouterTarget CRD loses `status.bootID` on every write, because the API server prunes the unknown field. `lastRebootTime` is in the older CRD and stays. Every poll is then a first observation and runs the first-ID rule: detection falls back to comparing the earliest dispatch stamp of the target's configs with the boot time computed on that poll. A restart after a dispatch still sets `lastRebootTime` and forces one apply. This is less exact than the boot ID: the computed boot time moves later when the VM is paused for a long time (the guest uptime does not count the pause), when the leader moves to a node whose clock is ahead, or when a read is slow. A move past a dispatch stamp causes one extra apply, which is a full load of the same configuration. The "guest boot ID recorded" line is logged at debug level only. A poll that changes no stored field sends a patch that changes nothing, so it causes no watch event. Upgrade the CRDs with the operator.
+- CRDs: an operator of this version with an older VRouterTarget CRD loses `status.bootID` on every write, because the API server prunes the unknown field. `lastRebootTime` is in the older CRD and stays. Every poll is then a first observation and runs the first-ID rule: detection falls back to comparing the earliest dispatch stamp of the target's configs with the boot time computed on that poll. A restart after a dispatch still sets `lastRebootTime` and forces one apply. This is less exact than the boot ID: the computed boot time moves later when the VM is paused for a long time (the guest uptime does not count the pause), when the leader moves to a node whose clock is ahead, or when a read is slow. A move past a dispatch stamp causes one extra apply, which is a full load of the same configuration. The "guest boot ID recorded" line is logged at debug level only. A poll that changes no stored field sends a status update that changes nothing, so it causes no watch event. Upgrade the CRDs with the operator.
 - Local KubeVirt targets make no boot ID read: the VMI watch re-runs the config reconcile when the VMI changes, and step 3 of §7.2 re-applies an `Applied` config after its router was not ready.
 
 **Error handling and staleness**: a persistent `IsVMRunning` error (as distinct from a clean "not found") leaves `status.vmRunning` at its last observed value with no signal that the value may now be stale — there is no `lastProbeTime`/`Unknown` state today. `status.vmRunning` is display-only (a printer column, §9.2); no controller gates behavior on it, so this is a documented gap rather than a live bug. See the "VRouterTarget Health Probe" item in `docs/TODO.md` for the proposed fix and why it has not been implemented yet.
@@ -1588,8 +1620,12 @@ type ProxmoxClusterSpec struct {
 }
 
 type ProxmoxClusterStatus struct {
+    // Last successful poll.
     // +optional
     LastSyncTime *metav1.Time `json:"lastSyncTime,omitempty"`
+    // Start of the last poll, successful or not; gates the next poll (§7.3).
+    // +optional
+    LastAttemptTime *metav1.Time `json:"lastAttemptTime,omitempty"`
     // +optional
     Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
