@@ -24,6 +24,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -53,13 +54,6 @@ type VRouterConfigReconciler struct {
 	// SkipVMIWatch turns off the local VirtualMachineInstance watch. Set it
 	// when the local cluster does not serve the KubeVirt VMI kind.
 	SkipVMIWatch bool
-	// APIReader reads the VRouterConfig from the API server instead of the
-	// informer cache. A reconcile that runs right after the one that
-	// dispatched a script can get a cached copy without that dispatch's
-	// status patch, and would then run the script again. Nil means the
-	// cached Client, which is only safe when nothing reconciles in between,
-	// as in unit tests.
-	APIReader client.Reader
 }
 
 // +kubebuilder:rbac:groups=vrouter.kojuro.date,resources=vrouterconfigs,verbs=get;list;watch;create;update;patch;delete
@@ -80,16 +74,66 @@ const requeueAfter = 3 * time.Second
 const execApplyTimeout = 5 * time.Minute
 
 func (r *VRouterConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	// Every decision below (dispatch, poll, timeout, reboot re-apply) depends
-	// on the status that the previous reconcile of this object patched. The
-	// work queue starts this reconcile only after that patch returned, so an
-	// API read sees it; the cache may not yet.
-	reader := client.Reader(r.Client)
-	if r.APIReader != nil {
-		reader = r.APIReader
+	result, err := r.reconcile(ctx, req)
+	return result, logConflict(ctx, req, err)
+}
+
+// writeConflict is a write of this controller that the API server rejected
+// because the resourceVersion of the copy it was decided from is no longer
+// current.
+type writeConflict struct {
+	write      string
+	generation int64
+	err        error
+}
+
+func (e *writeConflict) Error() string { return e.write + ": " + e.err.Error() }
+func (e *writeConflict) Unwrap() error { return e.err }
+
+// updateStatus writes the status of cfg with Update. The resourceVersion of
+// cfg makes the API server reject the write when cfg was stale or the
+// object changed since it was read. write names the write for the log.
+func (r *VRouterConfigReconciler) updateStatus(ctx context.Context, cfg *vrouterv1.VRouterConfig, write string) error {
+	return asWriteConflict(r.Status().Update(ctx, cfg), cfg, write)
+}
+
+// updateObject writes the metadata and spec of cfg with Update, under the
+// same resourceVersion check as updateStatus.
+func (r *VRouterConfigReconciler) updateObject(ctx context.Context, cfg *vrouterv1.VRouterConfig, write string) error {
+	return asWriteConflict(r.Update(ctx, cfg), cfg, write)
+}
+
+func asWriteConflict(err error, cfg *vrouterv1.VRouterConfig, write string) error {
+	if !apierrors.IsConflict(err) {
+		return err
 	}
+	return &writeConflict{write: write, generation: cfg.Generation, err: err}
+}
+
+// logConflict logs a write conflict and returns it to the manager, which
+// queues the object again with its rate limiter. Every write is an Update
+// with the resourceVersion of the copy read in this reconcile, so a
+// conflict means that copy was stale or the object changed since: the
+// write is dropped, and the next reconcile decides again from a newer copy.
+func logConflict(ctx context.Context, req ctrl.Request, err error) error {
+	var conflict *writeConflict
+	if !errors.As(err, &conflict) {
+		return err
+	}
+	logf.FromContext(ctx).Info("write rejected because the VRouterConfig changed since it was read; reconcile queued again",
+		"kind", "VRouterConfig", "object", req.NamespacedName.String(),
+		"write", conflict.write, "generation", conflict.generation)
+	return fmt.Errorf("VRouterConfig %s changed since it was read: %w", req.NamespacedName, err)
+}
+
+func (r *VRouterConfigReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	// The cached copy can lag behind the status write of the previous
+	// reconcile. Every write is an Update that carries the resourceVersion
+	// of this copy, so a write decided from a stale copy is rejected, and
+	// the guest lock of the apply script keeps a second dispatch from
+	// running while the first one runs.
 	var cfg vrouterv1.VRouterConfig
-	if err := reader.Get(ctx, req.NamespacedName, &cfg); err != nil {
+	if err := r.Get(ctx, req.NamespacedName, &cfg); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
@@ -100,7 +144,7 @@ func (r *VRouterConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Ensure finalizer is present (only for non-deleting objects).
 	if !controllerutil.ContainsFinalizer(&cfg, vrouterv1.FinalizerName) {
 		controllerutil.AddFinalizer(&cfg, vrouterv1.FinalizerName)
-		if err := r.Update(ctx, &cfg); err != nil {
+		if err := r.updateObject(ctx, &cfg, "add finalizer"); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{RequeueAfter: time.Millisecond}, nil
@@ -181,9 +225,8 @@ func (r *VRouterConfigReconciler) stampExecStartedTimeIfMissing(ctx context.Cont
 		return nil
 	}
 	now := metav1.Now()
-	patch := client.MergeFrom(cfg.DeepCopy())
 	cfg.Status.ExecStartedTime = &now
-	return r.Status().Patch(ctx, cfg, patch)
+	return r.updateStatus(ctx, cfg, "stamp exec start time")
 }
 
 // dispatchOrPoll implements steps 2-3 of onChange: if a script is already
@@ -283,7 +326,6 @@ func (r *VRouterConfigReconciler) handleRouterNotReady(ctx context.Context, cfg 
 	log.Info("router not ready, will retry", "reason", checkReadyErr.Error())
 
 	if cfg.Status.Phase == vrouterv1.PhaseApplied {
-		patch := client.MergeFrom(cfg.DeepCopy())
 		cfg.Status.Phase = vrouterv1.PhasePending
 		meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
 			Type:   vrouterv1.ConditionApplied,
@@ -293,7 +335,7 @@ func (r *VRouterConfigReconciler) handleRouterNotReady(ctx context.Context, cfg 
 				checkReadyErr.Error())),
 			ObservedGeneration: cfg.Status.ObservedGeneration,
 		})
-		if err := r.Status().Patch(ctx, cfg, patch); err != nil {
+		if err := r.updateStatus(ctx, cfg, "mark Pending after router not ready"); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -302,7 +344,7 @@ func (r *VRouterConfigReconciler) handleRouterNotReady(ctx context.Context, cfg 
 
 func (r *VRouterConfigReconciler) onDelete(ctx context.Context, _ ctrl.Request, cfg *vrouterv1.VRouterConfig) (ctrl.Result, error) {
 	controllerutil.RemoveFinalizer(cfg, vrouterv1.FinalizerName)
-	return ctrl.Result{}, r.Update(ctx, cfg)
+	return ctrl.Result{}, r.updateObject(ctx, cfg, "remove finalizer")
 }
 
 // failApplyTimeout transitions cfg to Failed with reason ApplyTimeout,
@@ -314,7 +356,6 @@ func (r *VRouterConfigReconciler) onDelete(ctx context.Context, _ ctrl.Request, 
 // has been unreachable past execApplyTimeout while an exec was in flight) so
 // both timeout triggers converge on identical status/condition semantics.
 func (r *VRouterConfigReconciler) failApplyTimeout(ctx context.Context, cfg *vrouterv1.VRouterConfig, msg string) (ctrl.Result, error) {
-	patch := client.MergeFrom(cfg.DeepCopy())
 	cfg.Status.ExecPID = 0
 	cfg.Status.ExecStartedTime = nil
 	cfg.Status.Phase = vrouterv1.PhaseFailed
@@ -326,7 +367,7 @@ func (r *VRouterConfigReconciler) failApplyTimeout(ctx context.Context, cfg *vro
 		Message:            cfg.Status.Message,
 		ObservedGeneration: cfg.Status.ObservedGeneration,
 	})
-	return ctrl.Result{}, r.Status().Patch(ctx, cfg, patch)
+	return ctrl.Result{}, r.updateStatus(ctx, cfg, "mark Failed on apply timeout")
 }
 
 // pollExecStatus checks the running script and updates status accordingly.
@@ -341,13 +382,15 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 		// the same handle will never succeed, so give up on it and reset to
 		// Pending: the next reconcile's generation check in onChange will
 		// re-dispatch a fresh ExecScript call instead of looping forever.
+		// A cached copy with a stale execPID also lands here: an earlier
+		// reconcile read the result of that pid, and the provider released
+		// it. The Update of that stale copy is rejected with a conflict.
 		log.Info("exec result lost, resetting to re-dispatch", "pid", cfg.Status.ExecPID, "reason", err.Error())
-		patch := client.MergeFrom(cfg.DeepCopy())
 		cfg.Status.ExecPID = 0
 		cfg.Status.ExecStartedTime = nil
 		cfg.Status.Phase = vrouterv1.PhasePending
 		cfg.Status.Message = "previous apply result was lost; re-applying"
-		if patchErr := r.Status().Patch(ctx, cfg, patch); patchErr != nil {
+		if patchErr := r.updateStatus(ctx, cfg, "reset to Pending after a lost result"); patchErr != nil {
 			return ctrl.Result{}, patchErr
 		}
 		return ctrl.Result{RequeueAfter: requeueAfter}, nil
@@ -387,16 +430,20 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 			return ctrl.Result{}, fmt.Errorf("get exec status: %w", err)
 		}
 
-		patch := client.MergeFrom(cfg.DeepCopy())
-		cfg.Status.Phase = vrouterv1.PhaseApplying
-		if err := r.Status().Patch(ctx, cfg, patch); err != nil {
-			return ctrl.Result{}, err
+		if cfg.Status.Phase != vrouterv1.PhaseApplying {
+			cfg.Status.Phase = vrouterv1.PhaseApplying
+			if err := r.updateStatus(ctx, cfg, "mark Applying"); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 
+	if status.IsApplyBusy() {
+		return r.resetApplyBusy(ctx, cfg)
+	}
+
 	// Script exited — update status.
-	patch := client.MergeFrom(cfg.DeepCopy())
 	cfg.Status.ExecPID = 0
 	cfg.Status.ExecStartedTime = nil
 	// Stamp the condition with status.ObservedGeneration -- the generation
@@ -444,7 +491,35 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 		})
 		log.Info("config apply failed", "exitCode", status.ExitCode, "signal", status.Signal, "marker", marker, "stderr", status.Stderr)
 	}
-	return ctrl.Result{}, r.Status().Patch(ctx, cfg, patch)
+	return ctrl.Result{}, r.updateStatus(ctx, cfg, "record exec result")
+}
+
+// reasonApplyBusy is the Applied=False reason while another apply run holds
+// the guest lock of the apply script on the router.
+const reasonApplyBusy = "ApplyBusy"
+
+// resetApplyBusy handles a dispatch whose script found another apply run on
+// the router and exited before it loaded anything. That is not a failed
+// configuration: back to Pending, so the generation check dispatches again
+// after a short requeue.
+func (r *VRouterConfigReconciler) resetApplyBusy(ctx context.Context, cfg *vrouterv1.VRouterConfig) (ctrl.Result, error) {
+	logf.FromContext(ctx).Info("another apply run holds the router, dispatching again later", "pid", cfg.Status.ExecPID)
+	cfg.Status.ExecPID = 0
+	cfg.Status.ExecStartedTime = nil
+	cfg.Status.Phase = vrouterv1.PhasePending
+	cfg.Status.Message = fmt.Sprintf("another apply run is in progress on the router; generation %d is dispatched again",
+		cfg.Status.ObservedGeneration)
+	meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
+		Type:               vrouterv1.ConditionApplied,
+		Status:             metav1.ConditionFalse,
+		Reason:             reasonApplyBusy,
+		Message:            cfg.Status.Message,
+		ObservedGeneration: cfg.Status.ObservedGeneration,
+	})
+	if err := r.updateStatus(ctx, cfg, "mark Pending after a busy router"); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
 // statusMessage bounds a status.message or condition message, which can carry
@@ -471,8 +546,13 @@ func (r *VRouterConfigReconciler) applyConfig(ctx context.Context, cfg *vrouterv
 	}
 	log.Info("script dispatched", "pid", pid)
 
+	// When this copy was stale, the API already holds the pid of an earlier
+	// dispatch, and this script exited on the guest lock or loaded the same
+	// configuration again; the rejected record keeps the earlier pid. When
+	// another writer changed the object while ExecScript ran, the pid is
+	// lost: the next reconcile dispatches again, and the guest lock keeps
+	// that run from overlapping this one.
 	now := metav1.Now()
-	patch := client.MergeFrom(cfg.DeepCopy())
 	cfg.Status.ExecPID = pid
 	cfg.Status.ExecStartedTime = &now
 	cfg.Status.ObservedGeneration = cfg.Generation
@@ -491,7 +571,7 @@ func (r *VRouterConfigReconciler) applyConfig(ctx context.Context, cfg *vrouterv
 		Message:            cfg.Status.Message,
 		ObservedGeneration: cfg.Status.ObservedGeneration,
 	})
-	if err := r.Status().Patch(ctx, cfg, patch); err != nil {
+	if err := r.updateStatus(ctx, cfg, "record dispatch"); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
@@ -508,7 +588,6 @@ const reasonConfigTooLarge = "ConfigTooLarge"
 func (r *VRouterConfigReconciler) failConfigTooLarge(ctx context.Context, cfg *vrouterv1.VRouterConfig,
 	targetRebootTime *metav1.Time, tooLarge error) (ctrl.Result, error) {
 	logf.FromContext(ctx).Info("apply script too large, marking failed", "reason", tooLarge.Error())
-	patch := client.MergeFrom(cfg.DeepCopy())
 	cfg.Status.ExecPID = 0
 	cfg.Status.ExecStartedTime = nil
 	cfg.Status.ObservedGeneration = cfg.Generation
@@ -522,7 +601,7 @@ func (r *VRouterConfigReconciler) failConfigTooLarge(ctx context.Context, cfg *v
 		Message:            cfg.Status.Message,
 		ObservedGeneration: cfg.Generation,
 	})
-	return ctrl.Result{}, r.Status().Patch(ctx, cfg, patch)
+	return ctrl.Result{}, r.updateStatus(ctx, cfg, "mark Failed on a too large script")
 }
 
 // vmiToVRouterConfigs maps a VirtualMachineInstance change event to VRouterConfig reconcile requests.

@@ -22,11 +22,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -35,15 +37,20 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
+	providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
 )
 
 // scriptCountingProxmox is a Proxmox API for one VM on node "pve1". Every
-// guest command exits at once with code 0 and output "exited"; it counts the
-// apply script runs.
+// guest command exits with code 0 and output "exited"; it counts the apply
+// script runs that load the configuration. It models the guest lock of the
+// apply script: a script run holds the lock until its exit status is read,
+// and a script that starts meanwhile exits at once with the busy exit code.
 type scriptCountingProxmox struct {
 	mu         sync.Mutex
 	nextPID    int64
 	scriptRuns int
+	lockHolder int64
+	busyPIDs   map[int64]bool
 }
 
 func (f *scriptCountingProxmox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -61,14 +68,32 @@ func (f *scriptCountingProxmox) ServeHTTP(w http.ResponseWriter, r *http.Request
 		f.mu.Lock()
 		f.nextPID++
 		if len(body.Command) > 0 && body.Command[0] == "/bin/vbash" {
-			f.scriptRuns++
+			if f.lockHolder != 0 {
+				if f.busyPIDs == nil {
+					f.busyPIDs = map[int64]bool{}
+				}
+				f.busyPIDs[f.nextPID] = true
+			} else {
+				f.lockHolder = f.nextPID
+				f.scriptRuns++
+			}
 		}
 		data = map[string]int64{"pid": f.nextPID}
 		f.mu.Unlock()
 	case strings.HasSuffix(r.URL.Path, "/agent/exec-status"):
+		pid, _ := strconv.ParseInt(r.URL.Query().Get("pid"), 10, 64)
+		f.mu.Lock()
+		busy := f.busyPIDs[pid]
+		if pid == f.lockHolder {
+			f.lockHolder = 0
+		}
+		f.mu.Unlock()
 		data = map[string]any{
 			"exited": 1, "exitcode": 0,
 			"out-data": base64.StdEncoding.EncodeToString([]byte("exited\n")),
+		}
+		if busy {
+			data = map[string]any{"exited": 1, "exitcode": providertypes.ApplyBusyExitCode}
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -108,12 +133,21 @@ func (c *laggingCache) Get(ctx context.Context, key client.ObjectKey, obj client
 	return nil
 }
 
+// catchUp delivers the pending watch events: the next Get reads the API.
+func (c *laggingCache) catchUp() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.frozen = nil
+}
+
 // A watch event that arrives while ExecScript runs queues the config again,
 // and the work queue runs it right after the dispatching reconcile returns.
-// The informer cache may not have the status patch of that dispatch yet. The
-// next reconcile must still see the dispatch and poll it, not run the script
-// a second time.
-func TestReconcile_StaleCachedStatusDoesNotDispatchTwice(t *testing.T) {
+// The informer cache may not have the status write of that dispatch yet, so
+// that reconcile dispatches again. The second script exits on the guest lock
+// without loading anything, its record is rejected because the cached copy
+// is stale, and the status keeps the first pid. The config never shows
+// Failed and ends Applied after one load.
+func TestReconcile_StaleCachedStatusKeepsFirstPIDAndEndsApplied(t *testing.T) {
 	pve := &scriptCountingProxmox{}
 	srv := httptest.NewServer(pve)
 	t.Cleanup(srv.Close)
@@ -162,24 +196,48 @@ func TestReconcile_StaleCachedStatusDoesNotDispatchTwice(t *testing.T) {
 			},
 		).Build()
 
-	r := &VRouterConfigReconciler{Client: &laggingCache{Client: api}, Scheme: scheme, APIReader: api}
+	cache := &laggingCache{Client: api}
+	r := &VRouterConfigReconciler{Client: cache, Scheme: scheme}
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cfg)}
-
-	for i := range 2 {
-		if _, err := r.Reconcile(t.Context(), req); err != nil {
-			t.Fatalf("reconcile %d: %v", i+1, err)
+	status := func() vrouterv1.VRouterConfigStatus {
+		t.Helper()
+		var got vrouterv1.VRouterConfig
+		if err := api.Get(t.Context(), req.NamespacedName, &got); err != nil {
+			t.Fatal(err)
 		}
+		if got.Status.Phase == vrouterv1.PhaseFailed {
+			t.Fatalf("status = Failed (%s), want never Failed", got.Status.Message)
+		}
+		return got.Status
+	}
+
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("reconcile 1: %v", err)
+	}
+	firstPID := status().ExecPID
+	if firstPID == 0 {
+		t.Fatal("reconcile 1 recorded no dispatch")
+	}
+
+	// The cache still returns the copy from before the dispatch. The record
+	// of the second dispatch is rejected, and the manager queues it again.
+	if _, err := r.Reconcile(t.Context(), req); !apierrors.IsConflict(err) {
+		t.Fatalf("reconcile 2 = %v, want a conflict on the record of the second dispatch", err)
+	}
+	if pid := status().ExecPID; pid != firstPID {
+		t.Fatalf("execPID after the stale reconcile = %d, want the first pid %d", pid, firstPID)
+	}
+
+	cache.catchUp()
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("reconcile 3: %v", err)
 	}
 
 	if n := pve.runs(); n != 1 {
-		t.Fatalf("apply script ran %d times for generation 1, want 1", n)
+		t.Fatalf("apply script loaded the configuration %d times for generation 1, want 1", n)
 	}
-	var got vrouterv1.VRouterConfig
-	if err := api.Get(t.Context(), req.NamespacedName, &got); err != nil {
-		t.Fatal(err)
-	}
-	if got.Status.Phase != vrouterv1.PhaseApplied || got.Status.ExecPID != 0 || got.Status.ObservedGeneration != 1 {
+	if got := status(); got.Phase != vrouterv1.PhaseApplied || got.ExecPID != 0 || got.ObservedGeneration != 1 {
 		t.Fatalf("status = phase %q, execPID %d, observedGeneration %d; want Applied, 0, 1",
-			got.Status.Phase, got.Status.ExecPID, got.Status.ObservedGeneration)
+			got.Phase, got.ExecPID, got.ObservedGeneration)
 	}
 }
