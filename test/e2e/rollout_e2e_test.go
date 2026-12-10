@@ -95,7 +95,7 @@ var _ = Describe("VRouterBinding serial rollout", Ordered, Label("rollout-e2e"),
 		// observed frontier-advance delta is allowed to fall and still pass.
 		// UNCERTAIN: this tolerance is a guess — it has not been validated
 		// against an actual k3s+KubeVirt CI timing distribution, only reasoned
-		// about from the reconcile/requeue latencies documented in SPEC §7.1.
+		// about from the binding controller's reconcile/requeue latencies.
 		// If CI shows flakes here, widen it rather than the wait interval.
 		fixedWaitInterval      = 60 * time.Second
 		fixedIntervalTolerance = 5 * time.Second
@@ -103,7 +103,7 @@ var _ = Describe("VRouterBinding serial rollout", Ordered, Label("rollout-e2e"),
 		// Spec 6: VM delete+recreate self-heal — a direct (non-binding)
 		// VRouterConfig against vm-a. See the comment on that It for why a
 		// fresh KubeVirt boot re-applies via the CheckReady-not-ready reset
-		// (not SPEC §7.2's reboot-forced path, which is Proxmox-only).
+		// (not the reboot-forced re-apply path, which is Proxmox-only).
 		rebootTargetName = "rollout-e2e-reboot-target"
 		rebootConfigName = "rollout-e2e-reboot-config"
 		rebootHostname   = "rebootself"
@@ -199,8 +199,8 @@ var _ = Describe("VRouterBinding serial rollout", Ordered, Label("rollout-e2e"),
 			To(Succeed(), "Failed to create the binding")
 
 		// Single Consistently window proving three invariants at once, sampled
-		// every 2s across the whole rollout: (a) SPEC §7.1's "at most one
-		// target's VRouterConfig is being written" — approximated here as "at
+		// every 2s across the whole rollout: (a) the serial rollout writes at
+		// most one target's VRouterConfig at a time — approximated here as "at
 		// most one generated config is Applying" since Applying is the
 		// observable window a write is in flight; (b) the frontier never
 		// advances to target-b while target-a is not yet Applied=True; and (c)
@@ -370,7 +370,7 @@ var _ = Describe("VRouterBinding serial rollout", Ordered, Label("rollout-e2e"),
 	// re-applies the previously-Applied config to the fresh guest.
 	//
 	// WHY this re-applies WITHOUT KubeVirt reboot detection (verified against
-	// the controller source, not assumed): SPEC §7.2's reboot-forced re-apply
+	// the controller source, not assumed): the reboot-forced re-apply
 	// is driven by VRouterTarget.Status.LastRebootTime, which only
 	// ProxmoxClusterController ever writes — so shouldForceReapplyForReboot is
 	// always false for a KubeVirt target

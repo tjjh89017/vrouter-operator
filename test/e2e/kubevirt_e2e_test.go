@@ -222,7 +222,7 @@ var _ = Describe("KubeVirt provider data path", Ordered, Label("kubevirt-e2e"), 
 			g.Expect(failedObservedGeneration).NotTo(BeEmpty(), "observedGeneration not set yet")
 		}).Should(Succeed())
 
-		// Per SPEC §7.2, a Failed config has NO auto-retry: the controller only
+		// A Failed config has NO auto-retry: the controller only
 		// re-dispatches on a new generation or a fresh target reboot, neither of
 		// which happens here. A retry would flip phase back to Applying and set a
 		// fresh execPID; on failure execPID is cleared (empty) and
@@ -368,7 +368,7 @@ spec:
 }
 
 // vrouterTargetManifest renders a VRouterTarget whose KubeVirt ProviderConfig
-// identifies the VM by name (spec.provider.kubevirt.name, per SPEC §9.6).
+// identifies the VM by name (spec.provider.kubevirt.name).
 func vrouterTargetManifest(name, ns, vmName string) string {
 	return fmt.Sprintf(`apiVersion: vrouter.kojuro.date/v1
 kind: VRouterTarget
@@ -386,8 +386,9 @@ spec:
 
 // vrouterTargetWithParamsManifest renders a VRouterTarget like
 // vrouterTargetManifest, plus spec.params.hostname — the highest-priority
-// params layer (SPEC §7.1/§4.2), for use with a VRouterBinding whose template
-// renders `{{ .hostname }}` (vrouterTemplateManifest below). Kept as a
+// params layer (it overrides paramsRefs and binding.params), for use with a
+// VRouterBinding whose template renders `{{ .hostname }}`
+// (vrouterTemplateManifest below). Kept as a
 // separate helper rather than changing vrouterTargetManifest's signature, so
 // existing kubevirt-e2e callers are unaffected.
 //
@@ -430,8 +431,9 @@ spec:
 // (spec.templateRef) and targetNames in order (spec.targetRefs). rollout, if
 // non-empty, is a pre-indented YAML fragment starting with "  rollout:\n"
 // that is inserted verbatim after targetRefs — letting callers express any of
-// the three rollout modes (SPEC §7.1) without this helper needing mode-
-// specific parameters. An empty rollout omits spec.rollout entirely, i.e.
+// the three rollout modes (Disabled, FixedInterval, WaitForApplied) without
+// this helper needing mode-specific parameters. An empty rollout omits
+// spec.rollout entirely, i.e.
 // RolloutModeDisabled (the zero value). See rolloutWaitForAppliedFragment and
 // rolloutFixedIntervalFragment for the two thin wrappers rollout-e2e uses.
 func vrouterBindingManifest(name, ns, templateName string, targetNames []string, rollout string) string {
@@ -450,21 +452,21 @@ func vrouterBindingManifest(name, ns, templateName string, targetNames []string,
 }
 
 // rolloutWaitForAppliedFragment renders the spec.rollout YAML fragment for
-// mode: WaitForApplied (SPEC §7.1), for use with vrouterBindingManifest.
+// mode: WaitForApplied, for use with vrouterBindingManifest.
 func rolloutWaitForAppliedFragment(pollInterval, waitAfterApplied string) string {
 	return fmt.Sprintf("  rollout:\n    mode: WaitForApplied\n    pollInterval: %s\n    waitAfterApplied: %s\n",
 		pollInterval, waitAfterApplied)
 }
 
 // rolloutFixedIntervalFragment renders the spec.rollout YAML fragment for
-// mode: FixedInterval (SPEC §7.1), for use with vrouterBindingManifest.
+// mode: FixedInterval, for use with vrouterBindingManifest.
 func rolloutFixedIntervalFragment(waitInterval string) string {
 	return fmt.Sprintf("  rollout:\n    mode: FixedInterval\n    waitInterval: %s\n", waitInterval)
 }
 
 // vrouterConfigManifest renders a VRouterConfig that sets a deterministic system
 // host-name via the commands field (mirroring config/samples). The commands
-// block is injected into the provider's internal vbash template (SPEC §7.4),
+// block is injected into the provider's internal vbash apply script,
 // committed (and saved) in-guest; the resulting live hostname is what the QGA
 // check asserts.
 //
@@ -485,17 +487,17 @@ spec:
 
 // vrouterFailingConfigManifest renders a VRouterConfig that is accepted by the
 // K8s schema/webhook but fails inside the guest, driving the config to
-// phase=Failed / Applied=False (SPEC §7.2).
+// phase=Failed / Applied=False.
 //
 // The command assigns an invalid value ('not-an-ip') to eth0's interface address.
 // The router's config validator rejects this at SET time — configure mode prints
 // "Value validation failed / Set failed" and the `set` returns non-zero. The apply
-// template (SPEC §7.4) has NO `set -e`, so the script keeps running through to
+// script has NO `set -e`, so the script keeps running through to
 // `commit`. Crucially, because a preceding `load` already left a committable diff,
 // `commit` still exits 0 — the guest exit code MASKS the set-time failure. This
 // exit-0-on-set-failure was confirmed empirically by running this exact config
 // through the real guest apply path in CI. The operator therefore detects the
-// failure by scanning the apply output for the "Set failed" marker (SPEC §7.4) and
+// failure by scanning the apply output for the "Set failed" marker and
 // reports phase=Failed / Applied=False even though the exit code is 0.
 //
 // save is false on purpose: it keeps the apply path minimal (no post-commit
@@ -554,8 +556,8 @@ func getJSONPath(g Gomega, configName, jsonpath string) string {
 // failing the enclosing Eventually/Consistently block when the named
 // VRouterConfig does not exist (yet, or ever) — used by rollout-e2e's
 // Consistently windows that sample a downstream target's generated config
-// before/while asserting the rollout walk has not written it (SPEC §7.1's
-// "at most one target's VRouterConfig is being written" invariant).
+// before/while asserting the rollout walk has not written it (the serial
+// rollout writes at most one target's VRouterConfig at a time).
 // --ignore-not-found makes kubectl exit 0 with empty output for a missing
 // object instead of erroring, so a genuine kubectl failure (bad flag,
 // unreachable apiserver) still fails the assertion via g.Expect(err).
