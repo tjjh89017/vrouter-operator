@@ -39,6 +39,33 @@ import (
 // matches.
 var ErrExecResultLost = errors.New("exec result lost (handle unknown to provider)")
 
+// ErrScriptTooLarge is the error that ExecScript wraps when the apply payload
+// passes a size limit of the provider's transport. The provider returns it
+// before any guest call. Use errors.As with *ScriptTooLargeError for details.
+var ErrScriptTooLarge = errors.New("apply script too large")
+
+// ScriptTooLargeError gives the size and the limit of an apply payload that
+// a provider's transport cannot carry.
+type ScriptTooLargeError struct {
+	// Provider names the provider, for example "KubeVirt".
+	Provider string
+	// Payload names what was measured, for example "rendered apply script".
+	Payload string
+	// Reason names the transport limit that sets Limit.
+	Reason string
+	// Size and Limit are counted in Unit.
+	Size, Limit int
+	Unit        string
+}
+
+func (e *ScriptTooLargeError) Error() string {
+	return fmt.Sprintf("%s is %d %s; the %s provider accepts at most %d %s (%s)",
+		e.Payload, e.Size, e.Unit, e.Provider, e.Limit, e.Unit, e.Reason)
+}
+
+// Unwrap lets errors.Is match ErrScriptTooLarge.
+func (e *ScriptTooLargeError) Unwrap() error { return ErrScriptTooLarge }
+
 // ExecStatus represents the result of a previously started async script execution.
 type ExecStatus struct {
 	Exited bool

@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -202,12 +203,38 @@ func parseOSReleaseID(content string) string {
 	return ""
 }
 
+// maxArgStrlen is the longest execve argument Linux accepts, without its
+// NUL: MAX_ARG_STRLEN = PAGE_SIZE*32 (include/uapi/linux/binfmts.h) with
+// 4 KiB pages. Each QGA command is one argument of virsh in the
+// virt-launcher container.
+const maxArgStrlen = 32*4096 - 1
+
+// maxScriptBytes is the largest apply script whose guest-file-write command
+// (base64 content, fixed JSON, handle of up to 20 characters) fits in
+// maxArgStrlen. See issue #70.
+var maxScriptBytes = (maxArgStrlen - len(guestFileWriteArg(math.MinInt64, nil))) / 4 * 3
+
+// guestFileWriteArg returns the guest-file-write command for content.
+func guestFileWriteArg(handle int64, content []byte) string {
+	return fmt.Sprintf(qga.CmdFileWrite, handle, base64.StdEncoding.EncodeToString(content))
+}
+
 // ExecScript renders the vbash apply script, writes it to the router via QGA,
 // and executes it asynchronously. Returns the guest-exec PID for polling.
 func (p *Provider) ExecScript(ctx context.Context, config, commands string, save bool) (int64, error) {
 	content, err := qga.RenderScript(config, commands, save)
 	if err != nil {
 		return 0, fmt.Errorf("render script: %w", err)
+	}
+	if len(content) > maxScriptBytes {
+		return 0, &providertypes.ScriptTooLargeError{
+			Provider: "KubeVirt",
+			Payload:  "rendered apply script",
+			Reason:   "one guest-file-write command must fit in one virsh argument, Linux MAX_ARG_STRLEN",
+			Size:     len(content),
+			Limit:    maxScriptBytes,
+			Unit:     "bytes",
+		}
 	}
 
 	// Write script to router via QGA file operations.
@@ -223,8 +250,9 @@ func (p *Provider) ExecScript(ctx context.Context, config, commands string, save
 	}
 	handle := openResult.Return
 
-	b64 := base64.StdEncoding.EncodeToString(content)
-	if _, err := p.runQGA(ctx, fmt.Sprintf(qga.CmdFileWrite, handle, b64)); err != nil {
+	if _, err := p.runQGA(ctx, guestFileWriteArg(handle, content)); err != nil {
+		// Best effort: an open handle stays in the guest agent until closed.
+		_, _ = p.runQGA(ctx, fmt.Sprintf(qga.CmdFileClose, handle))
 		return 0, fmt.Errorf("guest-file-write: %w", err)
 	}
 	if _, err := p.runQGA(ctx, fmt.Sprintf(qga.CmdFileClose, handle)); err != nil {

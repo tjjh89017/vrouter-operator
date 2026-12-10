@@ -33,6 +33,14 @@ type fakeQGA struct {
 	reply func(execute string) string
 	mu    sync.Mutex
 	cmds  []string
+	// argLen holds the length of the virsh argument of each command.
+	argLen []int
+}
+
+func (f *fakeQGA) executed() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.cmds...)
 }
 
 // server returns a pod exec server that serves f.
@@ -43,11 +51,14 @@ func (f *fakeQGA) server(t *testing.T) string {
 		var req struct {
 			Execute string `json:"execute"`
 		}
+		arg := ""
 		if len(command) > 0 {
-			_ = json.Unmarshal([]byte(command[len(command)-1]), &req)
+			arg = command[len(command)-1]
+			_ = json.Unmarshal([]byte(arg), &req)
 		}
 		f.mu.Lock()
 		f.cmds = append(f.cmds, req.Execute)
+		f.argLen = append(f.argLen, len(arg))
 		f.mu.Unlock()
 		writeExecResult(conn, f.reply(req.Execute), "", execSuccess)
 	})

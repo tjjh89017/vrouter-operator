@@ -540,13 +540,15 @@ Webhooks require cert-manager for TLS (see [Installation](#installation)) and ca
 | `Pending` | Waiting for VM to be ready |
 | `Applying` | Script dispatched, waiting for completion |
 | `Applied` | Config applied successfully |
-| `Failed` | Script exited with non-zero code (no auto-retry; edit spec to retry) |
+| `Failed` | Script exited with non-zero code, was killed by a signal, or is too large for the provider (no auto-retry; edit spec to retry) |
 
 The `Applied` condition is set for `kubectl wait` support:
 
 ```bash
 kubectl wait vrc/<name> --for=condition=Applied --timeout=120s
 ```
+
+Each provider sends the whole apply payload in one request, so the size of `config` plus `commands` is limited: about 95.6 KiB on KubeVirt, about 59.6 KiB on Proxmox VE, and about 4 MiB on vrouter-daemon. A larger config fails at once with `Applied=False`, reason `ConfigTooLarge`. A proxy in front of a remote KubeVirt API server can set a lower limit. See `docs/SPEC.md` §7.5 and [issue #70](https://github.com/tjjh89017/vrouter-operator/issues/70).
 
 ---
 

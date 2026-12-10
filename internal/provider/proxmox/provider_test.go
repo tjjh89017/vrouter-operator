@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -35,6 +36,7 @@ import (
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
 	"github.com/tjjh89017/vrouter-operator/internal/provider/qga"
+	providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
 )
 
 // should report a destroyed VM (VMID absent from a live /cluster/resources
@@ -549,5 +551,60 @@ func TestCheckReady_SubstateCheckKilledBySignal(t *testing.T) {
 	err := p.CheckReady(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "signal 9") {
 		t.Fatalf("CheckReady() = %v, want an error that names signal 9", err)
+	}
+}
+
+// scriptOverhead returns the size of a script rendered with an empty-ish
+// config, minus that config, with no commands and save on.
+func scriptOverhead(t *testing.T) int {
+	t.Helper()
+	script, err := qga.RenderScript("x", "", true)
+	if err != nil {
+		t.Fatalf("RenderScript: %v", err)
+	}
+	return len(script) - 1
+}
+
+// should refuse a script over the file-write content limit, or one whose
+// request body passes the 64 KiB POST limit of older PVE, with
+// ErrScriptTooLarge and no API call; and dispatch one at the content limit.
+func TestExecScript_SizeLimits(t *testing.T) {
+	over := scriptOverhead(t)
+	tests := map[string]struct {
+		config  string
+		wantErr bool
+		unit    string
+	}{
+		"at the content limit":     {config: strings.Repeat("x", 61440-over)},
+		"over the content limit":   {config: strings.Repeat("x", 61440-over+1), wantErr: true, unit: "characters"},
+		"body over the POST limit": {config: strings.Repeat(`"`, 61440-over), wantErr: true, unit: "bytes"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			p, srv := newCachedNodeProvider(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				_, _ = w.Write([]byte(`{"data":{"pid":5}}`))
+			}))
+			defer srv.Close()
+
+			_, err := p.ExecScript(context.Background(), tc.config, "", true)
+			if !tc.wantErr {
+				if err != nil || calls.Load() != 2 {
+					t.Fatalf("ExecScript = %v after %d calls, want success after 2", err, calls.Load())
+				}
+				return
+			}
+			var tooLarge *providertypes.ScriptTooLargeError
+			if !errors.Is(err, providertypes.ErrScriptTooLarge) || !errors.As(err, &tooLarge) {
+				t.Fatalf("ExecScript error = %v, want ErrScriptTooLarge", err)
+			}
+			if tooLarge.Provider != "Proxmox" || tooLarge.Unit != tc.unit || tooLarge.Size <= tooLarge.Limit {
+				t.Errorf("error = %+v, want provider Proxmox, unit %s, size above limit", tooLarge, tc.unit)
+			}
+			if n := calls.Load(); n != 0 {
+				t.Errorf("API calls = %d, want none", n)
+			}
+		})
 	}
 }

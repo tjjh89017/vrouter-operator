@@ -726,6 +726,13 @@ onChange():
        — the provider renders the internal script template (§7.4) from these
        raw values and writes + executes it via QGA; the controller does not
        render or write the script itself
+       → ErrScriptTooLarge (the payload passes a transport size limit, §7.5;
+         the provider returns it before any guest call) → set
+         observedGeneration=generation, phase=Failed, condition Applied=False
+         (reason=ConfigTooLarge, message names the size, the limit and the
+         provider), return nil (no retry, as for any Failed config; a
+         WaitForApplied rollout halts on it)
+       → any other error → return the error (controller requeues with backoff)
      record dispatch time; set execPID=pid, observedGeneration=generation,
      "last reboot handled" = target.status.lastRebootTime, phase=Applying
      return requeue(3s)
@@ -748,7 +755,7 @@ onDelete():
 
 | Condition type | Status=True | Status=False |
 |----------------|-------------|--------------|
-| `Applied` | phase=Applied (for the generation the exec was dispatched for) | phase=Failed (including apply-timeout), an apply for a new generation/reboot has just been dispatched (phase=Applying), or CheckReady failed on a config that was previously Applied (phase resets to Pending, reason=RouterNotReady) |
+| `Applied` | phase=Applied (for the generation the exec was dispatched for) | phase=Failed (including apply-timeout and ConfigTooLarge), an apply for a new generation/reboot has just been dispatched (phase=Applying), or CheckReady failed on a config that was previously Applied (phase resets to Pending, reason=RouterNotReady) |
 
 ```bash
 kubectl wait --for=condition=Applied vrouterconfig/myconfig --timeout=60s
@@ -869,7 +876,7 @@ statusCmd := fmt.Sprintf(`{"execute":"guest-exec-status","arguments":{"pid":%d}}
 ```
 # WriteFile
 POST /api2/json/nodes/{node}/qemu/{vmid}/agent/file-write
-  { "file": "/tmp/vrouter-apply.sh", "content": "<base64>" }
+  { "file": "/tmp/vrouter-apply.sh", "content": "<script>" }   (PVE base64-encodes it for QGA)
 
 # ExecScript → returns PID
 POST /api2/json/nodes/{node}/qemu/{vmid}/agent/exec
@@ -878,6 +885,17 @@ POST /api2/json/nodes/{node}/qemu/{vmid}/agent/exec
 # GetExecStatus (called on next reconcile)
 GET /api2/json/nodes/{node}/qemu/{vmid}/agent/exec-status?pid={pid}
 ```
+
+**Apply payload size limits.** Each provider sends the whole payload in one request, so each transport sets a maximum. The provider checks it before any guest call and returns `providertypes.ErrScriptTooLarge` (a `*ScriptTooLargeError` with size, limit and unit); the controller then fails the config with reason `ConfigTooLarge` (§7.2 step 7). The rendered script is the config plus the commands plus a fixed part of 380 bytes (375 without `save`, plus one newline when commands are set).
+
+| Provider | Check | Limit | Largest config (no commands, `save: true`) | Source |
+|---|---|---|---|---|
+| KubeVirt | rendered script bytes | 98238 bytes | 97858 bytes (about 95.6 KiB) | The `guest-file-write` command (base64 script, fixed JSON, a handle of up to 20 characters) is one `virsh` argument in virt-launcher, so it must fit in Linux `MAX_ARG_STRLEN` (32 × 4 KiB pages, including the NUL) |
+| Proxmox VE | rendered script characters | 61440 characters | 61060 characters (about 59.6 KiB) | `maxLength` of the `content` parameter of `agent/file-write` (qemu-server `Agent.pm`) |
+| Proxmox VE | `agent/file-write` JSON body bytes | 65536 bytes | lower for configs with many quotes, `<`, `>` or `&` (JSON escaping) | POST body limit of the PVE API before libpve-http-server-perl 5.2.1; checked on every PVE version |
+| vrouter-daemon | JSON config payload bytes | 4 MiB − 1 KiB | about 4 MiB after JSON escaping | default gRPC receive limit (4 MiB) of the vrouter-daemon server and agent; 1 KiB stays for the other message fields |
+
+Other bounds apply to every provider: one VRouterConfig object must fit in the etcd request limit (1.5 MiB by default), and `kubectl apply` client-side apply stores the object in an annotation of at most 256 KiB. A reverse proxy in front of a remote KubeVirt API server can have a much lower request-line limit (nginx: 8 KiB by default), because the pod exec carries the QGA command in the URL query; the operator does not check this limit. See [issue #70](https://github.com/tjjh89017/vrouter-operator/issues/70). When a write fails after `guest-file-open`, the KubeVirt provider closes the handle (best effort) so the guest agent does not keep it open.
 
 ### 7.6 VRouterTargetController
 

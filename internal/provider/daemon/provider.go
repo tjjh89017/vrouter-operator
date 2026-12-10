@@ -114,6 +114,12 @@ type configPayload struct {
 	Commands string `json:"commands,omitempty"`
 }
 
+// maxPayloadBytes bounds the JSON config payload of ApplyConfig: the
+// vrouter-daemon server and agent keep the 4 MiB default gRPC receive limit
+// (grpc-go defaultServerMaxReceiveMessageSize), and 1 KiB stays for the other
+// fields of the request and of the message to the agent. See issue #70.
+const maxPayloadBytes = 4<<20 - 1<<10
+
 // ExecScript submits the raw VyOS config to the daemon via ApplyConfig in a
 // background goroutine and returns a fake handle for polling via GetExecStatus.
 // The daemon agent renders and executes the vbash script internally.
@@ -121,6 +127,16 @@ func (p *Provider) ExecScript(_ context.Context, config, commands string, _ bool
 	payload, err := json.Marshal(configPayload{Config: config, Commands: commands})
 	if err != nil {
 		return 0, fmt.Errorf("marshal config payload: %w", err)
+	}
+	if len(payload) > maxPayloadBytes {
+		return 0, &types.ScriptTooLargeError{
+			Provider: "vrouter-daemon",
+			Payload:  "config payload",
+			Reason:   "default gRPC receive limit of the vrouter-daemon server and agent",
+			Size:     len(payload),
+			Limit:    maxPayloadBytes,
+			Unit:     "bytes",
+		}
 	}
 
 	handle := atomic.AddInt64(&pidSeq, 1)
