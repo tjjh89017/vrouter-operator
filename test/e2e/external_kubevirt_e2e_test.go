@@ -355,10 +355,10 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 		vmiUIDAfter, err := utils.Run(remoteKubectl("-n", extRemoteNS, "get", "vmi", extVMName,
 			"-o", "jsonpath={.metadata.uid}"))
 		Expect(err).NotTo(HaveOccurred())
-		_, _ = fmt.Fprintf(GinkgoWriter, "VMI UID before the reboot %s, after %s\n", vmiUID, vmiUIDAfter)
-		if vmiUIDAfter != vmiUID {
-			launcherPod = runningLauncherPod(remoteKubeconfig, extRemoteNS, extVMName)
-		}
+		Expect(vmiUIDAfter).To(Equal(vmiUID),
+			"KubeVirt replaced the VMI on the guest reboot, so this spec no longer proves the case "+
+				"it exists for (same VMI and pod, new boot, no change of vmRunning); check the VM's "+
+				"rebootPolicy and the KubeVirt version")
 
 		By("verifying the host-name of the config in the rebooted guest")
 		expectGuestHostnameOnRemote(hostname)
@@ -389,22 +389,6 @@ func appliedTransitionTime(g Gomega, configName string) time.Time {
 	parsed, err := time.Parse(time.RFC3339, ts)
 	g.Expect(err).NotTo(HaveOccurred(), "Applied condition has no lastTransitionTime")
 	return parsed
-}
-
-// runningLauncherPod returns the one Running virt-launcher pod of vmName.
-func runningLauncherPod(kubeconfig, ns, vmName string) string {
-	var pod string
-	Eventually(func(g Gomega) {
-		out, err := utils.Run(kubectlCmd(kubeconfig, "-n", ns, "get", "pod",
-			"-l", fmt.Sprintf("vm.kubevirt.io/name=%s", vmName),
-			"--field-selector", "status.phase=Running",
-			"-o", "jsonpath={.items[*].metadata.name}"))
-		g.Expect(err).NotTo(HaveOccurred())
-		names := strings.Fields(out)
-		g.Expect(names).To(HaveLen(1), "want one Running virt-launcher pod")
-		pod = names[0]
-	}, vmReadyTimeout, 5*time.Second).Should(Succeed())
-	return pod
 }
 
 // remoteClusterCA returns the certificate-authority-data of the current
