@@ -37,11 +37,23 @@ type VRouterTargetStatus struct {
 	// Populated and kept up-to-date by the ProxmoxCluster controller.
 	// +optional
 	ProxmoxNode string `json:"proxmoxNode,omitempty"`
-	// LastRebootTime is set when the ProxmoxCluster controller detects that
-	// the VM uptime is within 1.5× syncInterval (i.e. recently rebooted).
-	// The VRouterConfig controller uses this to force re-apply after a reboot.
+	// LastRebootTime is the start of the latest guest boot that was detected
+	// as a reboot, on the operator clock. The ProxmoxCluster controller sets
+	// it when the VM uptime is within 1.5× syncInterval. For a VM in a remote
+	// KubeVirt cluster, the VRouterTarget controller sets it when BootID
+	// changes. The VRouterConfig controller uses it to force one re-apply
+	// after a reboot.
 	// +optional
 	LastRebootTime *metav1.Time `json:"lastRebootTime,omitempty"`
+	// BootID is the boot ID of the guest kernel that the VRouterTarget
+	// controller read at its last successful poll. It is set only for a VM
+	// in a remote KubeVirt cluster (kubevirt.kubeconfig), which is an
+	// experimental feature: the field can change in a later release. A
+	// changed value marks a new boot of the guest and sets LastRebootTime.
+	// A KubeVirt VM in the operator's own cluster does not use it, because
+	// a VMI watch covers that path.
+	// +optional
+	BootID string `json:"bootID,omitempty"`
 	// VMRunning reflects whether the target VM was observed as running during
 	// the most recent poll by the VRouterTarget controller.
 	// +optional
