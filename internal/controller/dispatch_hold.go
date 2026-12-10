@@ -46,12 +46,17 @@ type dispatchHold struct {
 	generation int64
 }
 
-// hold makes the next dispatch of generation of key wait until notBefore.
+// hold makes the next dispatch of generation of key wait until notBefore. A
+// hold of the same generation that ends later stays: a short wait, such as
+// the one after a lost result, must not cut a longer one short.
 func (h *dispatchHolds) hold(key k8stypes.NamespacedName, generation int64, notBefore time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.holds == nil {
 		h.holds = map[k8stypes.NamespacedName]dispatchHold{}
+	}
+	if held, ok := h.holds[key]; ok && held.generation == generation && held.notBefore.After(notBefore) {
+		return
 	}
 	h.holds[key] = dispatchHold{notBefore: notBefore, generation: generation}
 }

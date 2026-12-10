@@ -84,6 +84,16 @@ const execPollInterval = 3 * time.Second
 // of the same generation. dispatchWait enforces it.
 const applyRetryInterval = 3 * time.Second
 
+// daemonRetryInterval is the least time between two dispatches of one
+// generation when the vrouter-daemon or its connection was not available, or
+// the outcome of an apply was unconfirmed. Such a failure can repeat at once,
+// for every config of every agent behind the daemon, and the daemon's
+// recovery (a pod restart, an agent reconnect) takes seconds to minutes; an
+// unconfirmed apply may also have run on the router. One ApplyConfig call
+// per config every 30 seconds keeps the load on the daemon low and still
+// recovers within half a minute.
+const daemonRetryInterval = 30 * time.Second
+
 // execApplyTimeout bounds how long a dispatched apply script may run before
 // the controller gives up on it and fails the config, instead of polling
 // GetExecStatus forever. Without this bound, a script that never exits (a
@@ -203,7 +213,18 @@ func (r *VRouterConfigReconciler) now() time.Time {
 // retryAfter makes the next dispatch of the generation that cfg last
 // dispatched wait for interval from now.
 func (r *VRouterConfigReconciler) retryAfter(cfg *vrouterv1.VRouterConfig, interval time.Duration) {
-	r.dispatchHolds.hold(client.ObjectKeyFromObject(cfg), cfg.Status.ObservedGeneration, r.now().Add(interval))
+	r.dispatchHolds.hold(client.ObjectKeyFromObject(cfg), dispatchedGeneration(cfg), r.now().Add(interval))
+}
+
+// dispatchedGeneration returns the generation of the last dispatch of cfg.
+// requestReapply sets observedGeneration to 0 to ask for one more apply,
+// also while a script is in flight; the dispatch it asks for, and the one
+// that dispatchWait then compares with, is of the current generation.
+func dispatchedGeneration(cfg *vrouterv1.VRouterConfig) int64 {
+	if cfg.Status.ObservedGeneration == 0 {
+		return cfg.Generation
+	}
+	return cfg.Status.ObservedGeneration
 }
 
 // dispatchWait returns how long cfg must still wait before it may be
@@ -407,7 +428,8 @@ func (r *VRouterConfigReconciler) stopOnTargetConflict(ctx context.Context, cfg 
 	}
 	// A busy retry of cfg ends here too: the conflict wins, and the
 	// RouterBusy condition no longer applies to a config that is not
-	// dispatched.
+	// dispatched. Its count of unconfirmed dispatches ends with it.
+	r.unconfirmed.forget(cfg)
 	cfg.Status.Phase = vrouterv1.PhasePending
 	cfg.Status.ExecPID = 0
 	cfg.Status.ExecStartedTime = nil
@@ -850,7 +872,7 @@ func setApplyBusy(c *vrouterv1.VRouterConfig) {
 	})
 	since := meta.FindStatusCondition(c.Status.Conditions, vrouterv1.ConditionRouterBusy).LastTransitionTime
 	c.Status.Message = fmt.Sprintf("another apply run has held the router since %s; generation %d is dispatched again",
-		since.UTC().Format(time.RFC3339), c.Status.ObservedGeneration)
+		since.UTC().Format(time.RFC3339), c.Generation)
 	meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
 		Type:               vrouterv1.ConditionApplied,
 		Status:             metav1.ConditionFalse,
@@ -924,19 +946,24 @@ func (r *VRouterConfigReconciler) retryUnconfirmed(ctx context.Context, cfg *vro
 	}
 	return r.failExecError(ctx, cfg, reasonApplyUnconfirmed, fmt.Errorf(
 		"the router may have applied the configuration, but %d dispatches of generation %d got no confirmed result: %w",
-		maxUnconfirmedDispatches, cfg.Status.ObservedGeneration, execErr))
+		maxUnconfirmedDispatches, dispatchedGeneration(cfg), execErr))
 }
 
 // resetForRetry handles an apply to dispatch again: it did not reach the
 // router because the vrouter-daemon or its connection was not available, or
 // its outcome is unconfirmed. Back to Pending, so the generation check
-// dispatches the current generation again. The provider holds such a failure
-// back for a while before it reports it, which bounds the retry rate. The
+// dispatches the current generation again after daemonRetryInterval. The
 // RouterBusy condition keeps the last error and, in its lastTransitionTime,
 // since when the dispatches fail, across the dispatches that follow.
 func (r *VRouterConfigReconciler) resetForRetry(ctx context.Context, cfg *vrouterv1.VRouterConfig,
 	reason string, execErr error) (ctrl.Result, error) {
-	logf.FromContext(ctx).Info("apply not confirmed, dispatching again", "pid", cfg.Status.ExecPID, "reason", reason, "error", execErr.Error())
+	logf.FromContext(ctx).Info("apply not confirmed, dispatching again", "pid", cfg.Status.ExecPID, "reason", reason,
+		"error", execErr.Error(), "retryAfter", daemonRetryInterval)
+	// The hold comes before the write: the provider has released the
+	// result, so if the write is lost to a conflict, the next poll finds
+	// the result lost and resets with a shorter wait, which this hold
+	// outlasts.
+	r.retryAfter(cfg, daemonRetryInterval)
 	cause := providertypes.Truncate(execErr.Error(), providertypes.MaxEmbeddedText)
 	if err := r.recordExecFact(ctx, cfg, "mark Pending for a retry", func(c *vrouterv1.VRouterConfig) {
 		c.Status.ExecPID = 0
@@ -962,7 +989,7 @@ func (r *VRouterConfigReconciler) resetForRetry(ctx context.Context, cfg *vroute
 	}); err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+	return ctrl.Result{RequeueAfter: daemonRetryInterval}, nil
 }
 
 // statusMessage bounds a status.message or condition message, which can carry
