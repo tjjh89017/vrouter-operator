@@ -45,17 +45,24 @@ const (
 	// Each exec runs one short QGA command, and the same 30s bound as one
 	// Proxmox QGA API call applies.
 	RemoteExecTimeout = 30 * time.Second
+	// RemoteExecOutputLimit bounds the bytes kept from each of stdout and
+	// stderr of a remote pod exec, so a hostile server cannot exhaust memory
+	// by streaming output until the timeout. The largest legitimate output is
+	// one guest-exec-status reply that carries the apply script's base64
+	// output, which stays far below this for a router config commit.
+	RemoteExecOutputLimit = 1 << 20
 )
 
 // RemoteClientCache builds and caches Clients for remote KubeVirt clusters.
 // An entry is keyed by the kubeconfig Secret namespace, name and key, and is
 // rebuilt when the Secret resourceVersion changes. It is safe for concurrent use.
 type RemoteClientCache struct {
-	scheme         *runtime.Scheme
-	requestTimeout time.Duration
-	execTimeout    time.Duration
-	mu             sync.Mutex
-	entries        map[remoteKey]remoteEntry
+	scheme          *runtime.Scheme
+	requestTimeout  time.Duration
+	execTimeout     time.Duration
+	execOutputLimit int
+	mu              sync.Mutex
+	entries         map[remoteKey]remoteEntry
 }
 
 type remoteKey struct {
@@ -73,10 +80,11 @@ type remoteEntry struct {
 // KubeVirt and core/v1 types; the remote controller-runtime client uses it.
 func NewRemoteClientCache(scheme *runtime.Scheme) *RemoteClientCache {
 	return &RemoteClientCache{
-		scheme:         scheme,
-		requestTimeout: RemoteRequestTimeout,
-		execTimeout:    RemoteExecTimeout,
-		entries:        make(map[remoteKey]remoteEntry),
+		scheme:          scheme,
+		requestTimeout:  RemoteRequestTimeout,
+		execTimeout:     RemoteExecTimeout,
+		execOutputLimit: RemoteExecOutputLimit,
+		entries:         make(map[remoteKey]remoteEntry),
 	}
 }
 
@@ -130,7 +138,7 @@ func (c *RemoteClientCache) build(data []byte) (Clients, error) {
 	}
 	return Clients{
 		Reader: cl, Clientset: cs, RestConfig: restCfg,
-		ExecTimeout: c.execTimeout,
+		ExecTimeout: c.execTimeout, ExecOutputLimit: c.execOutputLimit,
 	}, nil
 }
 
