@@ -258,6 +258,10 @@ func TestExecInPod_VersionHintOnlyForOlderServers(t *testing.T) {
 			body: `{"kind":"Status","apiVersion":"v1","status":"Failure",` +
 				`"message":"cannot exec into a container in a completed pod; current phase is Succeeded",` +
 				`"reason":"BadRequest","code":400}`},
+		{name: "JSON 400 status longer than the kept body", status: http.StatusBadRequest,
+			contentType: "application/json",
+			body: `{"kind":"Status","apiVersion":"v1","status":"Failure","message":"` +
+				strings.Repeat("m", 1100) + `","reason":"BadRequest","code":400}`},
 		{name: "plain 502", status: http.StatusBadGateway, contentType: "text/plain", body: "Bad Gateway"},
 		{name: "HTML 502", status: http.StatusBadGateway, contentType: "text/html",
 			body: "<html><body><h1>502 Bad Gateway</h1></body></html>"},

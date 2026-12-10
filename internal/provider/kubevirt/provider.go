@@ -443,8 +443,17 @@ func olderServerFailure(cause error) bool {
 		return statusErr.ErrStatus.Code == 0 && statusErr.ErrStatus.Reason == ""
 	}
 	msg := cause.Error()
-	return strings.HasPrefix(msg, "invalid protocol, expected one of") ||
-		strings.Contains(msg, fmt.Sprintf("(%d %s)", http.StatusBadRequest, http.StatusText(http.StatusBadRequest)))
+	if strings.HasPrefix(msg, "invalid protocol, expected one of") {
+		return true
+	}
+	_, body, found := strings.Cut(msg, fmt.Sprintf("(%d %s)", http.StatusBadRequest, http.StatusText(http.StatusBadRequest)))
+	if !found {
+		return false
+	}
+	// A JSON body is an API Status that was cut before it could be decoded,
+	// so the 400 comes from the API server, not from an older kubelet.
+	body = strings.TrimSpace(strings.TrimPrefix(body, ":"))
+	return !strings.HasPrefix(body, "{")
 }
 
 func decodeBase64OrEmpty(s string) (string, error) {
