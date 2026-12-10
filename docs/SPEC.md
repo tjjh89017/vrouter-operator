@@ -640,11 +640,13 @@ for _, cfg := range existing.Items {
 | Apply | Pre-check → dispatch `ExecScript(config, commands, save)` (provider renders/writes/executes internally) → poll |
 | Status | `phase` is display-only; `observedGeneration` + `execPID` drive control flow |
 
-**Stale reads and writes:** each reconcile reads the VRouterConfig from the informer cache, which can lag behind the status write of the previous reconcile: an event that arrives while `ExecScript` runs queues the config again, and that reconcile can start before the cache has the dispatch's status write. Every write of this controller (status, finalizer) is an `Update` that carries the `resourceVersion` of the copy read in this reconcile, so the API server rejects a write decided from a stale copy, or from a copy that another writer (for example the VRouterBinding controller updating the spec) changed since, with a conflict. A rejected write is dropped. The controller logs one info line for it (object, the rejected write, the generation) and returns the conflict error, so the manager queues the config again with its rate limiter, and the next reconcile decides again from a newer copy.
+**Stale reads and writes:** each reconcile reads the VRouterConfig from the informer cache, which can lag behind the status write of the previous reconcile: an event that arrives while `ExecScript` runs queues the config again, and that reconcile can start before the cache has the dispatch's status write. Every write of this controller (status, finalizer) is an `Update` that carries the `resourceVersion` of the copy read in this reconcile, so the API server rejects a write decided from a stale copy, or from a copy that another writer (for example the VRouterBinding controller updating the spec) changed since, with a conflict. A rejected decision is dropped. The controller logs one info line for it (object, the rejected write, the generation) and returns the conflict error, so the manager queues the config again with its rate limiter, and the next reconcile decides again from a newer copy.
+
+Two writes record a fact that cannot be observed again: the record of a dispatch (its pid) and the record of an exec result (the provider releases a result once it is read). On a conflict these are written again on a newer copy read from the cache, with a backoff of about one second in total (10 ms, doubling, 7 steps); a copy with the rejected `resourceVersion` comes from a cache that has not caught up and is skipped. The result is written only while the newer copy still shows the same `execPID`. The dispatch is written only while the newer copy shows no pid and the same status as the copy read in this reconcile; a different status means an earlier reconcile already recorded a dispatch (the stale-cache case), and the record is dropped. A record written after a retry logs one info line. When the budget ends or the newer copy refuses the fact, the conflict is returned as above.
 
 A stale copy can still lead to a second `ExecScript` for a generation that is already dispatched. The second run does no harm: the apply script takes a non-blocking guest lock, so a run that starts while another apply runs on the router exits at once with the busy exit code (75) and loads nothing; a run that starts after the first one ended loads the same full configuration again, with the same result. The record of the second dispatch carries the stale `resourceVersion` and is rejected, so the status keeps the pid of the first run. A second load gives the same router configuration when `commands` holds only configuration commands (`set`, `delete`), because `load` replaces the whole configuration first. Commands with side effects outside the configuration, for example an operational `run` command that generates a key or resets a session, run a second time too.
 
-A write conflict drops what the rejected write would have recorded. For the record of an exec result this matters: the provider has already released the result. The daemon provider then reports the result as lost, and the config is applied again. The KubeVirt and Proxmox providers report a released pid as a plain error, so the config waits for the apply timeout and is marked Failed (reason ApplyTimeout); a new generation is dispatched after that, the same generation is not.
+A fact record is still lost when the cache does not show a newer copy within the retry budget, or when the operator stops between the dispatch (or the read of the result) and the record. A lost dispatch record leads to a new dispatch, which the guest lock serializes. A lost result record leaves a pid whose result is gone: the daemon provider reports it as lost and the config is applied again; the KubeVirt and Proxmox providers report a released pid as a plain error, so the config waits for the apply timeout and is marked Failed (reason ApplyTimeout).
 
 **Reconcile flow:**
 
@@ -706,10 +708,16 @@ onChange():
          generation check in step 6 before it ever runs — deadlock the
          config exactly like the "exec result lost" case, immune even to a
          spec update.
-       → exit code 75 (busy: another apply run held the guest lock, and this
-         run loaded nothing) → clear execPID, set phase=Pending, condition
-         Applied=False (reason=ApplyBusy), requeue(3s), so the next reconcile
-         dispatches the same generation again. This is not a failure.
+       → exit code 75 from the KubeVirt or Proxmox provider (busy: another
+         apply run held the guest lock, and this run loaded nothing) → clear
+         execPID, set phase=Pending, condition Applied=False (reason=ApplyBusy),
+         condition RouterBusy=True (its lastTransitionTime, also named in
+         status.message, stays from the first busy dispatch on, so a hung apply
+         run is visible), requeue(3s), so the next reconcile dispatches the same
+         generation again. This is not a failure, and there is no bound on the
+         retries. An exit code 75 from the vrouter-daemon provider, which runs
+         no apply script, is an ordinary exit code. A recorded result removes
+         RouterBusy.
        → normal exit with exitCode == 0 (no signal) and no failure marker in
          the apply output → clear execPID, set phase=Applied, condition
          Applied=True (stamped with the generation this exec was dispatched
@@ -767,6 +775,7 @@ onDelete():
 
 | Condition type | Status=True | Status=False |
 |----------------|-------------|--------------|
+| `RouterBusy` | the last dispatch found another apply run holding the guest lock on the router; lastTransitionTime is since when | (the condition is removed once a result is recorded, or the config is marked Failed) |
 | `Applied` | phase=Applied (for the generation the exec was dispatched for) | phase=Failed (including apply-timeout and ConfigTooLarge), an apply for a new generation/reboot has just been dispatched (phase=Applying), or CheckReady failed on a config that was previously Applied (phase resets to Pending, reason=RouterNotReady) |
 
 ```bash

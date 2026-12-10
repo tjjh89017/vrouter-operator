@@ -25,11 +25,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -57,6 +59,11 @@ type guestLockProvider struct {
 	loads    map[string]int
 	// onExec runs inside ExecScript, after the script started.
 	onExec func()
+	// onResult runs inside GetExecStatus, after a result was read.
+	onResult func()
+	// releasedAsError makes a poll of a released pid return a plain error,
+	// as the KubeVirt and Proxmox providers do, in place of a lost result.
+	releasedAsError bool
 }
 
 func newGuestLockProvider() *guestLockProvider {
@@ -73,7 +80,7 @@ func (p *guestLockProvider) ExecScript(_ context.Context, config, _ string, _ bo
 	p.nextPID++
 	pid := p.nextPID
 	if p.holder != 0 {
-		p.done[pid] = &providertypes.ExecStatus{Exited: true, ExitCode: providertypes.ApplyBusyExitCode}
+		p.done[pid] = &providertypes.ExecStatus{Exited: true, ExitCode: providertypes.ApplyBusyExitCode, ApplyBusy: true}
 	} else {
 		p.holder = pid
 		p.loads[config]++
@@ -87,15 +94,25 @@ func (p *guestLockProvider) ExecScript(_ context.Context, config, _ string, _ bo
 }
 func (p *guestLockProvider) GetExecStatus(_ context.Context, pid int64) (*providertypes.ExecStatus, error) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.consumed[pid] {
+		asError := p.releasedAsError
+		p.mu.Unlock()
+		if asError {
+			return nil, fmt.Errorf("guest-exec-status: invalid parameter pid %d", pid)
+		}
 		return nil, fmt.Errorf("no pending exec for pid %d: %w", pid, providertypes.ErrExecResultLost)
 	}
 	st, ok := p.done[pid]
 	if !ok {
+		p.mu.Unlock()
 		return &providertypes.ExecStatus{}, nil
 	}
 	p.consumed[pid] = true
+	hook := p.onResult
+	p.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	return st, nil
 }
 
@@ -216,47 +233,49 @@ func TestStaleExecPID_ConsumedResult_ResetRejected(t *testing.T) {
 	}
 }
 
+// bumpSpec updates the spec of c1 the way the VRouterBinding controller does.
+func bumpSpec(t *testing.T, api client.Client, config string, generation int64) {
+	cur := readC1(t, api)
+	cur.Spec.Config = config
+	// The fake client does not bump the generation on a spec change.
+	cur.Generation = generation
+	if err := api.Update(context.Background(), cur); err != nil {
+		t.Errorf("spec update: %v", err)
+	}
+}
+
 // The VRouterBinding controller updates the spec while ExecScript runs, so
-// the record of that dispatch is rejected and its pid is lost. The next
-// dispatch finds the first run holding the guest lock and exits busy; that
-// is no failure, and the config is dispatched again until it is Applied for
-// the newest generation.
-func TestSpecUpdateDuringDispatch_BusyRetryConvergesToNewestGeneration(t *testing.T) {
+// the first write of the dispatch record gets a conflict. The record is
+// written again on the newer copy: the pid is kept, generation 1 is polled
+// to its result, and then generation 2 is dispatched.
+func TestSpecUpdateDuringDispatch_KeepsPID(t *testing.T) {
 	cfg := lockTestConfig(vrouterv1.PhasePending, 0)
 	cfg.Status.ObservedGeneration = 0
 	r, api := newFakeReconciler(t, cfg)
 	prov := newGuestLockProvider()
 	prov.onExec = func() {
 		prov.onExec = nil
-		cur := readC1(t, api)
-		cur.Spec.Config = "generation-2"
-		// The fake client does not bump the generation on a spec change.
-		cur.Generation = 2
-		if err := api.Update(context.Background(), cur); err != nil {
-			t.Errorf("spec update during dispatch: %v", err)
-		}
+		bumpSpec(t, api, "generation-2", 2)
 	}
 
-	if err := reconcileFromAPI(t, r, api, prov); !apierrors.IsConflict(err) {
-		t.Fatalf("dispatch of generation 1 = %v, want a conflict on its record", err)
+	logs := &logRecorder{}
+	ctx := logf.IntoContext(t.Context(), logs.logger())
+	if _, err := r.checkReadyAndDispatch(ctx, readC1(t, api), prov, &vrouterv1.VRouterTarget{}); err != nil {
+		t.Fatalf("dispatch of generation 1: %v", err)
 	}
-	if err := reconcileFromAPI(t, r, api, prov); err != nil {
-		t.Fatalf("dispatch of generation 2 while generation 1 runs: %v", err)
-	}
-	if err := reconcileFromAPI(t, r, api, prov); err != nil {
-		t.Fatalf("poll of the busy run: %v", err)
+	if n := logs.count(`"write"="record dispatch"`); n != 1 {
+		t.Fatalf("log lines for the record written after a retry = %d, want 1; logs: %q", n, logs.msgs)
 	}
 	got := readC1(t, api)
-	cond := findAppliedCondition(got.Status.Conditions)
-	if got.Status.Phase != vrouterv1.PhasePending || got.Status.ExecPID != 0 || cond == nil || cond.Reason != reasonApplyBusy {
-		t.Fatalf("status after the busy run = phase %q, execPID %d, condition %+v; want Pending, 0, reason %s",
-			got.Status.Phase, got.Status.ExecPID, cond, reasonApplyBusy)
+	if got.Status.ExecPID != 41 || got.Status.ObservedGeneration != 1 {
+		t.Fatalf("status after the dispatch = execPID %d, observedGeneration %d; want 41, 1",
+			got.Status.ExecPID, got.Status.ObservedGeneration)
 	}
 
 	prov.finish()
 	for i := range 3 {
 		if err := reconcileFromAPI(t, r, api, prov); err != nil {
-			t.Fatalf("reconcile %d after generation 1 ended: %v", i+1, err)
+			t.Fatalf("reconcile %d: %v", i+2, err)
 		}
 		prov.finish()
 	}
@@ -266,6 +285,180 @@ func TestSpecUpdateDuringDispatch_BusyRetryConvergesToNewestGeneration(t *testin
 	}
 	if a, b := prov.loadsOf("generation-1"), prov.loadsOf("generation-2"); a != 1 || b != 1 {
 		t.Fatalf("loads = generation-1 %d, generation-2 %d; want 1 each", a, b)
+	}
+}
+
+// A reboot forces a new apply of a generation that is already observed. A
+// metadata change while ExecScript runs rejects the first write of the
+// record; the newer copy shows no other dispatch, so the record is written
+// again and the pid is kept.
+func TestRebootReapplyWithMetadataChange_KeepsPID(t *testing.T) {
+	r, api := newFakeReconciler(t, lockTestConfig(vrouterv1.PhaseApplied, 0))
+	prov := newGuestLockProvider()
+	prov.onExec = func() {
+		prov.onExec = nil
+		cur := readC1(t, api)
+		cur.Labels = map[string]string{"touched": "true"}
+		if err := api.Update(context.Background(), cur); err != nil {
+			t.Errorf("label update: %v", err)
+		}
+	}
+	reboot := metav1.Now()
+	target := &vrouterv1.VRouterTarget{Status: vrouterv1.VRouterTargetStatus{LastRebootTime: &reboot}}
+
+	if _, err := r.checkReadyAndDispatch(t.Context(), readC1(t, api), prov, target); err != nil {
+		t.Fatalf("reboot-forced dispatch: %v", err)
+	}
+	got := readC1(t, api)
+	if got.Status.ExecPID != 41 || got.Status.LastRebootHandledTime == nil {
+		t.Fatalf("status = execPID %d, lastRebootHandledTime %v; want 41 and the reboot time",
+			got.Status.ExecPID, got.Status.LastRebootHandledTime)
+	}
+}
+
+// The spec changes after the dispatch record and before the poll records the
+// result. The guest agent has released the result once it was read, so a
+// dropped record would leave a pid that only gives errors until the apply
+// timeout marks the config Failed. The result is recorded on the newer copy.
+func TestSpecUpdateBeforeResultRecord_RecordsResult(t *testing.T) {
+	r, api := newFakeReconciler(t, lockTestConfig(vrouterv1.PhaseApplying, 41))
+	prov := newGuestLockProvider()
+	prov.releasedAsError = true
+	prov.done[41] = &providertypes.ExecStatus{Exited: true}
+	prov.onResult = func() {
+		prov.onResult = nil
+		bumpSpec(t, api, "generation-2", 2)
+	}
+
+	if err := reconcileFromAPI(t, r, api, prov); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	got := readC1(t, api)
+	cond := findAppliedCondition(got.Status.Conditions)
+	if got.Status.Phase != vrouterv1.PhaseApplied || got.Status.ExecPID != 0 || cond == nil ||
+		cond.Status != metav1.ConditionTrue || cond.ObservedGeneration != 1 {
+		t.Fatalf("status after the poll = phase %q, execPID %d, condition %+v; want Applied, 0, True for generation 1",
+			got.Status.Phase, got.Status.ExecPID, cond)
+	}
+	if err := reconcileFromAPI(t, r, api, prov); err != nil {
+		t.Fatalf("dispatch of generation 2: %v", err)
+	}
+	if n := prov.loadsOf("generation-2"); n != 1 {
+		t.Fatalf("generation-2 loaded %d times, want 1", n)
+	}
+}
+
+// The result is written again on a newer copy only while that copy still
+// shows the exec that produced it.
+func TestResultRecord_DroppedWhenNewerCopyShowsNoExec(t *testing.T) {
+	r, api := newFakeReconciler(t, lockTestConfig(vrouterv1.PhaseApplying, 41))
+	prov := newGuestLockProvider()
+	prov.done[41] = &providertypes.ExecStatus{Exited: true}
+	prov.onResult = func() {
+		cur := readC1(t, api)
+		cur.Status.ExecPID = 0
+		cur.Status.Phase = vrouterv1.PhasePending
+		if err := api.Status().Update(context.Background(), cur); err != nil {
+			t.Errorf("status update: %v", err)
+		}
+	}
+
+	_, err := r.checkReadyAndDispatch(t.Context(), readC1(t, api), prov, &vrouterv1.VRouterTarget{})
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("poll = %v, want a conflict", err)
+	}
+	if got := readC1(t, api); got.Status.Phase != vrouterv1.PhasePending {
+		t.Fatalf("phase = %q, want Pending (no result written on a copy without the exec)", got.Status.Phase)
+	}
+}
+
+// A stale copy from before the dispatch reaches the next reconcile while the
+// first run still holds the guest lock. The second script exits busy; the
+// newer copy shows the first dispatch, so the second record is dropped and
+// the status keeps the first pid.
+func TestStaleDispatchWhileFirstRuns_KeepsFirstPID(t *testing.T) {
+	cfg := lockTestConfig(vrouterv1.PhasePending, 0)
+	cfg.Status.ObservedGeneration = 0
+	r, api := newFakeReconciler(t, cfg)
+	prov := newGuestLockProvider()
+
+	stale := readC1(t, api)
+	if err := reconcileFromAPI(t, r, api, prov); err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	_, err := r.checkReadyAndDispatch(t.Context(), stale, prov, &vrouterv1.VRouterTarget{})
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("dispatch from the stale copy = %v, want a conflict on its record", err)
+	}
+	if got := readC1(t, api); got.Status.ExecPID != 41 {
+		t.Fatalf("execPID = %d, want the first pid 41", got.Status.ExecPID)
+	}
+	prov.finish()
+	if err := reconcileFromAPI(t, r, api, prov); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	if got := readC1(t, api); got.Status.Phase != vrouterv1.PhaseApplied || prov.totalLoads() != 1 {
+		t.Fatalf("final = phase %q, %d loads; want Applied, 1", got.Status.Phase, prov.totalLoads())
+	}
+}
+
+// Another config's apply run holds the guest lock. Each dispatch of this
+// config exits busy, which is no failure: the config goes back to Pending,
+// and the RouterBusy condition keeps the time since when the router is busy
+// across the retries. Once the other run ends, the apply loads and the
+// condition goes away.
+func TestBusyRouter_ShowsSinceAndRetriesUntilFree(t *testing.T) {
+	cfg := lockTestConfig(vrouterv1.PhasePending, 0)
+	cfg.Status.ObservedGeneration = 0
+	r, api := newFakeReconciler(t, cfg)
+	prov := newGuestLockProvider()
+	prov.holder = 99
+
+	var since metav1.Time
+	for round := range 2 {
+		if err := reconcileFromAPI(t, r, api, prov); err != nil {
+			t.Fatalf("round %d dispatch: %v", round+1, err)
+		}
+		if err := reconcileFromAPI(t, r, api, prov); err != nil {
+			t.Fatalf("round %d poll: %v", round+1, err)
+		}
+		got := readC1(t, api)
+		applied := findAppliedCondition(got.Status.Conditions)
+		busy := meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionRouterBusy)
+		if got.Status.Phase != vrouterv1.PhasePending || applied == nil || applied.Reason != reasonApplyBusy ||
+			busy == nil || busy.Status != metav1.ConditionTrue {
+			t.Fatalf("round %d: phase %q, Applied %+v, RouterBusy %+v; want Pending, ApplyBusy, True",
+				round+1, got.Status.Phase, applied, busy)
+		}
+		if !strings.Contains(got.Status.Message, "since "+busy.LastTransitionTime.UTC().Format(time.RFC3339)) {
+			t.Fatalf("round %d: message %q does not say since when the router is busy", round+1, got.Status.Message)
+		}
+		if round == 0 {
+			// Move the start of the busy time an hour back, so that a reset
+			// of it in round 2 shows within the same second.
+			since = metav1.NewTime(busy.LastTransitionTime.Add(-time.Hour))
+			busy.LastTransitionTime = since
+			meta.SetStatusCondition(&got.Status.Conditions, *busy)
+			if err := api.Status().Update(t.Context(), got); err != nil {
+				t.Fatal(err)
+			}
+		} else if !busy.LastTransitionTime.Equal(&since) {
+			t.Fatalf("busy since moved from %v to %v, want it kept across retries", since, busy.LastTransitionTime)
+		}
+	}
+
+	prov.finish()
+	for i := range 2 {
+		if err := reconcileFromAPI(t, r, api, prov); err != nil {
+			t.Fatalf("reconcile %d after the router is free: %v", i+1, err)
+		}
+		prov.finish()
+	}
+	got := readC1(t, api)
+	if got.Status.Phase != vrouterv1.PhaseApplied || prov.totalLoads() != 1 ||
+		meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionRouterBusy) != nil {
+		t.Fatalf("final = phase %q, %d loads, conditions %+v; want Applied, 1, no RouterBusy",
+			got.Status.Phase, prov.totalLoads(), got.Status.Conditions)
 	}
 }
 

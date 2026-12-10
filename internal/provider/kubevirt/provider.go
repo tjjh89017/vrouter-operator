@@ -331,6 +331,7 @@ func (p *Provider) GetExecStatus(ctx context.Context, pid int64) (*providertypes
 	if st.Exited {
 		st.ExitCode, st.Signal = qga.ExitResult(result.Return.ExitCode, result.Return.Signal)
 	}
+	qga.MarkApplyBusy(st)
 	return st, nil
 }
 

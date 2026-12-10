@@ -34,6 +34,11 @@ const (
 // Status=True when phase=Applied; Status=False when phase=Failed or Applying.
 const ConditionApplied = "Applied"
 
+// ConditionRouterBusy is True on a VRouterConfig while its dispatches find
+// another apply run holding the guest lock on the router. Its
+// lastTransitionTime tells since when.
+const ConditionRouterBusy = "RouterBusy"
+
 // ConditionReady is the condition type for VRouterBinding.
 // Status=True when all VRouterConfigs were reconciled successfully; Status=False on any reconcile error.
 const ConditionReady = "Ready"
