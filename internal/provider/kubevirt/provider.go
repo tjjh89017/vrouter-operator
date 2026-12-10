@@ -54,6 +54,10 @@ type Clients struct {
 	// ExecTimeout bounds each pod exec; rest.Config.Timeout does not apply
 	// to the exec stream. Zero means no bound.
 	ExecTimeout time.Duration
+	// ExecOutputLimit bounds the bytes kept from each of stdout and stderr
+	// of a pod exec. Passing it stops the exec with an error. Zero means no
+	// bound.
+	ExecOutputLimit int
 }
 
 // LocalClients returns Clients for the cluster the operator runs in. reader is
@@ -294,7 +298,7 @@ func (p *Provider) runQGA(ctx context.Context, agentCmd string) (string, error) 
 	stdout, stderr, err := p.execInPod(ctx, pod.Namespace, pod.Name,
 		[]string{"virsh", "qemu-agent-command", domain, agentCmd})
 	if err != nil {
-		return "", fmt.Errorf("virsh exec failed (stderr: %s): %w", stderr, err)
+		return "", fmt.Errorf("virsh exec failed (stderr: %s): %w", truncateForError(stderr), err)
 	}
 
 	// QGA errors are returned as JSON {"error": {...}} in stdout.
@@ -342,6 +346,10 @@ func (p *Provider) execInPod(ctx context.Context, namespace, podName string, com
 		ctx, cancel = context.WithTimeout(ctx, p.clients.ExecTimeout)
 		defer cancel()
 	}
+	// client-go only logs a write error of the output copy and keeps
+	// reading, so a buffer past its limit cancels the exec itself.
+	ctx, cancelCause := context.WithCancelCause(ctx)
+	defer cancelCause(nil)
 	req := p.clients.Clientset.CoreV1().RESTClient().Post().
 		Resource("pods").
 		Name(podName).
@@ -358,32 +366,66 @@ func (p *Provider) execInPod(ctx context.Context, namespace, podName string, com
 	if err != nil {
 		return "", "", fmt.Errorf("WebSocket executor: %w", err)
 	}
-	var stdout, stderr lockedBuffer
+	stdout := &limitedBuffer{name: "stdout", limit: p.clients.ExecOutputLimit, onOverflow: cancelCause}
+	stderr := &limitedBuffer{name: "stderr", limit: p.clients.ExecOutputLimit, onOverflow: cancelCause}
 	err = exec.StreamWithContext(ctx, remotecommand.StreamOptions{
-		Stdout: &stdout,
-		Stderr: &stderr,
+		Stdout: stdout,
+		Stderr: stderr,
 	})
+	if cause := context.Cause(ctx); err != nil && errors.Is(cause, errExecOutputTooLarge) {
+		err = cause
+	}
 	return stdout.String(), stderr.String(), explainUpgradeFailure(err)
 }
 
-// lockedBuffer is a bytes.Buffer safe for concurrent use. When the context
-// ends, StreamWithContext returns while client-go's copy goroutines may still
-// write the last bytes.
-type lockedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+// errExecOutputTooLarge reports that a pod exec passed ExecOutputLimit.
+var errExecOutputTooLarge = errors.New("pod exec output too large")
+
+// limitedBuffer is a bytes.Buffer safe for concurrent use, because when the
+// context ends, StreamWithContext returns while client-go's copy goroutines
+// may still write. With a non-zero limit it keeps at most limit bytes and
+// calls onOverflow once when a write would pass the limit.
+type limitedBuffer struct {
+	name       string
+	limit      int
+	onOverflow context.CancelCauseFunc
+	mu         sync.Mutex
+	buf        bytes.Buffer
+	overflowed bool
 }
 
-func (b *lockedBuffer) Write(p []byte) (int, error) {
+func (b *limitedBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.overflowed {
+		return 0, errExecOutputTooLarge
+	}
+	if b.limit > 0 && b.buf.Len()+len(p) > b.limit {
+		b.overflowed = true
+		err := fmt.Errorf("%w: %s passed %d bytes", errExecOutputTooLarge, b.name, b.limit)
+		b.onOverflow(err)
+		return 0, err
+	}
 	return b.buf.Write(p)
 }
 
-func (b *lockedBuffer) String() string {
+func (b *limitedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+// maxErrorStderr is how much of an exec's stderr goes into an error text. The
+// error can end up in a status condition message, which the CRD limits to
+// 32768 characters.
+const maxErrorStderr = 2048
+
+// truncateForError shortens s to maxErrorStderr bytes and marks the cut.
+func truncateForError(s string) string {
+	if len(s) <= maxErrorStderr {
+		return s
+	}
+	return fmt.Sprintf("%s...(truncated, %d bytes total)", s[:maxErrorStderr], len(s))
 }
 
 // explainUpgradeFailure adds the version requirement to a WebSocket upgrade

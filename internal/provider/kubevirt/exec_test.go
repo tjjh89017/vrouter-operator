@@ -19,6 +19,7 @@ package kubevirt
 import (
 	"crypto/sha1" //nolint:gosec // required by the WebSocket handshake (RFC 6455)
 	"encoding/base64"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -267,5 +268,97 @@ func TestExecInPod_VersionHintOnlyForOlderServers(t *testing.T) {
 				t.Fatalf("version hint = %v, want %v; error = %v", got, tt.wantHint, err)
 			}
 		})
+	}
+}
+
+// wsBinaryFrame encodes payload as one unmasked server-to-client binary frame.
+func wsBinaryFrame(payload []byte) []byte {
+	n := len(payload)
+	frame := make([]byte, 0, 10+n)
+	switch {
+	case n < 126:
+		frame = append(frame, 0x82, byte(n))
+	case n <= 0xFFFF:
+		frame = append(frame, 0x82, 126, byte(n>>8), byte(n))
+	default:
+		frame = append(frame, 0x82, 127, 0, 0, 0, 0, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
+	}
+	return append(frame, payload...)
+}
+
+// floodingServer completes the v5 upgrade and then streams stdout frames
+// until the client closes the connection.
+func floodingServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	conns := &serverConns{}
+	chunk := append([]byte{1}, []byte(strings.Repeat("x", 32<<10))...) // channel 1 = stdout
+	frame := wsBinaryFrame(chunk)
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get("Sec-Websocket-Key")
+		sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")) //nolint:gosec
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		conns.add(conn)
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+			"Sec-WebSocket-Accept: " + base64.StdEncoding.EncodeToString(sum[:]) + "\r\n" +
+			"Sec-WebSocket-Protocol: v5.channel.k8s.io\r\n\r\n")
+		if rw.Flush() != nil {
+			return
+		}
+		for {
+			if _, err := conn.Write(frame); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(func() {
+		conns.closeAll()
+		ts.Close()
+	})
+	return ts
+}
+
+// should stop an exec whose output passes ExecOutputLimit with a clear error,
+// well before the exec timeout, and keep at most the limit in memory.
+func TestExecInPod_OutputLimit(t *testing.T) {
+	const limit = 256 << 10
+	ts := floodingServer(t)
+	clients := testClients(t, ts.URL, 10*time.Second)
+	clients.ExecOutputLimit = limit
+	p := New(clients, "vm1", "ns")
+	start := time.Now()
+	stdout, _, err := p.execInPod(t.Context(), "ns", "virt-launcher-vm1", []string{"true"})
+	if err == nil || !errors.Is(err, errExecOutputTooLarge) || !strings.Contains(err.Error(), "stdout passed") {
+		t.Fatalf("error = %v, want an output-too-large error for stdout", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("execInPod took %v, want it stopped at the limit, not at the 10s timeout", elapsed)
+	}
+	if len(stdout) > limit {
+		t.Fatalf("kept %d bytes of stdout, want at most %d", len(stdout), limit)
+	}
+	assertNoExecGoroutines(t)
+}
+
+func TestRemoteClientCache_SetsExecOutputLimit(t *testing.T) {
+	if got := NewRemoteClientCache(newRemoteTestScheme(t)).execOutputLimit; got != RemoteExecOutputLimit {
+		t.Fatalf("execOutputLimit = %d, want %d", got, RemoteExecOutputLimit)
+	}
+}
+
+func TestTruncateForError(t *testing.T) {
+	short := strings.Repeat("e", maxErrorStderr)
+	if got := truncateForError(short); got != short {
+		t.Fatalf("truncateForError changed a %d-byte string", len(short))
+	}
+	long := strings.Repeat("e", 100000)
+	got := truncateForError(long)
+	if !strings.HasPrefix(got, short) || !strings.HasSuffix(got, "...(truncated, 100000 bytes total)") {
+		t.Fatalf("truncateForError(100000 bytes) = %q..., want %d bytes and a truncation marker", got[:40], maxErrorStderr)
+	}
+	if len(got) > maxErrorStderr+64 {
+		t.Fatalf("truncated length = %d, want about %d", len(got), maxErrorStderr)
 	}
 }
