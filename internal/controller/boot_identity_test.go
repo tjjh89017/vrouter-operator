@@ -494,3 +494,56 @@ func TestBootMissedBeforeFirstRead_ForcesOneReapply(t *testing.T) {
 		t.Fatalf("same boot again: dispatches = %d, want 0", n)
 	}
 }
+
+// should not dispatch a config that a target conflict blocks when the remote
+// target reboots, and should apply the active config of the target once.
+func TestBootChange_TargetConflictBlocksReapply(t *testing.T) {
+	handled := metav1.NewTime(conflictEpoch.Add(time.Hour))
+	older := conflictConfig("older", 0)
+	older.Status = vrouterv1.VRouterConfigStatus{
+		Phase: vrouterv1.PhaseApplied, ObservedGeneration: 1, LastRebootHandledTime: &handled,
+	}
+	younger := conflictConfig("younger", 1)
+	r, cl := newFakeReconciler(t, older, younger)
+	target := remoteTarget(vrouterv1.VRouterTargetStatus{BootID: bootA})
+	prov := &countingOKProvider{}
+
+	run := func(name string) {
+		t.Helper()
+		for range 4 {
+			cfg := fetchConfig(t, cl, name)
+			res, err := r.dispatchOrPoll(t.Context(), cfg, prov, target)
+			if err != nil {
+				t.Fatalf("dispatchOrPoll %s: %v", name, err)
+			}
+			if res.RequeueAfter == 0 {
+				return
+			}
+		}
+	}
+
+	run("younger")
+	run("older")
+	if prov.execCount != 0 {
+		t.Fatalf("before the reboot: dispatches = %d, want 0", prov.execCount)
+	}
+	expectTargetConflict(t, fetchConfig(t, cl, "younger"), "older")
+
+	reboot := metav1.NewTime(handled.Add(time.Minute))
+	target.Status.BootID, target.Status.LastRebootTime = bootB, &reboot
+	run("younger")
+	if prov.execCount != 0 {
+		t.Fatalf("blocked config after the reboot: dispatches = %d, want 0", prov.execCount)
+	}
+	expectTargetConflict(t, fetchConfig(t, cl, "younger"), "older")
+
+	run("older")
+	run("older")
+	run("younger")
+	if prov.execCount != 1 {
+		t.Fatalf("after the reboot: dispatches = %d, want 1 (the active config only)", prov.execCount)
+	}
+	if got := fetchConfig(t, cl, "older"); got.Status.Phase != vrouterv1.PhaseApplied {
+		t.Fatalf("older: phase %q, want Applied", got.Status.Phase)
+	}
+}
