@@ -19,6 +19,7 @@ package qga
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -29,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
 )
@@ -321,5 +323,22 @@ func TestGuestExec_RoundTrip(t *testing.T) {
 	if cmd.Execute != "guest-exec" || cmd.Arguments.Path != argv[0] || !slices.Equal(cmd.Arguments.Arg, argv[1:]) ||
 		!cmd.Arguments.CaptureOutput {
 		t.Errorf("command = %+v, want guest-exec of %q", cmd, argv)
+	}
+}
+
+// should give the removal after a failed transfer a context that does not
+// end with the context of the transfer, and that ends after CleanupTimeout.
+func TestCleanupContext_OutlivesCallerAndEnds(t *testing.T) {
+	parent, cancelParent := context.WithCancel(t.Context())
+	cancelParent()
+	before := time.Now()
+	ctx, cancel := CleanupContext(parent)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("cleanup context ended with its parent: %v", err)
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok || deadline.Before(before.Add(CleanupTimeout)) || deadline.After(time.Now().Add(CleanupTimeout)) {
+		t.Fatalf("cleanup deadline = %v (set %v), want %s from now", deadline, ok, CleanupTimeout)
 	}
 }
