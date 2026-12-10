@@ -42,7 +42,9 @@ var (
 	// `kind load`s the manager image into a throwaway Kind cluster. Set
 	// E2E_CLUSTER=k3s to target a pre-provisioned single-node k3s cluster (e.g.
 	// the KubeVirt CI job), in which case the image is imported into the node's
-	// containerd instead.
+	// containerd instead. Set E2E_CLUSTER=k3d to target a pre-provisioned k3d
+	// cluster (the external KubeVirt CI job); the image goes in through
+	// `k3d image import`.
 	e2eCluster = os.Getenv("E2E_CLUSTER")
 
 	// projectImage is the name of the image which will be build and loaded
@@ -68,11 +70,16 @@ var _ = BeforeSuite(func() {
 
 	// Make the freshly built image available to the target cluster. Kind loads it
 	// directly; a pre-provisioned k3s cluster imports it into the node containerd.
-	if e2eCluster == "k3s" {
+	switch e2eCluster {
+	case "k3s":
 		By("importing the manager(Operator) image into the k3s node containerd")
 		err = utils.LoadImageToK3sContainerd(projectImage)
 		ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to import the manager(Operator) image into k3s containerd")
-	} else {
+	case "k3d":
+		By("importing the manager(Operator) image into the k3d cluster")
+		err = utils.LoadImageToK3dCluster(projectImage)
+		ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to import the manager(Operator) image into k3d")
+	default:
 		By("loading the manager(Operator) image on Kind")
 		err = utils.LoadImageToKindClusterWithName(projectImage)
 		ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the manager(Operator) image into Kind")

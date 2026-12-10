@@ -1,0 +1,444 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package e2e
+
+import (
+	"encoding/base64"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+
+	"github.com/tjjh89017/vrouter-operator/test/utils"
+)
+
+// The external KubeVirt suite needs two clusters. The default cluster
+// (KUBECONFIG) runs the operator and has no KubeVirt. The remote cluster runs
+// KubeVirt and the guest VM; the operator reaches it only through a
+// kubeconfig Secret.
+//
+//   - E2E_REMOTE_KUBECONFIG: admin kubeconfig file of the remote cluster, used
+//     by the test itself.
+//   - E2E_REMOTE_API_SERVER: remote API server URL as seen from a pod in the
+//     operator cluster. It goes into the kubeconfig Secret.
+const (
+	// extLocalNS holds the VRouterTargets, VRouterConfigs and Secrets on the
+	// operator cluster.
+	extLocalNS = "default"
+	// extRemoteNS holds the VM and the remote identity on the remote cluster.
+	// It does not exist on the operator cluster.
+	extRemoteNS      = "vrouter-remote"
+	extVMName        = "vrouter-e2e-ext"
+	extRemoteSA      = "vrouter-remote"
+	extKubeconfigKey = "kubeconfig"
+)
+
+var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt-e2e"), func() {
+	// isolationWindow bounds each Consistently check.
+	const isolationWindow = 45 * time.Second
+
+	var (
+		remoteKubeconfig string
+		remoteServer     string
+		launcherPod      string
+		qgaDomain        string
+		// validKubeconfig holds a token. Never print it.
+		validKubeconfig []byte
+		remoteCAData    []byte
+	)
+
+	remoteKubectl := func(args ...string) *exec.Cmd {
+		return kubectlCmd(remoteKubeconfig, args...)
+	}
+
+	BeforeAll(func() {
+		remoteKubeconfig = os.Getenv("E2E_REMOTE_KUBECONFIG")
+		remoteServer = os.Getenv("E2E_REMOTE_API_SERVER")
+		if remoteKubeconfig == "" || remoteServer == "" {
+			Skip("external KubeVirt e2e requires E2E_REMOTE_KUBECONFIG and E2E_REMOTE_API_SERVER")
+		}
+
+		routerContainerDisk := os.Getenv("E2E_ROUTER_CONTAINERDISK")
+		if routerContainerDisk == "" {
+			routerContainerDisk = "dozenos-e2e:latest"
+		}
+		qgaDomain = fmt.Sprintf("%s_%s", extRemoteNS, extVMName)
+
+		By("reading the remote cluster CA from the remote admin kubeconfig")
+		var err error
+		remoteCAData, err = remoteClusterCA(remoteKubeconfig)
+		Expect(err).NotTo(HaveOccurred())
+
+		deployOperator()
+
+		By("creating the limited remote identity")
+		Expect(applyManifestTo(remoteKubeconfig, remoteIdentityManifest())).
+			To(Succeed(), "Failed to create the remote namespace, ServiceAccount and RBAC")
+
+		By("requesting a token for the remote ServiceAccount")
+		token, err := utils.Run(remoteKubectl("-n", extRemoteNS, "create", "token", extRemoteSA, "--duration=2h"))
+		Expect(err).NotTo(HaveOccurred(), "Failed to create a token for the remote ServiceAccount")
+		validKubeconfig, err = buildRemoteKubeconfig(remoteServer, remoteCAData, &clientcmdapi.AuthInfo{
+			Token: strings.TrimSpace(token),
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		launcherPod = bootRouterVMOn(remoteKubeconfig, extRemoteNS, extVMName, routerContainerDisk)
+	})
+
+	JustAfterEach(func() {
+		dumpExternalDiagnosticsOnFailure(remoteKubeconfig)
+	})
+
+	AfterAll(func() {
+		if remoteKubeconfig == "" || remoteServer == "" {
+			return
+		}
+		By("deleting the remote VirtualMachine and namespace")
+		_, _ = utils.Run(remoteKubectl("-n", extRemoteNS, "delete", "vm", extVMName, "--ignore-not-found"))
+		_, _ = utils.Run(remoteKubectl("delete", "namespace", extRemoteNS, "--ignore-not-found", "--wait=false"))
+	})
+
+	// deleteLocal removes operator-cluster objects created by one spec.
+	deleteLocal := func(kind string, names ...string) {
+		for _, n := range names {
+			_, _ = utils.Run(exec.Command("kubectl", "-n", extLocalNS, "delete", kind, n, "--ignore-not-found"))
+		}
+	}
+
+	expectGuestHostnameOnRemote := func(hostname string) {
+		Eventually(func(g Gomega) {
+			out, err := qgaGuestExecOn(remoteKubeconfig, extRemoteNS, launcherPod, qgaDomain, "/bin/hostname")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(strings.TrimSpace(out)).To(Equal(hostname),
+				"guest hostname does not reflect the applied config yet")
+		}, applyTimeout, applyPoll).Should(Succeed())
+	}
+
+	expectApplied := func(configName string) {
+		Eventually(func(g Gomega) {
+			generation := getJSONPath(g, configName, "{.metadata.generation}")
+			observedGeneration := getJSONPath(g, configName, "{.status.observedGeneration}")
+			applied := getJSONPath(g, configName, `{.status.conditions[?(@.type=="Applied")].status}`)
+			g.Expect(observedGeneration).To(Equal(generation), "observedGeneration has not caught up")
+			g.Expect(applied).To(Equal("True"), "Applied condition is not True yet")
+		}, applyTimeout, applyPoll).Should(Succeed())
+	}
+
+	It("runs the manager without KubeVirt CRDs on the operator cluster", func() {
+		By("checking that the operator cluster has no VirtualMachineInstance CRD")
+		out, err := utils.Run(exec.Command("kubectl", "get", "crd",
+			"virtualmachineinstances.kubevirt.io", "--ignore-not-found", "-o", "name"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(strings.TrimSpace(out)).To(BeEmpty(), "the operator cluster must not have KubeVirt CRDs")
+
+		By("checking that the controller-manager pod is Ready with zero restarts")
+		out, err = utils.Run(exec.Command("kubectl", "-n", namespace, "get", "pods",
+			"-l", "control-plane=controller-manager",
+			"-o", `jsonpath={range .items[*]}{.status.conditions[?(@.type=="Ready")].status}`+
+				`{" "}{.status.containerStatuses[*].restartCount}{"\n"}{end}`))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(strings.TrimSpace(out)).To(Equal("True 0"),
+			"expected one Ready controller-manager pod with zero restarts")
+
+		By("checking the manager log for the local VMI watch notice")
+		Eventually(func(g Gomega) {
+			logs, err := utils.Run(exec.Command("kubectl", "-n", namespace, "logs",
+				"deployment/vrouter-operator-controller-manager", "-c", "manager"))
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(logs).To(ContainSubstring("the local VMI watch is off"))
+		}, time.Minute, 5*time.Second).Should(Succeed())
+	})
+
+	It("applies a config to the VM in the remote cluster", func() {
+		const (
+			secretName = "ext-kubeconfig"
+			targetName = "ext-remote"
+			configName = "ext-remote-config"
+			hostname   = "vre2eext"
+		)
+		DeferCleanup(func() {
+			deleteLocal("vrouterconfig", configName)
+			deleteLocal("vroutertarget", targetName)
+			deleteLocal("secret", secretName)
+		})
+
+		Expect(applyManifest(kubeconfigSecretManifest(secretName, validKubeconfig))).
+			To(Succeed(), "Failed to create the kubeconfig Secret")
+		Expect(applyManifest(externalTargetManifest(targetName, secretName, extKubeconfigKey))).
+			To(Succeed(), "Failed to create the VRouterTarget")
+		Expect(applyManifest(vrouterConfigManifest(configName, extLocalNS, targetName, hostname))).
+			To(Succeed(), "Failed to create the VRouterConfig")
+
+		By("waiting for the VRouterTarget to report vmRunning=true")
+		Eventually(func(g Gomega) {
+			g.Expect(getTargetField(g, targetName, "{.status.vmRunning}")).To(Equal("true"))
+		}, 3*time.Minute, 5*time.Second).Should(Succeed())
+
+		By("waiting for the VRouterConfig to be Applied")
+		expectApplied(configName)
+
+		By("verifying the host-name in the remote guest via QGA")
+		expectGuestHostnameOnRemote(hostname)
+	})
+
+	It("does not reach the remote VM from a target without kubeconfig", func() {
+		const (
+			targetName = "ext-local"
+			configName = "ext-local-config"
+		)
+		DeferCleanup(func() {
+			deleteLocal("vrouterconfig", configName)
+			deleteLocal("vroutertarget", targetName)
+		})
+
+		Expect(applyManifest(externalTargetManifest(targetName, "", ""))).
+			To(Succeed(), "Failed to create the VRouterTarget")
+		Expect(applyManifest(vrouterConfigManifest(configName, extLocalNS, targetName, "vre2elocal"))).
+			To(Succeed(), "Failed to create the VRouterConfig")
+
+		By("checking that neither the target nor the config sees the remote VM")
+		Consistently(func(g Gomega) {
+			g.Expect(getTargetField(g, targetName, "{.status.vmRunning}")).NotTo(Equal("true"))
+			g.Expect(getJSONPathTolerant(g, configName, `{.status.conditions[?(@.type=="Applied")].status}`)).
+				NotTo(Equal("True"))
+		}, isolationWindow, 5*time.Second).Should(Succeed())
+	})
+
+	It("rejects a tokenFile kubeconfig and recovers when the Secret is fixed", func() {
+		const (
+			secretName = "ext-rotate"
+			targetName = "ext-rotate"
+			configName = "ext-rotate-config"
+			hostname   = "vre2erotate"
+		)
+		DeferCleanup(func() {
+			deleteLocal("vrouterconfig", configName)
+			deleteLocal("vroutertarget", targetName)
+			deleteLocal("secret", secretName)
+		})
+
+		rejected, err := buildRemoteKubeconfig(remoteServer, remoteCAData, &clientcmdapi.AuthInfo{
+			TokenFile: "/var/run/secrets/kubernetes.io/serviceaccount/token",
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(applyManifest(kubeconfigSecretManifest(secretName, rejected))).
+			To(Succeed(), "Failed to create the kubeconfig Secret")
+		Expect(applyManifest(externalTargetManifest(targetName, secretName, extKubeconfigKey))).
+			To(Succeed(), "Failed to create the VRouterTarget")
+		Expect(applyManifest(vrouterConfigManifest(configName, extLocalNS, targetName, hostname))).
+			To(Succeed(), "Failed to create the VRouterConfig")
+
+		By("waiting for the manager to log the tokenFile rejection")
+		Eventually(func(g Gomega) {
+			logs, err := utils.Run(exec.Command("kubectl", "-n", namespace, "logs",
+				"deployment/vrouter-operator-controller-manager", "-c", "manager"))
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(logs).To(ContainSubstring("tokenFile is not allowed: only inline credentials are accepted"))
+		}, 2*time.Minute, 5*time.Second).Should(Succeed())
+
+		By("checking that the rejected kubeconfig never applies the config")
+		Consistently(func(g Gomega) {
+			g.Expect(getTargetField(g, targetName, "{.status.vmRunning}")).NotTo(Equal("true"))
+			g.Expect(getJSONPathTolerant(g, configName, `{.status.conditions[?(@.type=="Applied")].status}`)).
+				NotTo(Equal("True"))
+		}, 30*time.Second, 5*time.Second).Should(Succeed())
+
+		By("replacing the Secret data with the valid kubeconfig")
+		Expect(applyManifest(kubeconfigSecretManifest(secretName, validKubeconfig))).
+			To(Succeed(), "Failed to update the kubeconfig Secret")
+
+		By("waiting for the VRouterConfig to be Applied")
+		expectApplied(configName)
+
+		By("verifying the host-name in the remote guest via QGA")
+		expectGuestHostnameOnRemote(hostname)
+	})
+
+	It("rejects a target with an empty kubeconfig Secret key at admission", func() {
+		const targetName = "ext-empty-key"
+		DeferCleanup(func() { deleteLocal("vroutertarget", targetName) })
+
+		err := applyManifest(externalTargetManifest(targetName, "ext-kubeconfig", ""))
+		Expect(err).To(HaveOccurred(), "the webhook accepted an empty secretRef.key")
+		Expect(err.Error()).To(ContainSubstring("provider.kubevirt.kubeconfig.secretRef.key must be set"))
+	})
+})
+
+// remoteClusterCA returns the certificate-authority-data of the current
+// context's cluster in the kubeconfig file at path.
+func remoteClusterCA(path string) ([]byte, error) {
+	cfg, err := clientcmd.LoadFromFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("load remote kubeconfig: %w", err)
+	}
+	kctx, ok := cfg.Contexts[cfg.CurrentContext]
+	if !ok {
+		return nil, fmt.Errorf("remote kubeconfig current-context %q not found", cfg.CurrentContext)
+	}
+	cluster, ok := cfg.Clusters[kctx.Cluster]
+	if !ok || len(cluster.CertificateAuthorityData) == 0 {
+		return nil, fmt.Errorf("remote kubeconfig cluster %q has no certificate-authority-data", kctx.Cluster)
+	}
+	return cluster.CertificateAuthorityData, nil
+}
+
+// buildRemoteKubeconfig returns a kubeconfig with one context, one cluster
+// (server and inline CA data) and the given user.
+func buildRemoteKubeconfig(server string, caData []byte, user *clientcmdapi.AuthInfo) ([]byte, error) {
+	cfg := clientcmdapi.NewConfig()
+	cfg.Clusters["remote"] = &clientcmdapi.Cluster{Server: server, CertificateAuthorityData: caData}
+	cfg.AuthInfos["vrouter-remote"] = user
+	cfg.Contexts["remote"] = &clientcmdapi.Context{Cluster: "remote", AuthInfo: "vrouter-remote"}
+	cfg.CurrentContext = "remote"
+	return clientcmd.Write(*cfg)
+}
+
+// remoteIdentityManifest renders the remote namespace, a ServiceAccount and a
+// Role with only the permissions the KubeVirt provider needs.
+func remoteIdentityManifest() string {
+	return fmt.Sprintf(`apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[1]s
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: %[2]s
+  namespace: %[1]s
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: %[2]s
+  namespace: %[1]s
+rules:
+  - apiGroups: ["kubevirt.io"]
+    resources: ["virtualmachineinstances"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["get", "create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: %[2]s
+  namespace: %[1]s
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: %[2]s
+subjects:
+  - kind: ServiceAccount
+    name: %[2]s
+    namespace: %[1]s
+`, extRemoteNS, extRemoteSA)
+}
+
+// kubeconfigSecretManifest renders an Opaque Secret in extLocalNS that holds
+// kubeconfig under extKubeconfigKey. The manifest holds credentials; do not
+// log it.
+func kubeconfigSecretManifest(name string, kubeconfig []byte) string {
+	return fmt.Sprintf(`apiVersion: v1
+kind: Secret
+metadata:
+  name: %[1]s
+  namespace: %[2]s
+type: Opaque
+data:
+  %[3]s: %[4]s
+`, name, extLocalNS, extKubeconfigKey, base64.StdEncoding.EncodeToString(kubeconfig))
+}
+
+// externalTargetManifest renders a KubeVirt VRouterTarget in extLocalNS for VM
+// extVMName in extRemoteNS. A non-empty secretName adds kubeconfig.secretRef
+// with key.
+func externalTargetManifest(name, secretName, key string) string {
+	kubeconfig := ""
+	if secretName != "" {
+		kubeconfig = fmt.Sprintf(`
+      kubeconfig:
+        secretRef:
+          name: %s
+          key: %q`, secretName, key)
+	}
+	return fmt.Sprintf(`apiVersion: vrouter.kojuro.date/v1
+kind: VRouterTarget
+metadata:
+  name: %[1]s
+  namespace: %[2]s
+spec:
+  provider:
+    type: kubevirt
+    kubevirt:
+      name: %[3]s
+      namespace: %[4]s%[5]s
+`, name, extLocalNS, extVMName, extRemoteNS, kubeconfig)
+}
+
+// getTargetField reads a jsonpath expression off the named VRouterTarget in
+// extLocalNS.
+func getTargetField(g Gomega, name, jsonpath string) string {
+	out, err := utils.Run(exec.Command("kubectl", "-n", extLocalNS, "get", "vroutertarget", name,
+		"-o", fmt.Sprintf("jsonpath=%s", jsonpath)))
+	g.Expect(err).NotTo(HaveOccurred())
+	return strings.TrimSpace(out)
+}
+
+// dumpExternalDiagnosticsOnFailure writes the state of both clusters to the
+// GinkgoWriter when the current spec failed. It prints no Secret data.
+func dumpExternalDiagnosticsOnFailure(remoteKubeconfig string) {
+	if remoteKubeconfig == "" || !CurrentSpecReport().Failed() {
+		return
+	}
+	By("collecting external KubeVirt diagnostics for the failed spec")
+	_, _ = fmt.Fprintf(GinkgoWriter, "===== operator cluster =====\n")
+	dumpKubectl("get", "vroutertargets,vrouterconfigs", "-A", "-o", "yaml")
+	dumpKubectl("get", "secrets", "-n", "default")
+	dumpKubectl("get", "pods", "-A", "-o", "wide")
+	dumpKubectl("-n", namespace, "logs", "deployment/vrouter-operator-controller-manager",
+		"--all-containers", "--tail=300")
+	dumpKubectl("get", "events", "-A", "--sort-by=.lastTimestamp")
+
+	_, _ = fmt.Fprintf(GinkgoWriter, "===== remote cluster =====\n")
+	r := func(args ...string) {
+		dumpKubectl(append([]string{"--kubeconfig", remoteKubeconfig}, args...)...)
+	}
+	r("get", "vm,vmi", "-A", "-o", "wide")
+	r("-n", extRemoteNS, "describe", "vmi")
+	r("-n", extRemoteNS, "logs", "-l", "kubevirt.io=virt-launcher", "--all-containers", "--tail=200")
+	r("-n", "kubevirt", "logs", "-l", "kubevirt.io=virt-handler", "--all-containers", "--tail=100")
+	r("-n", extRemoteNS, "get", "serviceaccount,role,rolebinding", "-o", "yaml")
+	as := fmt.Sprintf("--as=system:serviceaccount:%s:%s", extRemoteNS, extRemoteSA)
+	r("-n", extRemoteNS, "auth", "can-i", "get", "virtualmachineinstances.kubevirt.io", as)
+	r("-n", extRemoteNS, "auth", "can-i", "list", "pods", as)
+	r("-n", extRemoteNS, "auth", "can-i", "create", "pods/exec", as)
+	r("-n", extRemoteNS, "auth", "can-i", "get", "pods/exec", as)
+	r("get", "events", "-A", "--sort-by=.lastTimestamp")
+}
