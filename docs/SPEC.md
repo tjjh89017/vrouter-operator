@@ -61,11 +61,14 @@ type Provider interface {
 
 type ExecStatus struct {
     Exited   bool
-    ExitCode int
+    ExitCode int // code of a normal exit; -1 when the process has none
+    Signal   int // signal that ended the process, or 0
     Stdout   string
     Stderr   string
 }
 ```
+
+`ExecStatus.Succeeded()` is true only for a normal exit with code 0 (`Exited`, `Signal == 0`, `ExitCode == 0`). A QGA `guest-exec-status` reply for a process that a signal ended has `signal` and no `exitcode` (QEMU `qga/commands.c`, `WIFSIGNALED`). The KubeVirt and Proxmox providers read `exitcode` as optional: a missing `exitcode` gives `ExitCode = -1`, never 0, and `signal` fills `Signal`. The vrouter-daemon agent reports a signal death as exit code -1 (Go `exec.ExitError.ExitCode()`), so the daemon provider needs no signal field. The readiness probes (`CheckReady`, flavor detection) use the same rule: a probe command that a signal ended fails the probe even if its partial output looks ready.
 
 There is no separate `WriteFile` step on the interface: each provider's `ExecScript` renders the internal script (§7.4) from the raw `config`/`commands`/`save` it is given, then writes and executes it via QGA (KubeVirt, Proxmox) or hands the raw config to the remote agent to render and run (vrouter-daemon, §9.8) — script rendering is a provider-internal concern, not something the controller does upfront. The script destination path (`/tmp/vrouter-apply.sh`) and execution command (`/bin/vbash`) are fixed inside the KubeVirt/Proxmox providers.
 
@@ -695,14 +698,17 @@ onChange():
          generation check in step 6 before it ever runs — deadlock the
          config exactly like the "exec result lost" case, immune even to a
          spec update.
-       → exitCode == 0 and no failure marker in the apply output → clear execPID,
-         set phase=Applied, condition Applied=True (stamped with the generation
-         this exec was dispatched for), return nil
-       → exitCode != 0, OR a failure marker (Set failed / Commit failed /
-         Delete failed) is present in the apply output even with exitCode == 0
-         (a set-time validation failure still lets `commit` exit 0, see §7.4) →
-         clear execPID, set phase=Failed, condition Applied=False (stamped with
-         the generation this exec was dispatched for), return nil
+       → normal exit with exitCode == 0 (no signal) and no failure marker in
+         the apply output → clear execPID, set phase=Applied, condition
+         Applied=True (stamped with the generation this exec was dispatched
+         for), return nil
+       → exitCode != 0, OR the script was killed by a signal (message
+         "killed by signal N"), OR a failure marker (Set failed / Commit
+         failed / Delete failed) is present in the apply output even with
+         exitCode == 0 (a set-time validation failure still lets `commit` exit
+         0, see §7.4) → clear execPID, set phase=Failed, condition
+         Applied=False (reason ConfigFailed, stamped with the generation this
+         exec was dispatched for), return nil
 
   5. Check reboot: force re-apply only if target.status.lastRebootTime is newer
      than the last reboot this config has already dispatched an attempt for.
@@ -832,6 +838,7 @@ save
 - `commit` is always appended; `save` is conditional (default: true), controlled by `spec.save`
 - The script is written to a fixed path `/tmp/vrouter-apply.sh` (overwritten each time) then executed
 - **The guest exit code is not the sole success signal.** A `set` command that fails at set-time (e.g. an invalid interface address) prints an error to the output, but because the preceding `load` already left a committable diff, `commit` still exits 0 — so the exit code alone can mask the failure. The operator therefore also scans the combined apply output (stdout+stderr) for a curated list of router config validator failure markers (`Set failed`, `Commit failed`, `Delete failed`, matched case-insensitively) and reports `phase=Failed` on a match even when the exit code is 0. `set -e` in the apply script is not an option: the vyatta config-mode `set`/`load` functions return non-zero even on success, so it would abort valid configs.
+- **A script that a signal ended is Failed.** The OOM killer, a signal, or a guest shutdown can end the script before it prints a failure marker. QGA then reports a `signal` and no exit code, and the controller reports `phase=Failed` with `killed by signal N` (see `ExecStatus` in §2.2).
 
 ### 7.5 QGA Script Execution Flow
 

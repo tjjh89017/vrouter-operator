@@ -301,9 +301,9 @@ const (
 	channelError  byte = 3
 )
 
-// v5Server completes the v5 upgrade and then calls serve with the hijacked
-// connection.
-func v5Server(t *testing.T, serve func(conn net.Conn)) *httptest.Server {
+// v5Server completes the v5 upgrade and then calls serve with the exec
+// request and the hijacked connection.
+func v5Server(t *testing.T, serve func(r *http.Request, conn net.Conn)) *httptest.Server {
 	t.Helper()
 	conns := &serverConns{}
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -320,7 +320,7 @@ func v5Server(t *testing.T, serve func(conn net.Conn)) *httptest.Server {
 		if rw.Flush() != nil {
 			return
 		}
-		serve(conn)
+		serve(r, conn)
 	}))
 	t.Cleanup(func() {
 		conns.closeAll()
@@ -334,7 +334,7 @@ func v5Server(t *testing.T, serve func(conn net.Conn)) *httptest.Server {
 func floodingServer(t *testing.T, channel byte) *httptest.Server {
 	t.Helper()
 	frame := wsBinaryFrame(append([]byte{channel}, []byte(strings.Repeat("x", 32<<10))...))
-	return v5Server(t, func(conn net.Conn) {
+	return v5Server(t, func(_ *http.Request, conn net.Conn) {
 		for {
 			if _, err := conn.Write(frame); err != nil {
 				return
@@ -347,21 +347,27 @@ func floodingServer(t *testing.T, channel byte) *httptest.Server {
 // and then closes the connection.
 func scriptedExecServer(t *testing.T, stdout, stderr, status string) *httptest.Server {
 	t.Helper()
-	return v5Server(t, func(conn net.Conn) {
-		for _, f := range []struct {
-			channel byte
-			data    string
-		}{{channelStdout, stdout}, {channelStderr, stderr}, {channelError, status}} {
-			if f.data == "" {
-				continue
-			}
-			if _, err := conn.Write(wsBinaryFrame(append([]byte{f.channel}, f.data...))); err != nil {
-				return
-			}
-		}
-		_, _ = conn.Write([]byte{0x88, 0x02, 0x03, 0xE8}) // close frame, code 1000
-		_ = conn.Close()
+	return v5Server(t, func(_ *http.Request, conn net.Conn) {
+		writeExecResult(conn, stdout, stderr, status)
 	})
+}
+
+// writeExecResult sends stdout, stderr and the status JSON of one exec, and
+// then closes the connection.
+func writeExecResult(conn net.Conn, stdout, stderr, status string) {
+	for _, f := range []struct {
+		channel byte
+		data    string
+	}{{channelStdout, stdout}, {channelStderr, stderr}, {channelError, status}} {
+		if f.data == "" {
+			continue
+		}
+		if _, err := conn.Write(wsBinaryFrame(append([]byte{f.channel}, f.data...))); err != nil {
+			return
+		}
+	}
+	_, _ = conn.Write([]byte{0x88, 0x02, 0x03, 0xE8}) // close frame, code 1000
+	_ = conn.Close()
 }
 
 // should stop an exec whose output passes ExecOutputLimit with a clear error,

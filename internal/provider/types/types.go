@@ -21,6 +21,7 @@ package types
 import (
 	"context"
 	"errors"
+	"fmt"
 )
 
 // ErrExecResultLost is returned by GetExecStatus when the result of a
@@ -40,10 +41,27 @@ var ErrExecResultLost = errors.New("exec result lost (handle unknown to provider
 
 // ExecStatus represents the result of a previously started async script execution.
 type ExecStatus struct {
-	Exited   bool
+	Exited bool
+	// ExitCode is the code of a normal exit. It is -1 when the process
+	// exited without an exit code, for example because a signal ended it.
 	ExitCode int
-	Stdout   string
-	Stderr   string
+	// Signal is the number of the signal that ended the process, or 0.
+	Signal int
+	Stdout string
+	Stderr string
+}
+
+// Succeeded reports whether the process exited normally with exit code 0.
+func (s *ExecStatus) Succeeded() bool {
+	return s.Exited && s.Signal == 0 && s.ExitCode == 0
+}
+
+// ExitText describes how the process ended, for an error or status message.
+func (s *ExecStatus) ExitText() string {
+	if s.Signal != 0 {
+		return fmt.Sprintf("killed by signal %d", s.Signal)
+	}
+	return fmt.Sprintf("exitCode=%d", s.ExitCode)
 }
 
 // Provider abstracts virtualization backend operations for router management.

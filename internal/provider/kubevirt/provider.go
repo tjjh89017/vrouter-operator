@@ -151,8 +151,8 @@ func (p *Provider) detectFlavor(ctx context.Context) (flavor.Flavor, error) {
 }
 
 // runGuestExecCapture runs a guest-exec QGA command, polls guest-exec-status
-// until the process exits, and returns its base64-decoded stdout. A non-zero
-// exit code is reported as an error.
+// until the process exits, and returns its base64-decoded stdout. A process
+// that does not exit normally with code 0 is reported as an error.
 func (p *Provider) runGuestExecCapture(ctx context.Context, execCmd string) (string, error) {
 	resp, err := p.runQGA(ctx, execCmd)
 	if err != nil {
@@ -169,25 +169,15 @@ func (p *Provider) runGuestExecCapture(ctx context.Context, execCmd string) (str
 
 	// Poll until the process exits (completes quickly in practice).
 	for {
-		statusResp, err := p.runQGA(ctx, fmt.Sprintf(qga.CmdExecStatus, execResult.Return.PID))
+		st, err := p.GetExecStatus(ctx, execResult.Return.PID)
 		if err != nil {
-			return "", fmt.Errorf("guest-exec-status: %w", err)
+			return "", err
 		}
-		var statusResult struct {
-			Return struct {
-				Exited   bool   `json:"exited"`
-				ExitCode int    `json:"exitcode"`
-				OutData  string `json:"out-data"`
-			} `json:"return"`
-		}
-		if err := json.Unmarshal([]byte(statusResp), &statusResult); err != nil {
-			return "", fmt.Errorf("guest-exec-status parse: %w", err)
-		}
-		if statusResult.Return.Exited {
-			if statusResult.Return.ExitCode != 0 {
-				return "", fmt.Errorf("guest-exec exited non-zero (exitCode=%d)", statusResult.Return.ExitCode)
+		if st.Exited {
+			if !st.Succeeded() {
+				return "", fmt.Errorf("guest-exec failed (%s)", st.ExitText())
 			}
-			return decodeBase64OrEmpty(statusResult.Return.OutData)
+			return st.Stdout, nil
 		}
 		select {
 		case <-ctx.Done():
@@ -277,7 +267,8 @@ func (p *Provider) GetExecStatus(ctx context.Context, pid int64) (*providertypes
 	var result struct {
 		Return struct {
 			Exited   bool   `json:"exited"`
-			ExitCode int    `json:"exitcode"`
+			ExitCode *int   `json:"exitcode"`
+			Signal   *int   `json:"signal"`
 			OutData  string `json:"out-data"`
 			ErrData  string `json:"err-data"`
 		} `json:"return"`
@@ -287,12 +278,11 @@ func (p *Provider) GetExecStatus(ctx context.Context, pid int64) (*providertypes
 	}
 	stdout, _ := decodeBase64OrEmpty(result.Return.OutData)
 	stderr, _ := decodeBase64OrEmpty(result.Return.ErrData)
-	return &providertypes.ExecStatus{
-		Exited:   result.Return.Exited,
-		ExitCode: result.Return.ExitCode,
-		Stdout:   stdout,
-		Stderr:   stderr,
-	}, nil
+	st := &providertypes.ExecStatus{Exited: result.Return.Exited, Stdout: stdout, Stderr: stderr}
+	if st.Exited {
+		st.ExitCode, st.Signal = qga.ExitResult(result.Return.ExitCode, result.Return.Signal)
+	}
+	return st, nil
 }
 
 // runQGA runs a QGA JSON command via virsh qemu-agent-command inside the virt-launcher pod.

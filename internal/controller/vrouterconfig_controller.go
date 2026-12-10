@@ -395,7 +395,9 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 	// can mask the failure. Also scan the combined output for a curated
 	// failure marker and treat a match as a failure even when ExitCode == 0.
 	marker, markerFailed := qga.ApplyOutputIndicatesFailure(status.Stdout + "\n" + status.Stderr)
-	if status.ExitCode == 0 && !markerFailed {
+	// Succeeded also rejects a script that a signal ended: it has no exit
+	// code, and its output may stop before any failure marker.
+	if status.Succeeded() && !markerFailed {
 		now := metav1.Now()
 		cfg.Status.Phase = vrouterv1.PhaseApplied
 		cfg.Status.LastAppliedTime = &now
@@ -410,11 +412,11 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 		log.Info("config applied successfully")
 	} else {
 		stderr := providertypes.Truncate(strings.TrimSpace(status.Stderr), providertypes.MaxEmbeddedText)
-		if markerFailed && status.ExitCode == 0 {
+		if markerFailed && status.Succeeded() {
 			cfg.Status.Message = statusMessage(fmt.Sprintf("apply reported failure (%s) despite exitCode=0; stderr=%s",
 				marker, stderr))
 		} else {
-			cfg.Status.Message = statusMessage(fmt.Sprintf("exitCode=%d stderr=%s", status.ExitCode, stderr))
+			cfg.Status.Message = statusMessage(fmt.Sprintf("%s stderr=%s", status.ExitText(), stderr))
 		}
 		cfg.Status.Phase = vrouterv1.PhaseFailed
 		meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
@@ -424,7 +426,7 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 			Message:            cfg.Status.Message,
 			ObservedGeneration: cfg.Status.ObservedGeneration,
 		})
-		log.Info("config apply failed", "exitCode", status.ExitCode, "marker", marker, "stderr", status.Stderr)
+		log.Info("config apply failed", "exitCode", status.ExitCode, "signal", status.Signal, "marker", marker, "stderr", status.Stderr)
 	}
 	return ctrl.Result{}, r.Status().Patch(ctx, cfg, patch)
 }

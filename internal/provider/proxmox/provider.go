@@ -248,8 +248,8 @@ func (p *Provider) CheckReady(ctx context.Context) error {
 			return fmt.Errorf("service substate status: %w", err)
 		}
 		if status.Exited {
-			if status.ExitCode != 0 {
-				return fmt.Errorf("systemctl show failed (exitCode=%d)", status.ExitCode)
+			if !status.Succeeded() {
+				return fmt.Errorf("systemctl show failed (%s)", status.ExitText())
 			}
 			substate := strings.TrimSpace(status.Stdout)
 			if substate != "exited" {
@@ -355,7 +355,8 @@ func (p *Provider) agentExecStatus(ctx context.Context, node string, pid int64) 
 	var result struct {
 		Data struct {
 			Exited   int    `json:"exited"`
-			ExitCode int    `json:"exitcode"`
+			ExitCode *int   `json:"exitcode"`
+			Signal   *int   `json:"signal"`
 			OutData  string `json:"out-data"`
 			ErrData  string `json:"err-data"`
 		} `json:"data"`
@@ -365,12 +366,11 @@ func (p *Provider) agentExecStatus(ctx context.Context, node string, pid int64) 
 	}
 	stdout, _ := decodeBase64OrRaw(result.Data.OutData)
 	stderr, _ := decodeBase64OrRaw(result.Data.ErrData)
-	return &providertypes.ExecStatus{
-		Exited:   result.Data.Exited != 0,
-		ExitCode: result.Data.ExitCode,
-		Stdout:   stdout,
-		Stderr:   stderr,
-	}, nil
+	st := &providertypes.ExecStatus{Exited: result.Data.Exited != 0, Stdout: stdout, Stderr: stderr}
+	if st.Exited {
+		st.ExitCode, st.Signal = qga.ExitResult(result.Data.ExitCode, result.Data.Signal)
+	}
+	return st, nil
 }
 
 // decodeBase64OrRaw decodes a base64 string; returns the raw string if decoding fails.
