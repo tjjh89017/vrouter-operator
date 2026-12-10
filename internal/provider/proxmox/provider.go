@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
@@ -57,8 +58,8 @@ type Provider struct {
 	tokenSecret string
 	vmid        int
 	cachedNode  string
-	// transferTimeout bounds the requests of one apply transfer. Zero means
-	// qga.TransferTimeout.
+	// transferTimeout bounds the requests of one apply transfer in parts.
+	// Zero means qga.TransferTimeout.
 	transferTimeout time.Duration
 }
 
@@ -272,26 +273,103 @@ func (p *Provider) CheckReady(ctx context.Context) error {
 const (
 	// maxFileWriteContent is the maxLength, in characters, of the content
 	// parameter of POST .../agent/file-write (qemu-server
-	// PVE/API2/Qemu/Agent.pm).
+	// PVE/API2/Qemu/Agent.pm). See issue #70.
 	maxFileWriteContent = 61440
 	// maxPostBody is the POST body limit of the PVE API daemon
 	// ($limit_max_post in libpve-http-server-perl before 5.2.1; 512 KiB from
-	// 5.2.1).
+	// 5.2.1). JSON escaping can push a body past it before the content limit.
 	maxPostBody = 64 << 10
-	// partBytes is the part of the transfer that one agent/file-write
-	// carries. The content goes base64 encoded with encode=0, and 46080
-	// bytes are exactly maxFileWriteContent base64 characters, which leave
-	// the body below maxPostBody whatever the data.
+	// partBytes is the part of a transfer in parts that one
+	// agent/file-write carries. The content goes base64 encoded with
+	// encode=0, and 46080 bytes are exactly maxFileWriteContent base64
+	// characters, which leave the body below maxPostBody whatever the data.
 	partBytes = maxFileWriteContent / 4 * 3
 )
 
-// ExecScript renders the vbash apply script, writes it compressed to new
-// part files for this call only via the Proxmox agent file-write endpoint,
-// one file-write per part, and starts it asynchronously via agent exec with
-// the start command that rebuilds and checks the script before it runs it.
+// checkFileWriteSize returns a *ScriptTooLargeError when PVE would refuse the
+// agent/file-write request for content with body payload.
+func checkFileWriteSize(content, payload []byte) error {
+	if n := utf8.RuneCount(content); n > maxFileWriteContent {
+		return &providertypes.ScriptTooLargeError{
+			Provider: "Proxmox",
+			Payload:  "rendered apply script",
+			Reason:   "maxLength of the agent/file-write content parameter",
+			Size:     n,
+			Limit:    maxFileWriteContent,
+			Unit:     "characters",
+		}
+	}
+	if len(payload) > maxPostBody {
+		return &providertypes.ScriptTooLargeError{
+			Provider: "Proxmox",
+			Payload:  "agent/file-write request body",
+			Reason:   "POST body limit of the PVE API before libpve-http-server-perl 5.2.1",
+			Size:     len(payload),
+			Limit:    maxPostBody,
+			Unit:     "bytes",
+		}
+	}
+	return nil
+}
+
+// ExecScript renders the vbash apply script, writes it to a new router file
+// for this call only via the Proxmox agent file-write endpoint, and executes
+// it asynchronously via agent exec.
 // Returns the PID for polling via GetExecStatus.
+//
+// A script that one agent/file-write carries takes this single call, the
+// same requests and the same file handling as before transfers in parts
+// existed. Only a larger script, which that call refuses, goes through
+// execScriptInParts. The two paths exist because the part path (encode=0,
+// several part files, the start command) has not run against a real Proxmox
+// VE host: a wrong assumption there must not break the scripts that fit in
+// one call.
 func (p *Provider) ExecScript(ctx context.Context, config, commands string, save bool) (int64, error) {
 	content, err := qga.RenderScript(config, commands, save)
+	if err != nil {
+		return 0, fmt.Errorf("render script: %w", err)
+	}
+	scriptPath, err := qga.NewScriptPath()
+	if err != nil {
+		return 0, err
+	}
+	payload, err := fileWritePayload(scriptPath, content)
+	if err != nil {
+		return 0, err
+	}
+	if err := checkFileWriteSize(content, payload); err != nil {
+		return p.execScriptInParts(ctx, config, commands, save)
+	}
+
+	node, err := p.resolveNode(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if err := p.agentFileWrite(ctx, node, payload); err != nil {
+		p.removeScript(ctx, node, scriptPath)
+		return 0, err
+	}
+	pid, err := p.agentExec(ctx, node, []string{"/bin/vbash", scriptPath})
+	if err != nil {
+		p.removeScript(ctx, node, scriptPath)
+		return 0, err
+	}
+	return pid, nil
+}
+
+// removeScript removes a script file that no run will start, best effort.
+// The stale-file sweep of a later apply script removes it if this fails.
+func (p *Provider) removeScript(ctx context.Context, node, scriptPath string) {
+	_, _ = p.agentExec(ctx, node, []string{"/bin/rm", "-f", "--", scriptPath})
+}
+
+// execScriptInParts renders the apply script for a transfer in parts,
+// writes it compressed to new part files for this call only, one
+// agent/file-write per part, and starts it via agent exec with the start
+// command that rebuilds and checks the script before it runs it. It returns
+// a *ScriptTooLargeError above qga.MaxScriptBytes before any request.
+func (p *Provider) execScriptInParts(ctx context.Context, config, commands string, save bool) (int64, error) {
+	content, err := qga.RenderTransferScript(config, commands, save)
 	if err != nil {
 		return 0, fmt.Errorf("render script: %w", err)
 	}
@@ -310,7 +388,7 @@ func (p *Provider) ExecScript(ctx context.Context, config, commands string, save
 	parts := make([]string, 0, len(chunks))
 	for i, chunk := range chunks {
 		parts = append(parts, tr.PartPath(i))
-		if err := p.agentFileWrite(tctx, node, parts[i], chunk); err != nil {
+		if err := p.agentFilePartWrite(tctx, node, parts[i], chunk); err != nil {
 			p.removeFiles(ctx, node, tr.CleanupArgs(parts))
 			return 0, qga.TransferError(tctx, fmt.Errorf("agent/file-write part %d of %d: %w", i+1, len(chunks), err))
 		}
@@ -363,10 +441,25 @@ func (p *Provider) agentPing(ctx context.Context, node string) error {
 	return err
 }
 
-// agentFileWrite writes data to the guest file path through the agent
+// fileWritePayload returns the agent/file-write request body that writes
+// content to path.
+func fileWritePayload(path string, content []byte) ([]byte, error) {
+	return json.Marshal(map[string]string{
+		"file":    path,
+		"content": string(content),
+	})
+}
+
+// agentFileWrite sends a fileWritePayload body to the agent file-write endpoint.
+func (p *Provider) agentFileWrite(ctx context.Context, node string, payload []byte) error {
+	_, err := p.post(ctx, fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/file-write", node, p.vmid), payload)
+	return err
+}
+
+// agentFilePartWrite writes data to the guest file path through the agent
 // file-write endpoint. The content goes base64 encoded with encode=0, so PVE
 // passes it to the guest agent as it is.
-func (p *Provider) agentFileWrite(ctx context.Context, node, path string, data []byte) error {
+func (p *Provider) agentFilePartWrite(ctx context.Context, node, path string, data []byte) error {
 	payload, err := json.Marshal(map[string]any{
 		"file":    path,
 		"content": base64.StdEncoding.EncodeToString(data),
@@ -375,8 +468,7 @@ func (p *Provider) agentFileWrite(ctx context.Context, node, path string, data [
 	if err != nil {
 		return err
 	}
-	_, err = p.post(ctx, fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/file-write", node, p.vmid), payload)
-	return err
+	return p.agentFileWrite(ctx, node, payload)
 }
 
 // agentExec runs a command asynchronously on the guest and returns the PID.

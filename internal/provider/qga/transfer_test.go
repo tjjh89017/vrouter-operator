@@ -35,11 +35,14 @@ import (
 	providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
 )
 
-// startFrame runs the start command of a transfer with sh, in a temporary
-// directory, with a fake vbash that records the script it runs.
+// startFrame runs the start command of a transfer in a temporary directory,
+// with the guest tools linked into its own bin directory, which is the whole
+// PATH of the start, and a fake vbash that records the script it runs.
 type startFrame struct {
 	t     *testing.T
 	dir   string
+	bin   string
+	sh    string
 	vbash string
 	ran   string
 	// pid is the process ID of the last start.
@@ -54,15 +57,66 @@ echo $$ > "$RAN.pid"
 exit "${RC:-0}"
 `
 
+// guestTools are the tools that the start program runs.
+var guestTools = []string{"sh", "cat", "gzip", "sha256sum", "rm"}
+
+// newStartFrame returns a frame whose bin directory links each guest tool to
+// the tool of this machine.
 func newStartFrame(t *testing.T) *startFrame {
 	t.Helper()
-	requireTools(t, "sh", "cat", "gzip", "sha256sum", "rm")
+	requireTools(t, guestTools...)
+	f := newEmptyFrame(t)
+	for _, tool := range guestTools {
+		p, _ := exec.LookPath(tool)
+		f.link(tool, p)
+	}
+	f.sh = filepath.Join(f.bin, "sh")
+	return f
+}
+
+// newBusyboxFrame returns a frame whose guest tools are the applets of
+// busybox, as on a router image without coreutils. It skips the test when
+// busybox is missing.
+func newBusyboxFrame(t *testing.T) *startFrame {
+	t.Helper()
+	busybox, err := exec.LookPath("busybox")
+	if err != nil {
+		t.Skip("busybox not available in test environment")
+	}
+	f := newEmptyFrame(t)
+	for _, tool := range guestTools {
+		f.link(tool, busybox)
+	}
+	f.sh = filepath.Join(f.bin, "sh")
+	return f
+}
+
+func newEmptyFrame(t *testing.T) *startFrame {
 	dir := t.TempDir()
-	f := &startFrame{t: t, dir: dir, vbash: filepath.Join(dir, "vbash"), ran: filepath.Join(dir, "ran")}
+	f := &startFrame{t: t, dir: filepath.Join(dir, "root"), bin: filepath.Join(dir, "bin"),
+		vbash: filepath.Join(dir, "vbash"), ran: filepath.Join(dir, "ran")}
+	for _, d := range []string{f.dir, f.bin} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := os.WriteFile(f.vbash, []byte(fakeVbash), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	return f
+}
+
+func (f *startFrame) link(tool, target string) {
+	if err := os.Symlink(target, filepath.Join(f.bin, tool)); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// removeTool takes a guest tool away.
+func (f *startFrame) removeTool(tool string) {
+	if err := os.Remove(filepath.Join(f.bin, tool)); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 // transfer prepares script with its script file in the frame directory and
@@ -95,8 +149,8 @@ func (f *startFrame) start(tr *Transfer, parts []string, rc string) (int, string
 		f.t.Fatalf("start command = %q, want /bin/sh -c with the start program", args[:2])
 	}
 	args[2] = startShell(f.vbash)
-	cmd := exec.Command("sh", args[1:]...)
-	cmd.Env = append(os.Environ(), "RAN="+f.ran, "RC="+rc)
+	cmd := exec.Command(f.sh, args[1:]...)
+	cmd.Env = []string{"PATH=" + f.bin, "RAN=" + f.ran, "RC=" + rc}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	err := cmd.Run()
@@ -116,6 +170,19 @@ func (f *startFrame) exists(p string) bool {
 	return err == nil
 }
 
+// files returns the names of the files left in the frame directory.
+func (f *startFrame) files() []string {
+	entries, err := os.ReadDir(f.dir)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
 // testScript returns a script of size bytes that compresses poorly, so that
 // it needs several parts.
 func testScript(size int) []byte {
@@ -130,25 +197,30 @@ func testScript(size int) []byte {
 }
 
 // should rebuild the whole script from several parts, run it, and leave no
-// part file behind.
+// transfer file behind, with the tools of GNU coreutils and of busybox.
 func TestStart_RunsScriptRebuiltFromParts(t *testing.T) {
-	f := newStartFrame(t)
-	script := testScript(200_000)
-	tr, parts := f.transfer(script, 4096)
-	if len(parts) < 10 {
-		t.Fatalf("%d parts, want a script that needs many", len(parts))
-	}
-	if code, stderr := f.start(tr, parts, "0"); code != 0 {
-		t.Fatalf("start exited %d, stderr %q; want 0", code, stderr)
-	}
-	ran, err := os.ReadFile(f.ran)
-	if err != nil || !bytes.Equal(ran, script) {
-		t.Fatalf("the run got %d bytes (err %v), want the script of %d bytes", len(ran), err, len(script))
-	}
-	for _, p := range parts {
-		if f.exists(p) {
-			t.Errorf("part %s still exists", p)
-		}
+	frames := map[string]func(*testing.T) *startFrame{"coreutils": newStartFrame, "busybox": newBusyboxFrame}
+	for name, newFrame := range frames {
+		t.Run(name, func(t *testing.T) {
+			f := newFrame(t)
+			script := testScript(200_000)
+			tr, parts := f.transfer(script, 4096)
+			if len(parts) < 10 {
+				t.Fatalf("%d parts, want a script that needs many", len(parts))
+			}
+			if code, stderr := f.start(tr, parts, "0"); code != 0 {
+				t.Fatalf("start exited %d, stderr %q; want 0", code, stderr)
+			}
+			ran, err := os.ReadFile(f.ran)
+			if err != nil || !bytes.Equal(ran, script) {
+				t.Fatalf("the run got %d bytes (err %v), want the script of %d bytes", len(ran), err, len(script))
+			}
+			// The fake vbash does not remove the script as the real script
+			// does, so only the script file stays.
+			if files := f.files(); !slices.Equal(files, []string{filepath.Base(tr.ScriptPath)}) {
+				t.Errorf("files after the start: %q, want only the script file", files)
+			}
+		})
 	}
 }
 
@@ -166,7 +238,7 @@ func TestStart_KeepsExitCodeOfScript(t *testing.T) {
 // that the process ID the provider polls is the one of the apply script.
 func TestStart_RunsScriptInStartedProcess(t *testing.T) {
 	f := newStartFrame(t)
-	// Parts of 8 bytes: the process ID stays the same across many parts.
+	// Parts of 8 bytes, so the start joins many parts.
 	tr, parts := f.transfer([]byte("echo hi\n"), 8)
 	if code, stderr := f.start(tr, parts, "0"); code != 0 {
 		t.Fatalf("start exited %d, stderr %q; want 0", code, stderr)
@@ -180,24 +252,64 @@ func TestStart_RunsScriptInStartedProcess(t *testing.T) {
 	}
 }
 
-// should neither run a script that does not match its sha256 nor keep it:
-// a wrong sum, a missing part, a part written twice, parts in the wrong
-// order and a part of another dispatch all fail.
-func TestStart_MismatchRunsNothingAndRemovesScript(t *testing.T) {
-	cases := map[string]func(tr *Transfer, parts []string) []string{
-		"wrong sum": func(tr *Transfer, parts []string) []string {
+// should neither run nor keep a script that did not arrive whole, and say
+// why with the marker of the case: the rebuild marker when the parts cannot
+// be joined or decompressed or a tool is missing, the mismatch marker when
+// the rebuilt script has another sha256. Data that gzip may or may not
+// reject (parts out of order, a part repeated) gives one of the two.
+func TestStart_FailedTransferRunsNothingAndSaysWhy(t *testing.T) {
+	const either = "either"
+	rebuild, mismatch := providertypes.TransferRebuildFailedMarker, providertypes.TransferMismatchMarker
+	cases := map[string]struct {
+		frame  func(*testing.T) *startFrame
+		change func(t *testing.T, f *startFrame, tr *Transfer, parts []string) []string
+		marker string
+	}{
+		"wrong sum": {newStartFrame, func(_ *testing.T, _ *startFrame, tr *Transfer, parts []string) []string {
 			tr.Sum = strings.Repeat("0", 64)
 			return parts
-		},
-		"missing part": func(_ *Transfer, parts []string) []string {
+		}, mismatch},
+		"wrong sum on busybox": {newBusyboxFrame, func(_ *testing.T, _ *startFrame, tr *Transfer, parts []string) []string {
+			tr.Sum = strings.Repeat("0", 64)
+			return parts
+		}, mismatch},
+		"part of another dispatch": {newStartFrame, func(t *testing.T, f *startFrame, tr *Transfer, parts []string) []string {
+			other, err := NewTransfer("test", []byte("echo other\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := filepath.Join(f.dir, filepath.Base(other.PartPath(0)))
+			if err := os.WriteFile(p, other.Data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return append(slices.Clone(parts), p)
+		}, mismatch},
+		"last part lost": {newStartFrame, func(t *testing.T, _ *startFrame, _ *Transfer, parts []string) []string {
+			if err := os.Remove(parts[len(parts)-1]); err != nil {
+				t.Fatal(err)
+			}
 			return parts[:len(parts)-1]
-		},
-		"parts out of order": func(_ *Transfer, parts []string) []string {
+		}, rebuild},
+		"part file missing": {newStartFrame, func(t *testing.T, _ *startFrame, _ *Transfer, parts []string) []string {
+			if err := os.Remove(parts[1]); err != nil {
+				t.Fatal(err)
+			}
+			return parts
+		}, rebuild},
+		"gzip missing": {newStartFrame, func(_ *testing.T, f *startFrame, _ *Transfer, parts []string) []string {
+			f.removeTool("gzip")
+			return parts
+		}, rebuild},
+		"sha256sum missing": {newStartFrame, func(_ *testing.T, f *startFrame, _ *Transfer, parts []string) []string {
+			f.removeTool("sha256sum")
+			return parts
+		}, rebuild},
+		"parts out of order": {newStartFrame, func(_ *testing.T, _ *startFrame, _ *Transfer, parts []string) []string {
 			swapped := slices.Clone(parts)
 			swapped[0], swapped[1] = swapped[1], swapped[0]
 			return swapped
-		},
-		"part written twice": func(_ *Transfer, parts []string) []string {
+		}, either},
+		"part written twice": {newStartFrame, func(t *testing.T, _ *startFrame, _ *Transfer, parts []string) []string {
 			// The data of the first part twice: one of its writes repeated.
 			data, err := os.ReadFile(parts[0])
 			if err != nil {
@@ -207,42 +319,67 @@ func TestStart_MismatchRunsNothingAndRemovesScript(t *testing.T) {
 				t.Fatal(err)
 			}
 			return parts
-		},
-		"part of another dispatch": func(tr *Transfer, parts []string) []string {
-			other, err := NewTransfer("test", []byte("echo other\n"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			p := filepath.Join(filepath.Dir(tr.ScriptPath), filepath.Base(other.PartPath(0)))
-			if err := os.WriteFile(p, other.Data, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			return append(slices.Clone(parts), p)
-		},
+		}, either},
 	}
-	for name, change := range cases {
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			f := newStartFrame(t)
+			f := tc.frame(t)
 			tr, parts := f.transfer(testScript(20_000), 4096)
-			started := change(tr, parts)
+			started := tc.change(t, f, tr, parts)
 			code, stderr := f.start(tr, started, "0")
-			if code != ScriptMismatchExitCode || !strings.Contains(stderr, ScriptMismatchMessage) {
-				t.Fatalf("start exited %d, stderr %q; want %d with the mismatch message",
-					code, stderr, ScriptMismatchExitCode)
+			st := providertypes.ExecStatus{Exited: true, ExitCode: code, Stderr: stderr}
+			_, isTransfer := st.TransferFailure()
+			hasRebuild, hasMismatch := hasLine(stderr, rebuild), hasLine(stderr, mismatch)
+			ok := (tc.marker == rebuild && hasRebuild && !hasMismatch) ||
+				(tc.marker == mismatch && hasMismatch && !hasRebuild) ||
+				(tc.marker == either && hasRebuild != hasMismatch)
+			if code != providertypes.TransferFailedExitCode || !ok || !isTransfer {
+				t.Fatalf("start exited %d, stderr %q; want %d with the marker %q",
+					code, stderr, providertypes.TransferFailedExitCode, tc.marker)
 			}
 			if f.exists(f.ran) {
 				t.Error("the script ran")
 			}
-			if f.exists(tr.ScriptPath) {
-				t.Error("the script file still exists")
-			}
-			for _, p := range started {
-				if f.exists(p) {
-					t.Errorf("part %s still exists", p)
-				}
+			if files := f.files(); len(files) != 0 {
+				t.Errorf("files after the failed start: %q, want none", files)
 			}
 		})
 	}
+}
+
+// should report a script file that cannot be written, as on a full disk or
+// a directory that is not writable, with the rebuild marker and the message
+// of the tool.
+func TestStart_UnwritableScriptSaysRebuildFailed(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into a directory without write permission")
+	}
+	f := newStartFrame(t)
+	tr, parts := f.transfer(testScript(20_000), 4096)
+	// The parts stay readable; only the script file cannot be created.
+	tr.ScriptPath = filepath.Join(f.dir, "ro", filepath.Base(tr.ScriptPath))
+	if err := os.Mkdir(filepath.Dir(tr.ScriptPath), 0o500); err != nil {
+		t.Fatal(err)
+	}
+	code, stderr := f.start(tr, parts, "0")
+	if code != providertypes.TransferFailedExitCode || !hasLine(stderr, providertypes.TransferRebuildFailedMarker) ||
+		!strings.Contains(stderr, "Permission denied") {
+		t.Fatalf("start exited %d, stderr %q; want %d with the tool error and the rebuild marker",
+			code, stderr, providertypes.TransferFailedExitCode)
+	}
+	if f.exists(f.ran) {
+		t.Error("the script ran")
+	}
+}
+
+// hasLine reports whether text has a line equal to line.
+func hasLine(text, line string) bool {
+	for l := range strings.Lines(text) {
+		if strings.TrimSuffix(l, "\n") == line {
+			return true
+		}
+	}
+	return false
 }
 
 // should compress the script and give the sha256 of the uncompressed script.

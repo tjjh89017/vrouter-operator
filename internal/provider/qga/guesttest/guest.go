@@ -120,8 +120,8 @@ func (g *Guest) Result(pid int64) (Result, bool) {
 }
 
 // Exec runs a guest command and returns its process ID. It knows rm -f of
-// files and the start program of the apply transfer; another command fails
-// the test.
+// files, vbash of a script file, and the start program of the apply
+// transfer; another command fails the test.
 func (g *Guest) Exec(argv []string) int64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -134,6 +134,15 @@ func (g *Guest) Exec(argv []string) int64 {
 			delete(g.files, p)
 		}
 		g.results[pid] = Result{}
+	case len(argv) == 2 && argv[0] == "/bin/vbash":
+		// The real apply script removes its own file when it runs.
+		if data, ok := g.files[argv[1]]; ok {
+			g.ran[pid] = data
+			delete(g.files, argv[1])
+			g.results[pid] = Result{}
+		} else {
+			g.results[pid] = Result{ExitCode: 127, Stderr: "/bin/vbash: " + argv[1] + ": No such file or directory"}
+		}
 	case len(argv) >= 6 && argv[0] == "/bin/sh" && argv[1] == "-c" && argv[3] == "sh":
 		g.results[pid] = g.start(pid, argv)
 	default:

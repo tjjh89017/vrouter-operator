@@ -83,37 +83,39 @@ func TransferError(ctx context.Context, err error) error {
 // of the apply script removes part files that no start removed.
 const PartSuffix = ".part"
 
-// ScriptMismatchExitCode is the exit code of a start whose rebuilt script
-// does not match the sha256 of the script the operator sent. The start
-// removes the script and runs nothing. Neither the shell nor the router's
-// configuration commands exit with it.
-const ScriptMismatchExitCode = 97
-
-// ScriptMismatchMessage is the text that such a start writes to stderr.
-const ScriptMismatchMessage = "the apply script rebuilt in the guest does not match the sha256 of the script " +
-	"the operator sent; it was removed and did not run"
-
 // vbashPath is the shell that runs the apply script on the router.
 const vbashPath = "/bin/vbash"
 
 // startShell returns the fixed shell program that StartArgs runs. Its
 // arguments are the script path, the sha256 of the script and the part paths
-// in order. It joins and decompresses the parts into the script file, removes
-// the parts, and runs the script with vbash only when the sha256 matches;
-// otherwise it removes the script and exits with ScriptMismatchExitCode. exec
-// keeps the process ID that the provider polls, so its exit status is the
-// exit status of the apply script. The program has no data from the
-// configuration in it.
+// in order.
+//
+// It joins the parts into one compressed file, decompresses that into the
+// script file and computes the sha256 of the script. Each step is checked on
+// its own, because sh has no pipefail: when one fails (a part is missing, the
+// data is not gzip, the disk is full, a tool is missing) it removes every
+// file and exits with TransferFailedExitCode and the rebuild marker. Only the
+// comparison of the sums gates the run: on a mismatch it removes every file
+// and exits with the mismatch marker. sha256sum reads standard input and
+// prints "<sum>  -" on GNU coreutils and on busybox alike; busybox has no
+// --status for -c. exec keeps the process ID that the provider polls, so its
+// exit status is the exit status of the apply script. The program has no
+// data from the configuration in it.
 func startShell(vbash string) string {
 	return `f=$1; sum=$2; shift 2
-cat -- "$@" | gzip -dc > "$f"
-rm -f -- "$@"
-if ! printf '%s  %s\n' "$sum" "$f" | sha256sum -c --status; then
+z=${f%` + ScriptSuffix + `}.gz` + PartSuffix + `
+if cat -- "$@" > "$z" && gzip -dc < "$z" > "$f" && got=$(sha256sum < "$f"); then
+  rm -f -- "$z" "$@"
+  if [ "${got%% *}" = "$sum" ]; then
+    exec ` + vbash + ` "$f"
+  fi
   rm -f -- "$f"
-  echo '` + ScriptMismatchMessage + `' >&2
-  exit ` + fmt.Sprint(ScriptMismatchExitCode) + `
+  echo '` + providertypes.TransferMismatchMarker + `' >&2
+  exit ` + fmt.Sprint(providertypes.TransferFailedExitCode) + `
 fi
-exec ` + vbash + ` "$f"
+rm -f -- "$z" "$f" "$@"
+echo '` + providertypes.TransferRebuildFailedMarker + `' >&2
+exit ` + fmt.Sprint(providertypes.TransferFailedExitCode) + `
 `
 }
 

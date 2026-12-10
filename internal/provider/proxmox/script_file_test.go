@@ -98,12 +98,17 @@ func (f *fakeGuestFS) handler(t *testing.T) http.Handler {
 			http.Error(w, "write failed", http.StatusInternalServerError)
 			return
 		}
-		if payload.Encode == nil || *payload.Encode != 0 {
-			t.Errorf("file-write encode = %v, want 0 for base64 content", payload.Encode)
-		}
-		data, err := base64.StdEncoding.DecodeString(payload.Content)
-		if err != nil {
-			t.Errorf("file-write content is not base64: %v", err)
+		// Without encode, PVE encodes the content itself and the file gets
+		// it as it is; with encode=0 the content is already base64.
+		data := []byte(payload.Content)
+		if payload.Encode != nil {
+			if *payload.Encode != 0 {
+				t.Errorf("file-write encode = %d, want 0 or none", *payload.Encode)
+			}
+			var err error
+			if data, err = base64.StdEncoding.DecodeString(payload.Content); err != nil {
+				t.Errorf("file-write content is not base64: %v", err)
+			}
 		}
 		if n == f.corruptWrite {
 			data[0]++
@@ -152,11 +157,15 @@ func (f *fakeGuestFS) handler(t *testing.T) http.Handler {
 }
 
 // configForScript returns a config that renders, with no commands and save
-// on, to a script of exactly size bytes. The config compresses poorly, so a
+// on, to a transfer script of exactly size bytes. The config compresses poorly, so a
 // large one needs several parts.
 func configForScript(t *testing.T, size int) string {
 	t.Helper()
-	n := size - scriptOverhead(t)
+	script, err := qga.RenderTransferScript("x", "", true)
+	if err != nil {
+		t.Fatalf("RenderTransferScript: %v", err)
+	}
+	n := size - (len(script) - 1)
 	b := make([]byte, 0, n)
 	for x := uint32(7); len(b) < n; {
 		x ^= x << 13
@@ -169,17 +178,6 @@ func configForScript(t *testing.T, size int) string {
 		}
 	}
 	return string(b)
-}
-
-// scriptOverhead returns the size of a script rendered with an empty-ish
-// config, minus that config, with no commands and save on.
-func scriptOverhead(t *testing.T) int {
-	t.Helper()
-	script, err := qga.RenderScript("x", "", true)
-	if err != nil {
-		t.Fatalf("RenderScript: %v", err)
-	}
-	return len(script) - 1
 }
 
 // should make each start run the script that the same dispatch wrote, also
@@ -305,8 +303,8 @@ func TestExecScript_CorruptPartRunsNothing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetExecStatus: %v", err)
 	}
-	if st.ExitCode != qga.ScriptMismatchExitCode || !strings.Contains(st.Stderr, qga.ScriptMismatchMessage) {
-		t.Fatalf("status = %+v, want exit %d with the mismatch message", st, qga.ScriptMismatchExitCode)
+	if _, ok := st.TransferFailure(); !ok {
+		t.Fatalf("status = %+v, want exit %d with a transfer marker", st, providertypes.TransferFailedExitCode)
 	}
 	if ran := f.guest.Ran(); len(ran) != 0 {
 		t.Errorf("scripts ran: %d, want none", len(ran))

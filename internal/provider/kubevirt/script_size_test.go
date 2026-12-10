@@ -32,7 +32,7 @@ import (
 // large one needs several writes.
 func configForScript(t *testing.T, size int) string {
 	t.Helper()
-	script, err := qga.RenderScript("x", "", true)
+	script, err := qga.RenderTransferScript("x", "", true)
 	if err != nil {
 		t.Fatalf("RenderScript: %v", err)
 	}
@@ -201,8 +201,8 @@ func TestExecScript_CorruptChunkRunsNothing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetExecStatus: %v", err)
 	}
-	if !st.Exited || st.ExitCode != qga.ScriptMismatchExitCode || !strings.Contains(st.Stderr, qga.ScriptMismatchMessage) {
-		t.Fatalf("status = %+v, want exit %d with the mismatch message", st, qga.ScriptMismatchExitCode)
+	if _, ok := st.TransferFailure(); !ok {
+		t.Fatalf("status = %+v, want exit %d with a transfer marker", st, providertypes.TransferFailedExitCode)
 	}
 	if ran := f.guest.Ran(); len(ran) != 0 {
 		t.Errorf("scripts ran: %d, want none", len(ran))
@@ -223,6 +223,11 @@ func TestExecScript_SmallScriptUsesOneWrite(t *testing.T) {
 	}
 	if writes := writeCalls(t, f); len(writes) != 1 {
 		t.Fatalf("%d writes, want 1", len(writes))
+	}
+	// Four pod execs, as before transfers in parts existed.
+	want := []string{"guest-file-open", "guest-file-write", "guest-file-close", "guest-exec"}
+	if calls := f.executed(); !slices.Equal(calls, want) {
+		t.Fatalf("guest calls = %v, want %v", calls, want)
 	}
 	if ran := f.guest.Ran()[pid]; !strings.Contains(string(ran), "set system host-name r1\n") {
 		t.Fatalf("the start ran %q, want the script with the config", ran)

@@ -242,7 +242,7 @@ func (p *Provider) writeChunk() int {
 // and checks the script before it runs it. Returns the guest-exec PID for
 // polling.
 func (p *Provider) ExecScript(ctx context.Context, config, commands string, save bool) (int64, error) {
-	content, err := qga.RenderScript(config, commands, save)
+	content, err := qga.RenderTransferScript(config, commands, save)
 	if err != nil {
 		return 0, fmt.Errorf("render script: %w", err)
 	}
