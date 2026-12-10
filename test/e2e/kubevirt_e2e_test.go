@@ -92,6 +92,11 @@ var _ = Describe("KubeVirt provider data path", Ordered, Label("kubevirt-e2e"), 
 		// fails to commit in-guest; it is created and cleaned up inside the
 		// failure-path It so it never perturbs the happy-path config CR.
 		failConfigName = "vrouter-e2e-kubevirt-fail"
+		// secondConfigName is a second VRouterConfig for the same
+		// VRouterTarget. Only the oldest config of a target is applied, so it
+		// waits until configName is deleted.
+		secondConfigName = "vrouter-e2e-kubevirt-second"
+		secondHostname   = "vre2esecond"
 
 		// appliedHostname is the deterministic system host-name the config sets.
 		// It is observable inside the guest: after `set system host-name` is
@@ -192,8 +197,49 @@ var _ = Describe("KubeVirt provider data path", Ordered, Label("kubevirt-e2e"), 
 		Expect(strings.TrimSpace(out)).To(Equal("700 root"), "mode and owner of the script directory")
 	})
 
-	// Item E3 appends the failure-path It(...) here, reusing the VM booted in
-	// BeforeAll and the qgaGuestExec/getJSONPath helpers below.
+	It("applies only the oldest VRouterConfig of a target, and the next one after the oldest is deleted", func() {
+		By("creating a second VRouterConfig for the same VRouterTarget")
+		Expect(applyManifest(vrouterConfigManifest(secondConfigName, kvNamespace, targetName, secondHostname))).
+			To(Succeed(), "Failed to create the second VRouterConfig")
+		DeferCleanup(func() {
+			_, _ = utils.Run(exec.Command(
+				"kubectl", "-n", kvNamespace,
+				"delete", "vrouterconfig", secondConfigName, "--ignore-not-found"))
+		})
+
+		By("waiting for the second config to report the target conflict, naming the first config")
+		Eventually(func(g Gomega) {
+			reason := getJSONPath(g, secondConfigName, `{.status.conditions[?(@.type=="Applied")].reason}`)
+			message := getJSONPath(g, secondConfigName, `{.status.conditions[?(@.type=="Applied")].message}`)
+			g.Expect(reason).To(Equal("TargetConflict"), "Applied reason; message %q", message)
+			g.Expect(message).To(ContainSubstring(kvNamespace + "/" + configName))
+			g.Expect(getJSONPath(g, secondConfigName, "{.status.phase}")).To(Equal("Pending"))
+		}, applyTimeout, applyPoll).Should(Succeed())
+
+		By("verifying the guest keeps the host-name of the first config")
+		Consistently(func(g Gomega) {
+			out, err := qgaGuestExec(kvNamespace, launcherPod, qgaDomain, "/bin/hostname")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(strings.TrimSpace(out)).To(Equal(appliedHostname))
+			g.Expect(getJSONPath(g, secondConfigName, "{.status.execPID}")).To(BeEmpty())
+		}, 15*time.Second, 5*time.Second).Should(Succeed())
+
+		By("deleting the first config")
+		_, err := utils.Run(exec.Command("kubectl", "-n", kvNamespace, "delete", "vrouterconfig", configName))
+		Expect(err).NotTo(HaveOccurred())
+
+		By("waiting for the second config to be applied in the guest")
+		Eventually(func(g Gomega) {
+			g.Expect(getJSONPath(g, secondConfigName, `{.status.conditions[?(@.type=="Applied")].status}`)).
+				To(Equal("True"))
+			out, err := qgaGuestExec(kvNamespace, launcherPod, qgaDomain, "/bin/hostname")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(strings.TrimSpace(out)).To(Equal(secondHostname))
+		}, applyTimeout, applyPoll).Should(Succeed())
+	})
+
+	// The failure-path spec runs after the configs above are deleted, so its
+	// config is the only one of the target and is applied.
 	It("marks the config Failed with Applied=False on a commit failure and does not auto-retry", func() {
 		By("creating a VRouterConfig whose commands pass `set` but fail at `commit` in-guest")
 		Expect(applyManifest(vrouterFailingConfigManifest(failConfigName, kvNamespace, targetName))).
@@ -605,6 +651,8 @@ type guestExecArguments struct {
 // stdout. It mirrors the operator's own runQGA: dispatch guest-exec inside the
 // virt-launcher `compute` container with virsh, poll guest-exec-status until the
 // process exits, then base64-decode out-data.
+//
+//nolint:unparam // path kept for other guest commands
 func qgaGuestExec(ns, launcher, domain, path string, args ...string) (string, error) {
 	return qgaGuestExecOn("", ns, launcher, domain, path, args...)
 }
