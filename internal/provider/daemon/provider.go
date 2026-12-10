@@ -64,24 +64,45 @@ type execEntry struct {
 // bounds the retry rate: one ApplyConfig call per config every 30 seconds.
 var unavailableRetryDelay = 30 * time.Second
 
+// holdBackRetryable delays the report of a failure that the controller
+// retries by unavailableRetryDelay from the start of its call.
+func holdBackRetryable(entry *execEntry, started time.Time) {
+	if errors.Is(entry.err, types.ErrApplyUnavailable) || errors.Is(entry.err, types.ErrApplyUnconfirmed) {
+		entry.reportAt = started.Add(unavailableRetryDelay)
+	}
+}
+
 // classifyApplyError maps the gRPC status of a failed ApplyConfig call to the
 // meaning of the failure for the controller. The vrouter-daemon server
 // answers InvalidArgument for a request without agent or payload, NotFound
 // for an agent that is not connected, Internal for a failure of its Redis
 // broker and DeadlineExceeded when the agent sends no result within
 // timeoutSeconds. A router that rejects the configuration is not an RPC
-// error: the response carries its exit code.
-func classifyApplyError(err error) error {
+// error: the response carries its exit code. callCtx is the context of the
+// call.
+func classifyApplyError(callCtx context.Context, err error) error {
 	text := types.Truncate(err.Error(), types.MaxEmbeddedText)
+	if callCtx.Err() != nil {
+		// The operator's own deadline passed with no answer at all: the
+		// daemon pod was lost during the call, or no pod serves the agent's
+		// queue. The agent may have run the apply.
+		return fmt.Errorf("%w: ApplyConfig: no answer from vrouter-daemon: %s", types.ErrApplyUnconfirmed, text)
+	}
 	switch status.Code(err) {
 	case codes.InvalidArgument, codes.FailedPrecondition, codes.OutOfRange, codes.PermissionDenied,
-		codes.Unauthenticated, codes.Unimplemented, codes.ResourceExhausted:
+		codes.Unauthenticated, codes.Unimplemented:
 		// The same request gets the same answer: the request is malformed,
-		// too large, not allowed, or the server lacks the method.
+		// not allowed, or the server lacks the method.
 		return fmt.Errorf("%w: ApplyConfig: %s", types.ErrApplyRejected, text)
+	case codes.ResourceExhausted:
+		// ExecScript checks the request size before the call. What is left
+		// is a response over the client's 4 MiB receive limit, after the
+		// apply ran, or an overloaded proxy.
+		return fmt.Errorf("%w: ApplyConfig: %s", types.ErrApplyUnconfirmed, text)
 	case codes.DeadlineExceeded:
-		// The agent may still run the apply; sending it again could start a
-		// second run of a configuration that hangs.
+		// The server's deadline: the agent sent no result within
+		// timeoutSeconds and may still run the apply; sending it again
+		// could start a second run of a configuration that hangs.
 		return fmt.Errorf("%w: ApplyConfig: %s", types.ErrApplyTimedOut, text)
 	default:
 		// Unavailable, NotFound, Internal, Aborted, Canceled, Unknown and the
@@ -205,18 +226,17 @@ func (p *Provider) ExecScript(_ context.Context, config, commands string, _ bool
 		})
 		if err == nil && !resp.Success && resp.ExitCode == 0 {
 			// The agent sets success whenever its apply exits 0. The server
-			// answers success false with exit code 0 only when it could not
-			// hand the configuration to the agent or got no answer from it.
-			err = fmt.Errorf("%w: ApplyConfig: vrouter-daemon did not deliver the configuration to agent %q: %s",
-				types.ErrApplyUnavailable, agentID, types.Truncate(resp.ErrorMessage, types.MaxEmbeddedText))
+			// answers success false with exit code 0 when it got no ack from
+			// the agent: it could not send the configuration, or the agent
+			// stream ended, which can happen after the agent ran the apply.
+			err = fmt.Errorf("%w: ApplyConfig: vrouter-daemon reported no result from agent %q: %s",
+				types.ErrApplyUnconfirmed, agentID, types.Truncate(resp.ErrorMessage, types.MaxEmbeddedText))
 		} else if err != nil {
-			err = classifyApplyError(err)
+			err = classifyApplyError(ctx, err)
 		}
 		if err != nil {
 			entry.err = err
-			if errors.Is(err, types.ErrApplyUnavailable) {
-				entry.reportAt = started.Add(unavailableRetryDelay)
-			}
+			holdBackRetryable(entry, started)
 			return
 		}
 

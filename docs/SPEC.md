@@ -761,8 +761,14 @@ onChange():
          set phase=Pending, condition Applied=False and RouterBusy=True (both
          reason DaemonUnavailable; RouterBusy keeps the last error and, in its
          lastTransitionTime, since when, across the next dispatches),
-         requeue(3s), so the same generation is dispatched again. All three
-         are fact records, retried on a conflict like the exec result.
+         requeue(3s), so the current generation is dispatched again. An
+         unconfirmed outcome (ErrApplyUnconfirmed: the router may have applied
+         the configuration) → the same reset with reason ApplyUnconfirmed, for
+         at most 3 dispatches of one generation (counted per generation and
+         target reboot); the third → phase=Failed, condition Applied=False
+         (reason ApplyUnconfirmed, message says that the router may have
+         applied the configuration), no retry. All of these are fact records,
+         retried on a conflict like the exec result.
        → normal exit with exitCode == 0 (no signal) and no failure marker in
          the apply output → clear execPID, set phase=Applied, condition
          Applied=True (stamped with the generation this exec was dispatched
@@ -837,8 +843,8 @@ onDelete():
 
 | Condition type | Status=True | Status=False |
 |----------------|-------------|--------------|
-| `RouterBusy` | the last dispatch found another apply run holding the guest lock on the router; lastTransitionTime is since when | (the condition is removed once a result is recorded, the config is marked Failed, or a target conflict is recorded) |
-| `Applied` | phase=Applied (for the generation the exec was dispatched for) | phase=Failed (including apply-timeout and ConfigTooLarge), an apply for a new generation/reboot has just been dispatched (phase=Applying), CheckReady failed on a config that was previously Applied (phase resets to Pending, reason=RouterNotReady), or an older VRouterConfig uses the same target (phase=Pending, reason=TargetConflict) |
+| `RouterBusy` | the dispatches cannot apply now and are repeated: another apply run holds the guest lock on the router (reason ApplyBusy), the vrouter-daemon or its connection is not available (reason DaemonUnavailable), or the outcome of the last vrouter-daemon apply is unconfirmed (reason ApplyUnconfirmed); the message holds the last error, lastTransitionTime is since when | (the condition is removed once a result is recorded, the config is marked Failed, or a target conflict is recorded) |
+| `Applied` | phase=Applied (for the generation the exec was dispatched for) | phase=Failed (reasons ConfigFailed, ApplyTimeout, ConfigTooLarge, ApplyRejected, ApplyUnconfirmed), phase=Pending for a repeated dispatch (reasons ApplyBusy, DaemonUnavailable, ApplyUnconfirmed), an apply for a new generation/reboot has just been dispatched (phase=Applying), CheckReady failed on a config that was previously Applied (phase resets to Pending, reason=RouterNotReady), or an older VRouterConfig uses the same target (phase=Pending, reason=TargetConflict) |
 
 #### One VRouterConfig per target
 
@@ -1523,17 +1529,21 @@ type DaemonConfig struct {
 
 The vrouter-daemon provider targets bare metal or any VM without KubeVirt or Proxmox VE, via a gRPC agent that connects back to a server deployed in the cluster. See README.md for deployment and the required Redis-backed server component; it is otherwise out of scope for this design doc, which focuses on the operator's controller/webhook/CRD layer.
 
-**Apply failures.** `ExecScript` runs the `ApplyConfig` call in the background; `GetExecStatus` reports its outcome once. A router that rejects the configuration is not an RPC error: the response carries the exit code of the agent's apply, and the controller marks the config Failed (reason ConfigFailed) as for the other providers. A failed RPC, or a response that says the configuration was not delivered, maps as follows (gRPC status codes of the vrouter-daemon ControlService v0.1.0):
+**Apply failures.** `ExecScript` runs the `ApplyConfig` call in the background; `GetExecStatus` reports its outcome once. A router that rejects the configuration is not an RPC error: the response carries the exit code of the agent's apply, and the controller marks the config Failed (reason ConfigFailed) as for the other providers. A failed RPC, or a response without a result from the agent, maps as follows (gRPC status codes of the vrouter-daemon ControlService v0.1.0):
 
 | ApplyConfig outcome | Daemon meaning | Result |
 |---|---|---|
-| `InvalidArgument`, `FailedPrecondition`, `OutOfRange`, `PermissionDenied`, `Unauthenticated`, `Unimplemented`, `ResourceExhausted` | the request is malformed (no agent ID or payload), too large, not allowed, or the method is missing | Failed, reason ApplyRejected, no retry |
-| `DeadlineExceeded` | the agent sent no result within `timeoutSeconds`; it may still run the apply | Failed, reason ApplyTimeout, no retry |
-| `Unavailable`, `NotFound`, `Internal`, `Aborted`, `Canceled`, `Unknown`, every other code, a non-gRPC error | the server, its Redis broker, the agent connection or the network failed | retry: Pending, reason DaemonUnavailable |
-| response with `success` false and `exit_code` 0 | the server could not hand the configuration to the agent, or got no answer (the agent sets `success` whenever its apply exits 0) | retry: Pending, reason DaemonUnavailable |
+| `InvalidArgument`, `FailedPrecondition`, `OutOfRange`, `PermissionDenied`, `Unauthenticated`, `Unimplemented` | the request is malformed (no agent ID or payload), not allowed, or the method is missing | Failed, reason ApplyRejected, no retry |
+| `DeadlineExceeded` returned by the server | the agent sent no result within `timeoutSeconds`; it may still run the apply | Failed, reason ApplyTimeout, no retry |
+| `DeadlineExceeded` because the operator's own call deadline (`timeoutSeconds` + 10 s) passed | no answer at all: the daemon pod was lost during the call, or no pod serves the agent's queue | unconfirmed |
+| `ResourceExhausted` | the request size is checked before the call, so: a response over the client's 4 MiB receive limit (the apply ran), or an overloaded proxy | unconfirmed |
+| response with `success` false and `exit_code` 0 | no ack from the agent: the server could not send the configuration, or the agent stream ended, possibly after the agent ran the apply (the agent sets `success` whenever its apply exits 0, and exit code -1 on its own errors) | unconfirmed |
+| `Unavailable`, `NotFound`, `Internal`, `Aborted`, `Canceled`, `Unknown`, every other code, a non-gRPC error | the server, its Redis broker, the agent connection or the network failed | retry: Pending, reason DaemonUnavailable, no bound |
 | response with `exit_code` ≠ 0 | the router rejected the configuration | Failed, reason ConfigFailed |
 
-The status message carries the gRPC code and the daemon's text, cut to 2048 bytes inside the message. The provider reports a retried failure no earlier than 30 seconds after the start of its call. The controller dispatches again as soon as it reads the failure (its own status write starts that reconcile), so this delay bounds the retries to one `ApplyConfig` call per config every 30 seconds; the rate does not grow, and the retries do not end. A daemon that also fails the `IsConnected` call of `IsVMRunning` stops the reconcile before the dispatch, and the controller's rate limiter backs off (exponential, up to 1000 seconds). The daemon API has no field that says whether the agent started the apply, so a `DeadlineExceeded` is not retried.
+"Unconfirmed" means the operator cannot know whether the agent ran the apply. The config goes back to Pending (reason ApplyUnconfirmed) and is dispatched again, at most 3 times in total for one generation and target reboot; the third unconfirmed outcome marks it Failed (reason ApplyUnconfirmed) with a message that the router may have applied the configuration. The bound stops a loop such as a configuration that cuts the agent's management path: with the agent's rollback on disconnect, every dispatch applies it, loses the stream and rolls it back. The count is kept in memory per config: a spec change or a target reboot starts it again, a recorded result, a Failed config or a deletion removes it, and an operator restart loses it, which allows more retries.
+
+The status message carries the gRPC code and the daemon's text, cut to 2048 bytes inside the message. The provider reports a retried failure no earlier than 30 seconds after the start of its call. The controller dispatches again as soon as it reads the failure (its own status write starts that reconcile), so this delay bounds the retries to one `ApplyConfig` call per config every 30 seconds; the rate does not grow, and the retries do not end. A daemon that also fails the `IsConnected` call of `IsVMRunning` stops the reconcile before the dispatch, and the controller's rate limiter backs off (exponential, up to 1000 seconds). The daemon API has no field that says whether the agent started the apply, so a `DeadlineExceeded` from the server is not retried. A retry cannot overlap a running apply, because the agent handles one apply at a time; the risk of a retry is a second run after the first.
 
 ### 9.9 ProxmoxCluster Types
 

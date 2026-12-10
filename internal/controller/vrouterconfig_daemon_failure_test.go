@@ -28,14 +28,17 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	controlpb "github.com/tjjh89017/vrouter-daemon/gen/go/controlpb"
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
+	"github.com/tjjh89017/vrouter-operator/internal/provider"
 	"github.com/tjjh89017/vrouter-operator/internal/provider/daemon"
 	providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
 )
@@ -232,10 +235,19 @@ func TestPollExecStatus_DaemonUnavailableRetriesAndRecovers(t *testing.T) {
 		return &got
 	}
 
-	var since metav1.Time
+	since := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
 	for attempt := 1; attempt <= 2; attempt++ {
 		if _, err := r.dispatchOrPoll(ctx, get(), prov, &vrouterv1.VRouterTarget{}); err != nil {
 			t.Fatalf("dispatch %d: %v", attempt, err)
+		}
+		if attempt == 2 {
+			// Move the first failure an hour back, so that a condition set
+			// anew at the second failure would show a different time.
+			cur := get()
+			meta.FindStatusCondition(cur.Status.Conditions, vrouterv1.ConditionRouterBusy).LastTransitionTime = since
+			if err := cl.Status().Update(ctx, cur); err != nil {
+				t.Fatalf("age RouterBusy: %v", err)
+			}
 		}
 		result, err := r.dispatchOrPoll(ctx, get(), prov, &vrouterv1.VRouterTarget{})
 		if err != nil || result.RequeueAfter == 0 {
@@ -253,9 +265,7 @@ func TestPollExecStatus_DaemonUnavailableRetriesAndRecovers(t *testing.T) {
 		if !strings.Contains(got.Status.Message, "connection refused") || !strings.Contains(busy.Message, "connection refused") {
 			t.Errorf("after failure %d: message %q, RouterBusy message %q; want the daemon's error", attempt, got.Status.Message, busy.Message)
 		}
-		if attempt == 1 {
-			since = busy.LastTransitionTime
-		} else if !busy.LastTransitionTime.Equal(&since) {
+		if attempt == 2 && !busy.LastTransitionTime.Equal(&since) {
 			t.Errorf("RouterBusy lastTransitionTime moved from %v to %v; want the time of the first failure", since, busy.LastTransitionTime)
 		}
 	}
@@ -283,7 +293,8 @@ func TestPollExecStatus_DaemonUnavailableRetriesAndRecovers(t *testing.T) {
 // provider's error is longer than the status limit.
 func TestPollExecStatus_ApplyErrorMessageIsBounded(t *testing.T) {
 	long := strings.Repeat("x", 4*providertypes.MaxStatusMessage)
-	for _, sentinel := range []error{providertypes.ErrApplyRejected, providertypes.ErrApplyTimedOut, providertypes.ErrApplyUnavailable} {
+	for _, sentinel := range []error{providertypes.ErrApplyRejected, providertypes.ErrApplyTimedOut,
+		providertypes.ErrApplyUnavailable, providertypes.ErrApplyUnconfirmed} {
 		t.Run(sentinel.Error(), func(t *testing.T) {
 			cfg := newDaemonTestConfig()
 			r, cl := newFakeReconciler(t, cfg)
@@ -307,6 +318,239 @@ func TestPollExecStatus_ApplyErrorMessageIsBounded(t *testing.T) {
 				if len(c.Message) > limit {
 					t.Errorf("condition %s message is %d bytes, want at most %d", c.Type, len(c.Message), limit)
 				}
+			}
+		})
+	}
+}
+
+func getC1(t *testing.T, cl client.Client) *vrouterv1.VRouterConfig {
+	t.Helper()
+	var got vrouterv1.VRouterConfig
+	if err := cl.Get(context.Background(), k8stypes.NamespacedName{Name: "c1", Namespace: "default"}, &got); err != nil {
+		t.Fatalf("get config: %v", err)
+	}
+	return &got
+}
+
+// dispatchAndPoll runs one dispatch and its poll against target.
+func dispatchAndPoll(t *testing.T, r *VRouterConfigReconciler, cl client.Client, prov provider.Provider, target *vrouterv1.VRouterTarget) {
+	t.Helper()
+	for _, step := range []string{"dispatch", "poll"} {
+		if _, err := r.dispatchOrPoll(context.Background(), getC1(t, cl), prov, target); err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+	}
+}
+
+func unconfirmedErr() error {
+	return fmt.Errorf("%w: ApplyConfig: vrouter-daemon reported no result from agent \"agent-1\": context canceled",
+		providertypes.ErrApplyUnconfirmed)
+}
+
+// should retry an apply whose outcome is unconfirmed, up to
+// maxUnconfirmedDispatches dispatches of one generation, then mark it Failed
+// with a message that the router may have applied it, and remove the count.
+func TestPollExecStatus_UnconfirmedEndsFailedAfterThreeDispatches(t *testing.T) {
+	r, cl := newFakeReconciler(t, newDaemonTestConfig())
+	prov := &scriptedExecProvider{errs: []error{unconfirmedErr(), unconfirmedErr(), unconfirmedErr(), unconfirmedErr()}}
+	target := &vrouterv1.VRouterTarget{}
+
+	for n := 1; n <= 2; n++ {
+		dispatchAndPoll(t, r, cl, prov, target)
+		got := getC1(t, cl)
+		busy := meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionRouterBusy)
+		if got.Status.Phase != vrouterv1.PhasePending || busy == nil || busy.Reason != "ApplyUnconfirmed" {
+			t.Fatalf("after unconfirmed dispatch %d: phase %q, RouterBusy %+v; want Pending, ApplyUnconfirmed", n, got.Status.Phase, busy)
+		}
+	}
+	dispatchAndPoll(t, r, cl, prov, target)
+	got := getC1(t, cl)
+	cond := findAppliedCondition(got.Status.Conditions)
+	if got.Status.Phase != vrouterv1.PhaseFailed || cond == nil || cond.Reason != "ApplyUnconfirmed" ||
+		!strings.Contains(got.Status.Message, "may have applied") || !strings.Contains(got.Status.Message, "context canceled") {
+		t.Fatalf("after 3 dispatches: phase %q, Applied %+v, message %q; want Failed, ApplyUnconfirmed, may have applied",
+			got.Status.Phase, cond, got.Status.Message)
+	}
+	if meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionRouterBusy) != nil {
+		t.Errorf("RouterBusy kept on a Failed config")
+	}
+	if n := r.unconfirmed.len(); n != 0 {
+		t.Errorf("unconfirmed records = %d after Failed, want 0", n)
+	}
+	// No further dispatch for the same generation.
+	dispatchAndPoll(t, r, cl, prov, target)
+	if prov.dispatches != 3 {
+		t.Errorf("dispatches = %d, want 3", prov.dispatches)
+	}
+}
+
+// should start the count again for a new generation and for a target
+// reboot.
+func TestPollExecStatus_UnconfirmedCountRestarts(t *testing.T) {
+	errs := make([]error, 20)
+	for i := range errs {
+		errs[i] = unconfirmedErr()
+	}
+	failedAfter := func(t *testing.T, r *VRouterConfigReconciler, cl client.Client, prov *scriptedExecProvider,
+		target *vrouterv1.VRouterTarget, start int) {
+		t.Helper()
+		for getC1(t, cl).Status.Phase != vrouterv1.PhaseFailed && prov.dispatches < start+10 {
+			dispatchAndPoll(t, r, cl, prov, target)
+		}
+		if n := prov.dispatches - start; n != maxUnconfirmedDispatches {
+			t.Fatalf("Failed after %d dispatches, want %d", n, maxUnconfirmedDispatches)
+		}
+	}
+
+	t.Run("new generation", func(t *testing.T) {
+		r, cl := newFakeReconciler(t, newDaemonTestConfig())
+		prov := &scriptedExecProvider{errs: errs}
+		target := &vrouterv1.VRouterTarget{}
+		dispatchAndPoll(t, r, cl, prov, target)
+		// The spec changes while the first generation is retried.
+		cur := getC1(t, cl)
+		cur.Generation++ // the fake client does not count generations
+		cur.Spec.Config = "interfaces { loopback lo }"
+		if err := cl.Update(context.Background(), cur); err != nil {
+			t.Fatalf("update spec: %v", err)
+		}
+		gen := getC1(t, cl).Generation
+		failedAfter(t, r, cl, prov, target, 1)
+		if got := getC1(t, cl); got.Status.ObservedGeneration != gen {
+			t.Errorf("Failed for generation %d, want %d", got.Status.ObservedGeneration, gen)
+		}
+	})
+
+	t.Run("target reboot", func(t *testing.T) {
+		r, cl := newFakeReconciler(t, newDaemonTestConfig())
+		prov := &scriptedExecProvider{errs: errs}
+		target := &vrouterv1.VRouterTarget{}
+		for range maxUnconfirmedDispatches - 1 {
+			dispatchAndPoll(t, r, cl, prov, target)
+		}
+		reboot := metav1.Now()
+		target.Status.LastRebootTime = &reboot
+		failedAfter(t, r, cl, prov, target, maxUnconfirmedDispatches-1)
+	})
+}
+
+// should remove the count when the config is Applied or deleted.
+func TestPollExecStatus_UnconfirmedRecordRemoved(t *testing.T) {
+	r, cl := newFakeReconciler(t, newDaemonTestConfig())
+	prov := &scriptedExecProvider{errs: []error{unconfirmedErr()}}
+	dispatchAndPoll(t, r, cl, prov, &vrouterv1.VRouterTarget{})
+	if n := r.unconfirmed.len(); n != 1 {
+		t.Fatalf("unconfirmed records = %d after one unconfirmed dispatch, want 1", n)
+	}
+	dispatchAndPoll(t, r, cl, prov, &vrouterv1.VRouterTarget{})
+	if got := getC1(t, cl); got.Status.Phase != vrouterv1.PhaseApplied || r.unconfirmed.len() != 0 {
+		t.Fatalf("phase %q, %d records; want Applied, 0", got.Status.Phase, r.unconfirmed.len())
+	}
+
+	r2, cl2 := newFakeReconciler(t, newDaemonTestConfig())
+	dispatchAndPoll(t, r2, cl2, &scriptedExecProvider{errs: []error{unconfirmedErr()}}, &vrouterv1.VRouterTarget{})
+	cur := getC1(t, cl2)
+	cur.Finalizers = []string{vrouterv1.FinalizerName}
+	if err := cl2.Update(context.Background(), cur); err != nil {
+		t.Fatalf("add finalizer: %v", err)
+	}
+	if _, err := r2.onDelete(context.Background(), ctrl.Request{}, getC1(t, cl2)); err != nil {
+		t.Fatalf("onDelete: %v", err)
+	}
+	if n := r2.unconfirmed.len(); n != 0 {
+		t.Errorf("unconfirmed records = %d after delete, want 0", n)
+	}
+}
+
+// should name the generation that the next dispatch sends when the spec
+// changed while the failed apply was out.
+func TestPollExecStatus_RetryMessageNamesNextGeneration(t *testing.T) {
+	r, cl := newFakeReconciler(t, newDaemonTestConfig())
+	unavailable := fmt.Errorf("%w: connection refused", providertypes.ErrApplyUnavailable)
+	prov := &scriptedExecProvider{errs: []error{unavailable}}
+	if _, err := r.dispatchOrPoll(context.Background(), getC1(t, cl), prov, &vrouterv1.VRouterTarget{}); err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	cur := getC1(t, cl)
+	cur.Generation++ // the fake client does not count generations
+	cur.Spec.Config = "interfaces { loopback lo }"
+	if err := cl.Update(context.Background(), cur); err != nil {
+		t.Fatalf("update spec: %v", err)
+	}
+	next := getC1(t, cl)
+	if _, err := r.dispatchOrPoll(context.Background(), next, prov, &vrouterv1.VRouterTarget{}); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	want := fmt.Sprintf("generation %d is dispatched next", next.Generation)
+	if got := getC1(t, cl); !strings.Contains(got.Status.Message, want) {
+		t.Errorf("message = %q, want %q", got.Status.Message, want)
+	}
+}
+
+// conflictOnResultProvider writes a newer copy without the exec when its
+// result is read, as an earlier reconcile that recorded the same result does.
+type conflictOnResultProvider struct {
+	scriptedExecProvider
+	onResult func()
+}
+
+func (p *conflictOnResultProvider) GetExecStatus(ctx context.Context, pid int64) (*providertypes.ExecStatus, error) {
+	p.onResult()
+	return p.scriptedExecProvider.GetExecStatus(ctx, pid)
+}
+
+// should drop a final error or a retry reset when the newer copy after a
+// conflict no longer shows the exec.
+func TestExecErrorRecord_DroppedWhenNewerCopyShowsNoExec(t *testing.T) {
+	for _, sentinel := range []error{providertypes.ErrApplyRejected, providertypes.ErrApplyUnavailable, providertypes.ErrApplyUnconfirmed} {
+		t.Run(sentinel.Error(), func(t *testing.T) {
+			cfg := newDaemonTestConfig()
+			cfg.Status = vrouterv1.VRouterConfigStatus{Phase: vrouterv1.PhaseApplying, ExecPID: 1, ObservedGeneration: 1}
+			r, cl := newFakeReconciler(t, cfg)
+			prov := &conflictOnResultProvider{scriptedExecProvider: scriptedExecProvider{errs: []error{sentinel}}}
+			prov.onResult = func() {
+				cur := getC1(t, cl)
+				cur.Status.ExecPID = 0
+				cur.Status.Phase = vrouterv1.PhasePending
+				cur.Status.Message = "newer"
+				if err := cl.Status().Update(context.Background(), cur); err != nil {
+					t.Errorf("status update: %v", err)
+				}
+			}
+			stale := getC1(t, cl)
+			_, err := r.dispatchOrPoll(context.Background(), stale, prov, &vrouterv1.VRouterTarget{})
+			if !apierrors.IsConflict(err) {
+				t.Fatalf("poll = %v, want a conflict", err)
+			}
+			got := getC1(t, cl)
+			if got.Status.Phase != vrouterv1.PhasePending || got.Status.Message != "newer" || len(got.Status.Conditions) != 0 {
+				t.Fatalf("status = %+v, want the newer copy unchanged", got.Status)
+			}
+		})
+	}
+}
+
+// should remove the count when the config fails on an apply timeout or a
+// too large script.
+func TestUnconfirmedRecord_RemovedOnOtherFailures(t *testing.T) {
+	for name, fail := range map[string]func(r *VRouterConfigReconciler, cfg *vrouterv1.VRouterConfig) error{
+		"apply timeout": func(r *VRouterConfigReconciler, cfg *vrouterv1.VRouterConfig) error {
+			_, err := r.failApplyTimeout(context.Background(), cfg, "apply timed out")
+			return err
+		},
+		"too large": func(r *VRouterConfigReconciler, cfg *vrouterv1.VRouterConfig) error {
+			_, err := r.failConfigTooLarge(context.Background(), cfg, nil, providertypes.ErrScriptTooLarge)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, cl := newFakeReconciler(t, newDaemonTestConfig())
+			dispatchAndPoll(t, r, cl, &scriptedExecProvider{errs: []error{unconfirmedErr()}}, &vrouterv1.VRouterTarget{})
+			if err := fail(r, getC1(t, cl)); err != nil {
+				t.Fatalf("fail: %v", err)
+			}
+			if n := r.unconfirmed.len(); n != 0 {
+				t.Errorf("unconfirmed records = %d, want 0", n)
 			}
 		})
 	}

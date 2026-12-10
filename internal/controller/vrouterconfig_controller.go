@@ -52,6 +52,8 @@ type VRouterConfigReconciler struct {
 	client.Client
 	Scheme     *runtime.Scheme
 	RestConfig *rest.Config
+	// unconfirmed bounds the retries of applies whose outcome is unknown.
+	unconfirmed unconfirmedDispatches
 	// KubeVirtClients caches clients for remote KubeVirt clusters.
 	KubeVirtClients *provider.KubeVirtClientCache
 	// SkipVMIWatch turns off the local VirtualMachineInstance watch. Set it
@@ -559,6 +561,7 @@ func (r *VRouterConfigReconciler) handleRouterNotReady(ctx context.Context, cfg 
 }
 
 func (r *VRouterConfigReconciler) onDelete(ctx context.Context, _ ctrl.Request, cfg *vrouterv1.VRouterConfig) (ctrl.Result, error) {
+	r.unconfirmed.forget(cfg)
 	controllerutil.RemoveFinalizer(cfg, vrouterv1.FinalizerName)
 	return ctrl.Result{}, r.updateObject(ctx, cfg, "remove finalizer")
 }
@@ -572,6 +575,7 @@ func (r *VRouterConfigReconciler) onDelete(ctx context.Context, _ ctrl.Request, 
 // has been unreachable past execApplyTimeout while an exec was in flight) so
 // both timeout triggers converge on identical status/condition semantics.
 func (r *VRouterConfigReconciler) failApplyTimeout(ctx context.Context, cfg *vrouterv1.VRouterConfig, msg string) (ctrl.Result, error) {
+	r.unconfirmed.forget(cfg)
 	meta.RemoveStatusCondition(&cfg.Status.Conditions, vrouterv1.ConditionRouterBusy)
 	cfg.Status.ExecPID = 0
 	cfg.Status.ExecStartedTime = nil
@@ -598,7 +602,9 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 	case errors.Is(err, providertypes.ErrApplyTimedOut):
 		return r.failExecError(ctx, cfg, reasonApplyTimeout, err)
 	case errors.Is(err, providertypes.ErrApplyUnavailable):
-		return r.resetApplyUnavailable(ctx, cfg, err)
+		return r.resetForRetry(ctx, cfg, reasonDaemonUnavailable, err)
+	case errors.Is(err, providertypes.ErrApplyUnconfirmed):
+		return r.retryUnconfirmed(ctx, cfg, err)
 	}
 	if err != nil && errors.Is(err, providertypes.ErrExecResultLost) {
 		// The previously dispatched exec handle is gone for good (operator
@@ -682,6 +688,7 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 		log.Info("config apply failed", "exitCode", status.ExitCode, "signal", status.Signal, "marker", marker, "stderr", status.Stderr)
 	}
 	pid := cfg.Status.ExecPID
+	r.unconfirmed.forget(cfg)
 	return ctrl.Result{}, r.recordFact(ctx, cfg, "record exec result", func(c *vrouterv1.VRouterConfig, retry bool) bool {
 		if retry && c.Status.ExecPID != pid {
 			return false
@@ -863,6 +870,9 @@ const (
 	// reasonDaemonUnavailable is the Applied=False and RouterBusy reason while
 	// the vrouter-daemon or its connection to the agent is not available.
 	reasonDaemonUnavailable = "DaemonUnavailable"
+	// reasonApplyUnconfirmed is the Applied=False and RouterBusy reason for an
+	// apply whose outcome is unknown: the router may have applied it.
+	reasonApplyUnconfirmed = "ApplyUnconfirmed"
 )
 
 // recordExecFact records a fact about the exec in cfg.Status.ExecPID, whose
@@ -887,6 +897,7 @@ func (r *VRouterConfigReconciler) recordExecFact(ctx context.Context, cfg *vrout
 func (r *VRouterConfigReconciler) failExecError(ctx context.Context, cfg *vrouterv1.VRouterConfig,
 	reason string, execErr error) (ctrl.Result, error) {
 	logf.FromContext(ctx).Info("apply failed, marking failed", "pid", cfg.Status.ExecPID, "reason", reason, "error", execErr.Error())
+	r.unconfirmed.forget(cfg)
 	return ctrl.Result{}, r.recordExecFact(ctx, cfg, "mark Failed on a final apply error", func(c *vrouterv1.VRouterConfig) {
 		meta.RemoveStatusCondition(&c.Status.Conditions, vrouterv1.ConditionRouterBusy)
 		c.Status.ExecPID = 0
@@ -903,35 +914,48 @@ func (r *VRouterConfigReconciler) failExecError(ctx context.Context, cfg *vroute
 	})
 }
 
-// resetApplyUnavailable handles an apply that did not reach the router
-// because the vrouter-daemon or its connection was not available: back to
-// Pending, so the generation check dispatches the same generation again. The
-// provider holds such a failure back for a while before it reports it, which
-// bounds the retry rate. The RouterBusy condition keeps the last error and,
-// in its lastTransitionTime, since when the dispatches fail, across the
-// dispatches that follow.
-func (r *VRouterConfigReconciler) resetApplyUnavailable(ctx context.Context, cfg *vrouterv1.VRouterConfig,
+// retryUnconfirmed handles an apply whose outcome is unknown: the router may
+// have applied it. It is dispatched again until maxUnconfirmedDispatches
+// dispatches of the generation had no confirmed outcome, then it fails.
+func (r *VRouterConfigReconciler) retryUnconfirmed(ctx context.Context, cfg *vrouterv1.VRouterConfig,
 	execErr error) (ctrl.Result, error) {
-	logf.FromContext(ctx).Info("apply service not available, dispatching again", "pid", cfg.Status.ExecPID, "error", execErr.Error())
+	if r.unconfirmed.add(cfg) < maxUnconfirmedDispatches {
+		return r.resetForRetry(ctx, cfg, reasonApplyUnconfirmed, execErr)
+	}
+	return r.failExecError(ctx, cfg, reasonApplyUnconfirmed, fmt.Errorf(
+		"the router may have applied the configuration, but %d dispatches of generation %d got no confirmed result: %w",
+		maxUnconfirmedDispatches, cfg.Status.ObservedGeneration, execErr))
+}
+
+// resetForRetry handles an apply to dispatch again: it did not reach the
+// router because the vrouter-daemon or its connection was not available, or
+// its outcome is unconfirmed. Back to Pending, so the generation check
+// dispatches the current generation again. The provider holds such a failure
+// back for a while before it reports it, which bounds the retry rate. The
+// RouterBusy condition keeps the last error and, in its lastTransitionTime,
+// since when the dispatches fail, across the dispatches that follow.
+func (r *VRouterConfigReconciler) resetForRetry(ctx context.Context, cfg *vrouterv1.VRouterConfig,
+	reason string, execErr error) (ctrl.Result, error) {
+	logf.FromContext(ctx).Info("apply not confirmed, dispatching again", "pid", cfg.Status.ExecPID, "reason", reason, "error", execErr.Error())
 	cause := providertypes.Truncate(execErr.Error(), providertypes.MaxEmbeddedText)
-	if err := r.recordExecFact(ctx, cfg, "mark Pending after an unavailable apply service", func(c *vrouterv1.VRouterConfig) {
+	if err := r.recordExecFact(ctx, cfg, "mark Pending for a retry", func(c *vrouterv1.VRouterConfig) {
 		c.Status.ExecPID = 0
 		c.Status.ExecStartedTime = nil
 		c.Status.Phase = vrouterv1.PhasePending
 		meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
 			Type:               vrouterv1.ConditionRouterBusy,
 			Status:             metav1.ConditionTrue,
-			Reason:             reasonDaemonUnavailable,
+			Reason:             reason,
 			Message:            cause,
 			ObservedGeneration: c.Status.ObservedGeneration,
 		})
 		since := meta.FindStatusCondition(c.Status.Conditions, vrouterv1.ConditionRouterBusy).LastTransitionTime
-		c.Status.Message = statusMessage(fmt.Sprintf("applies have failed since %s; generation %d is dispatched again; last error: %s",
-			since.UTC().Format(time.RFC3339), c.Status.ObservedGeneration, cause))
+		c.Status.Message = statusMessage(fmt.Sprintf("applies have failed since %s; generation %d is dispatched next; last error: %s",
+			since.UTC().Format(time.RFC3339), c.Generation, cause))
 		meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
 			Type:               vrouterv1.ConditionApplied,
 			Status:             metav1.ConditionFalse,
-			Reason:             reasonDaemonUnavailable,
+			Reason:             reason,
 			Message:            c.Status.Message,
 			ObservedGeneration: c.Status.ObservedGeneration,
 		})
@@ -1021,6 +1045,7 @@ const reasonConfigTooLarge = "ConfigTooLarge"
 func (r *VRouterConfigReconciler) failConfigTooLarge(ctx context.Context, cfg *vrouterv1.VRouterConfig,
 	targetRebootTime *metav1.Time, tooLarge error) (ctrl.Result, error) {
 	logf.FromContext(ctx).Info("apply script too large, marking failed", "reason", tooLarge.Error())
+	r.unconfirmed.forget(cfg)
 	meta.RemoveStatusCondition(&cfg.Status.Conditions, vrouterv1.ConditionRouterBusy)
 	cfg.Status.ExecPID = 0
 	cfg.Status.ExecStartedTime = nil
