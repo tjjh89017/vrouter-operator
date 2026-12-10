@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -33,13 +34,27 @@ import (
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
 )
 
+const (
+	// RemoteRequestTimeout bounds each API request to a remote cluster. The
+	// tenant chooses the server, and a controller runs one reconcile at a
+	// time, so a server that never answers must not block it. It matches the
+	// Proxmox per-request HTTP timeout.
+	RemoteRequestTimeout = 30 * time.Second
+	// RemoteExecTimeout bounds each pod exec into a remote virt-launcher pod.
+	// Each exec runs one short QGA command, and the same 30s bound as one
+	// Proxmox QGA API call applies.
+	RemoteExecTimeout = 30 * time.Second
+)
+
 // RemoteClientCache builds and caches Clients for remote KubeVirt clusters.
 // An entry is keyed by the kubeconfig Secret namespace, name and key, and is
 // rebuilt when the Secret resourceVersion changes. It is safe for concurrent use.
 type RemoteClientCache struct {
-	scheme  *runtime.Scheme
-	mu      sync.Mutex
-	entries map[remoteKey]remoteEntry
+	scheme         *runtime.Scheme
+	requestTimeout time.Duration
+	execTimeout    time.Duration
+	mu             sync.Mutex
+	entries        map[remoteKey]remoteEntry
 }
 
 type remoteKey struct {
@@ -57,8 +72,10 @@ type remoteEntry struct {
 // KubeVirt and core/v1 types; the remote controller-runtime client uses it.
 func NewRemoteClientCache(scheme *runtime.Scheme) *RemoteClientCache {
 	return &RemoteClientCache{
-		scheme:  scheme,
-		entries: make(map[remoteKey]remoteEntry),
+		scheme:         scheme,
+		requestTimeout: RemoteRequestTimeout,
+		execTimeout:    RemoteExecTimeout,
+		entries:        make(map[remoteKey]remoteEntry),
 	}
 }
 
@@ -95,6 +112,7 @@ func (c *RemoteClientCache) build(data []byte) (Clients, error) {
 	if err != nil {
 		return Clients{}, err
 	}
+	restCfg.Timeout = c.requestTimeout
 	cl, err := client.New(restCfg, client.Options{Scheme: c.scheme})
 	if err != nil {
 		return Clients{}, fmt.Errorf("build remote client: %w", err)
@@ -103,7 +121,7 @@ func (c *RemoteClientCache) build(data []byte) (Clients, error) {
 	if err != nil {
 		return Clients{}, fmt.Errorf("build remote clientset: %w", err)
 	}
-	return Clients{Reader: cl, Clientset: cs, RestConfig: restCfg}, nil
+	return Clients{Reader: cl, Clientset: cs, RestConfig: restCfg, ExecTimeout: c.execTimeout}, nil
 }
 
 // RESTConfigFromKubeconfig parses kubeconfig bytes and returns the rest.Config

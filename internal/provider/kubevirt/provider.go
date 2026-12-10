@@ -41,11 +41,14 @@ import (
 
 // Clients holds the Kubernetes clients the provider uses to reach the cluster
 // that runs the VM. Reader serves the VMI Get and the virt-launcher Pod List;
-// Clientset and RestConfig serve the pod exec.
+// Clientset and RestConfig serve the pod exec. ExecTimeout bounds each pod
+// exec, because rest.Config.Timeout does not apply to the SPDY stream; zero
+// means no bound.
 type Clients struct {
-	Reader     client.Reader
-	Clientset  kubernetes.Interface
-	RestConfig *rest.Config
+	Reader      client.Reader
+	Clientset   kubernetes.Interface
+	RestConfig  *rest.Config
+	ExecTimeout time.Duration
 }
 
 // LocalClients returns Clients for the cluster the operator runs in. reader is
@@ -321,6 +324,34 @@ func (p *Provider) findVirtLauncherPod(ctx context.Context) (*corev1.Pod, error)
 
 // execInPod runs a command inside a pod container via SPDY exec and returns stdout + stderr.
 func (p *Provider) execInPod(ctx context.Context, namespace, podName, container string, command []string) (string, string, error) {
+	if p.clients.ExecTimeout <= 0 {
+		return p.streamExec(ctx, namespace, podName, container, command)
+	}
+	// The SPDY upgrade reads the server's response without a deadline and
+	// ignores ctx until it arrives, so wait on ctx here. On timeout the
+	// stream goroutine stays blocked until the server answers or closes the
+	// connection.
+	ctx, cancel := context.WithTimeout(ctx, p.clients.ExecTimeout)
+	defer cancel()
+	type result struct {
+		stdout, stderr string
+		err            error
+	}
+	done := make(chan result, 1)
+	go func() {
+		stdout, stderr, err := p.streamExec(ctx, namespace, podName, container, command)
+		done <- result{stdout: stdout, stderr: stderr, err: err}
+	}()
+	select {
+	case r := <-done:
+		return r.stdout, r.stderr, r.err
+	case <-ctx.Done():
+		return "", "", fmt.Errorf("pod exec: %w", ctx.Err())
+	}
+}
+
+// streamExec runs one SPDY exec and returns stdout + stderr.
+func (p *Provider) streamExec(ctx context.Context, namespace, podName, container string, command []string) (string, string, error) {
 	req := p.clients.Clientset.CoreV1().RESTClient().Post().
 		Resource("pods").
 		Name(podName).
