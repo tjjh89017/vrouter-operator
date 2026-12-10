@@ -64,7 +64,7 @@ Controller                    Controller
 ## Prerequisites
 
 - Kubernetes cluster
-  - KubeVirt installed for the `kubevirt` provider (tested on Harvester)
+  - KubeVirt installed for the `kubevirt` provider (tested on Harvester), either in the operator's cluster or in a remote cluster reached through a kubeconfig Secret. The operator also starts on a cluster without KubeVirt; it then turns off its local VMI watch, so restart it after you install KubeVirt there
   - Proxmox VE cluster accessible for the `proxmox` provider
   - [vrouter-daemon](https://github.com/tjjh89017/vrouter-daemon) deployed for the `vrouter-daemon` provider
 - cert-manager (for webhook TLS)

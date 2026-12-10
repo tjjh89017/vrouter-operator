@@ -50,6 +50,9 @@ type VRouterConfigReconciler struct {
 	RestConfig *rest.Config
 	// KubeVirtClients caches clients for remote KubeVirt clusters.
 	KubeVirtClients *provider.KubeVirtClientCache
+	// SkipVMIWatch turns off the local VirtualMachineInstance watch. Set it
+	// when the local cluster does not serve the KubeVirt VMI kind.
+	SkipVMIWatch bool
 }
 
 // +kubebuilder:rbac:groups=vrouter.kojuro.date,resources=vrouterconfigs,verbs=get;list;watch;create;update;patch;delete
@@ -525,11 +528,12 @@ func (r *VRouterConfigReconciler) secretToVRouterConfigs(ctx context.Context, ob
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *VRouterConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&vrouterv1.VRouterConfig{}).
-		Watches(&kubevirtv1.VirtualMachineInstance{}, handler.EnqueueRequestsFromMapFunc(r.vmiToVRouterConfigs)).
 		Watches(&vrouterv1.VRouterTarget{}, handler.EnqueueRequestsFromMapFunc(r.configsForTarget)).
-		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.secretToVRouterConfigs)).
-		Named("vrouterconfig").
-		Complete(r)
+		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.secretToVRouterConfigs))
+	if !r.SkipVMIWatch {
+		b = b.Watches(&kubevirtv1.VirtualMachineInstance{}, handler.EnqueueRequestsFromMapFunc(r.vmiToVRouterConfigs))
+	}
+	return b.Named("vrouterconfig").Complete(r)
 }
