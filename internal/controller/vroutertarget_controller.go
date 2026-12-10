@@ -67,6 +67,14 @@ func (r *VRouterTargetReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		log.Error(err, "failed to build provider, will retry")
 		return ctrl.Result{RequeueAfter: vmRunningPollInterval}, nil
 	}
+	return r.poll(ctx, &target, prov)
+}
+
+// poll is one poll of a target with a built provider: the VM running state
+// and, for a running VM in a remote KubeVirt cluster, the guest boot ID.
+func (r *VRouterTargetReconciler) poll(ctx context.Context, target *vrouterv1.VRouterTarget,
+	prov provider.Provider) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
 
 	running, err := prov.IsVMRunning(ctx)
 	if err != nil {
@@ -74,11 +82,24 @@ func (r *VRouterTargetReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: vmRunningPollInterval}, nil
 	}
 
+	patch := client.MergeFrom(target.DeepCopy())
+	changed := false
 	if running != target.Status.VMRunning {
 		log.Info("VM running state changed", "running", running)
-		patch := client.MergeFrom(target.DeepCopy())
 		target.Status.VMRunning = running
-		if err := r.Status().Patch(ctx, &target, patch); err != nil {
+		changed = true
+	}
+	if running {
+		previous := target.Status.BootID
+		if observeBoot(ctx, prov, target) {
+			log.Info("guest boot ID recorded", "bootID", target.Status.BootID, "previous", previous,
+				"lastRebootTime", target.Status.LastRebootTime)
+			changed = true
+		}
+	}
+
+	if changed {
+		if err := r.Status().Patch(ctx, target, patch); err != nil {
 			return ctrl.Result{}, fmt.Errorf("patch VRouterTarget status: %w", err)
 		}
 		// VRC controller watches VRouterTarget via configsForTarget; the status

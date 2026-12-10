@@ -332,7 +332,7 @@ func (r *VRouterConfigReconciler) dispatchOrPoll(ctx context.Context, cfg *vrout
 	}
 
 	// Step 3: phase is Pending or spec changed — render and apply.
-	return r.applyConfig(ctx, cfg, prov, target.Status.LastRebootTime)
+	return r.applyConfig(ctx, cfg, prov, rebootHandledTime(target, time.Now()))
 }
 
 // confirmTargetFree runs just before a dispatch and decides the conflict rule
@@ -853,7 +853,8 @@ func statusMessage(s string) string {
 }
 
 // applyConfig dispatches config execution to the provider. targetRebootTime
-// is the current VRouterTarget.Status.LastRebootTime (may be nil); it is
+// is the reboot time this dispatch handles, from rebootHandledTime (may be
+// nil); it is
 // stamped into cfg.Status.LastRebootHandledTime at dispatch time — whether
 // the apply later succeeds or fails — so a reboot forces at most one
 // re-apply attempt instead of re-dispatching on every reconcile.
