@@ -280,14 +280,20 @@ func deployOperator() {
 // reboot-re-dispatch spec, so the (generous, hardware-KVM-sized) boot budget
 // and polling behavior can never drift between callers.
 func bootRouterVM(ns, vmName, image string) string { //nolint:unparam // ns kept explicit for reuse
+	return bootRouterVMOn("", ns, vmName, image)
+}
+
+// bootRouterVMOn is bootRouterVM against the cluster in kubeconfig; an empty
+// kubeconfig means the default cluster.
+func bootRouterVMOn(kubeconfig, ns, vmName, image string) string {
 	By(fmt.Sprintf("creating the guest virtual-router VirtualMachine %s from %s (guest version %q)",
 		vmName, image, os.Getenv("E2E_ROUTER_VERSION")))
-	Expect(applyManifest(virtualMachineManifest(vmName, ns, image))).
+	Expect(applyManifestTo(kubeconfig, virtualMachineManifest(vmName, ns, image))).
 		To(Succeed(), fmt.Sprintf("Failed to create the VirtualMachine %s", vmName))
 
 	By(fmt.Sprintf("waiting for %s to become Ready (VMI created + running)", vmName))
 	Eventually(func(g Gomega) {
-		cmd := exec.Command("kubectl", "-n", ns, "wait",
+		cmd := kubectlCmd(kubeconfig, "-n", ns, "wait",
 			fmt.Sprintf("vm/%s", vmName),
 			"--for", "condition=Ready",
 			"--timeout", "60s",
@@ -298,7 +304,7 @@ func bootRouterVM(ns, vmName, image string) string { //nolint:unparam // ns kept
 
 	By(fmt.Sprintf("waiting for the qemu-guest-agent to connect on %s (VMI AgentConnected)", vmName))
 	Eventually(func(g Gomega) {
-		cmd := exec.Command("kubectl", "-n", ns, "wait",
+		cmd := kubectlCmd(kubeconfig, "-n", ns, "wait",
 			fmt.Sprintf("vmi/%s", vmName),
 			"--for", "condition=AgentConnected",
 			"--timeout", "60s",
@@ -310,7 +316,7 @@ func bootRouterVM(ns, vmName, image string) string { //nolint:unparam // ns kept
 	var launcherPod string
 	By(fmt.Sprintf("locating the virt-launcher pod for %s (QGA verification)", vmName))
 	Eventually(func(g Gomega) {
-		cmd := exec.Command("kubectl", "-n", ns, "get", "pod",
+		cmd := kubectlCmd(kubeconfig, "-n", ns, "get", "pod",
 			"-l", fmt.Sprintf("vm.kubevirt.io/name=%s", vmName),
 			"-o", "jsonpath={.items[0].metadata.name}",
 		)
@@ -460,6 +466,8 @@ func rolloutFixedIntervalFragment(waitInterval string) string {
 // block is injected into the provider's internal vbash template (SPEC §7.4),
 // committed (and saved) in-guest; the resulting live hostname is what the QGA
 // check asserts.
+//
+//nolint:unparam // ns mirrors vrouterTargetManifest's signature
 func vrouterConfigManifest(name, ns, targetName, hostname string) string {
 	return fmt.Sprintf(`apiVersion: vrouter.kojuro.date/v1
 kind: VRouterConfig
@@ -509,10 +517,26 @@ spec:
 
 // applyManifest pipes a rendered manifest into `kubectl apply -f -`.
 func applyManifest(manifest string) error {
-	cmd := exec.Command("kubectl", "apply", "-f", "-")
+	return applyManifestTo("", manifest)
+}
+
+// applyManifestTo is applyManifest against the cluster in kubeconfig; an empty
+// kubeconfig means the default cluster from KUBECONFIG.
+func applyManifestTo(kubeconfig, manifest string) error {
+	cmd := kubectlCmd(kubeconfig, "apply", "-f", "-")
 	cmd.Stdin = strings.NewReader(manifest)
 	_, err := utils.Run(cmd)
 	return err
+}
+
+// kubectlCmd builds a kubectl command for the cluster in kubeconfig. utils.Run
+// replaces cmd.Env, so the cluster is passed as a flag, not as KUBECONFIG. An
+// empty kubeconfig means the default cluster.
+func kubectlCmd(kubeconfig string, args ...string) *exec.Cmd {
+	if kubeconfig != "" {
+		args = append([]string{"--kubeconfig", kubeconfig}, args...)
+	}
+	return exec.Command("kubectl", args...)
 }
 
 // getJSONPath reads a jsonpath expression off the named VRouterConfig, failing
@@ -570,6 +594,12 @@ type guestExecArguments struct {
 // virt-launcher `compute` container with virsh, poll guest-exec-status until the
 // process exits, then base64-decode out-data.
 func qgaGuestExec(ns, launcher, domain, path string, args ...string) (string, error) {
+	return qgaGuestExecOn("", ns, launcher, domain, path, args...)
+}
+
+// qgaGuestExecOn is qgaGuestExec against the cluster in kubeconfig; an empty
+// kubeconfig means the default cluster.
+func qgaGuestExecOn(kubeconfig, ns, launcher, domain, path string, args ...string) (string, error) {
 	payload, err := json.Marshal(guestExecCommand{
 		Execute: "guest-exec",
 		Arguments: guestExecArguments{
@@ -582,7 +612,7 @@ func qgaGuestExec(ns, launcher, domain, path string, args ...string) (string, er
 		return "", fmt.Errorf("marshal guest-exec command: %w", err)
 	}
 
-	resp, err := virshQGA(ns, launcher, domain, string(payload))
+	resp, err := virshQGAOn(kubeconfig, ns, launcher, domain, string(payload))
 	if err != nil {
 		return "", fmt.Errorf("guest-exec dispatch: %w", err)
 	}
@@ -600,7 +630,7 @@ func qgaGuestExec(ns, launcher, domain, path string, args ...string) (string, er
 
 	for range 120 {
 		statusPayload := fmt.Sprintf(`{"execute":"guest-exec-status","arguments":{"pid":%d}}`, pidResp.Return.Pid)
-		statusResp, err := virshQGA(ns, launcher, domain, statusPayload)
+		statusResp, err := virshQGAOn(kubeconfig, ns, launcher, domain, statusPayload)
 		if err != nil {
 			return "", fmt.Errorf("guest-exec-status: %w", err)
 		}
@@ -635,11 +665,13 @@ func qgaGuestExec(ns, launcher, domain, path string, args ...string) (string, er
 	return "", fmt.Errorf("guest-exec %s timed out waiting for exit", path)
 }
 
-// virshQGA issues a raw qemu-guest-agent JSON command via `virsh
+// virshQGAOn issues a raw qemu-guest-agent JSON command via `virsh
 // qemu-agent-command` inside the virt-launcher `compute` container — exactly how
 // the operator's KubeVirt provider talks to the guest.
-func virshQGA(ns, launcher, domain, agentJSON string) (string, error) {
-	cmd := exec.Command("kubectl", "-n", ns, "exec", launcher, "-c", "compute", "--",
+//
+// An empty kubeconfig means the default cluster.
+func virshQGAOn(kubeconfig, ns, launcher, domain, agentJSON string) (string, error) {
+	cmd := kubectlCmd(kubeconfig, "-n", ns, "exec", launcher, "-c", "compute", "--",
 		"virsh", "qemu-agent-command", domain, agentJSON)
 	return utils.Run(cmd)
 }

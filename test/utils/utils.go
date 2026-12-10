@@ -223,6 +223,19 @@ func LoadImageToK3sContainerd(name string) error {
 	return fmt.Errorf("image %q not found in k3s containerd after import", name)
 }
 
+// LoadImageToK3dCluster imports a local docker image into the nodes of the k3d
+// cluster named by K3D_CLUSTER (default "vrouter-op"). Direct mode streams the
+// image into each node without a k3d tools container.
+func LoadImageToK3dCluster(name string) error {
+	cluster := "vrouter-op"
+	if v, ok := os.LookupEnv("K3D_CLUSTER"); ok && v != "" {
+		cluster = v
+	}
+	cmd := exec.Command("k3d", "image", "import", "-c", cluster, "-m", "direct", name)
+	_, err := Run(cmd)
+	return err
+}
+
 // GetNonEmptyLines converts given command output string into individual objects
 // according to line breakers, and ignores the empty elements in it.
 func GetNonEmptyLines(output string) []string {
