@@ -24,6 +24,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/tjjh89017/vrouter-operator/test/utils"
 )
@@ -58,6 +59,8 @@ var (
 // CertManager.
 func TestE2E(t *testing.T) {
 	RegisterFailHandler(Fail)
+	// Specs that build a controller-runtime client log through it.
+	logf.SetLogger(GinkgoLogr)
 	_, _ = fmt.Fprintf(GinkgoWriter, "Starting vrouter-operator integration test suite\n")
 	RunSpecs(t, "e2e suite")
 }
