@@ -74,7 +74,7 @@ func TestNew_KubeVirtNamespaceDefaultsToTargetNamespace(t *testing.T) {
 		},
 	}
 
-	p, err := New(ctx, target, cl, &rest.Config{})
+	p, err := New(ctx, target, cl, &rest.Config{}, nil)
 	if err != nil {
 		t.Fatalf("New() returned error: %v", err)
 	}
@@ -115,7 +115,7 @@ func TestNew_KubeVirtExplicitNamespaceIsRespected(t *testing.T) {
 		},
 	}
 
-	p, err := New(ctx, target, cl, &rest.Config{})
+	p, err := New(ctx, target, cl, &rest.Config{}, nil)
 	if err != nil {
 		t.Fatalf("New() returned error: %v", err)
 	}
@@ -156,7 +156,7 @@ func TestNew_NilSubConfigs_Errors(t *testing.T) {
 				Spec:       vrouterv1.VRouterTargetSpec{Provider: vrouterv1.ProviderConfig{Type: tt.provider}},
 			}
 
-			_, err := New(context.Background(), target, cl, &rest.Config{})
+			_, err := New(context.Background(), target, cl, &rest.Config{}, nil)
 			if err == nil {
 				t.Fatalf("New() returned nil error, want an error for a nil %s sub-config", tt.provider)
 			}
@@ -184,7 +184,7 @@ func TestNew_ProxmoxClusterRefNotFound_ErrorsBeforeConstruction(t *testing.T) {
 		},
 	}
 
-	_, err := New(context.Background(), target, cl, &rest.Config{})
+	_, err := New(context.Background(), target, cl, &rest.Config{}, nil)
 	if err == nil {
 		t.Fatalf("New() returned nil error, want an error for a dangling clusterRef")
 	}
@@ -226,7 +226,7 @@ func TestNew_ProxmoxValidConfig_ConstructsProvider(t *testing.T) {
 	}
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret, cluster).Build()
 
-	p, err := New(context.Background(), target, cl, &rest.Config{})
+	p, err := New(context.Background(), target, cl, &rest.Config{}, nil)
 	if err != nil {
 		t.Fatalf("New() returned error: %v", err)
 	}
@@ -251,11 +251,89 @@ func TestNew_DaemonValidConfig_ConstructsProvider(t *testing.T) {
 		},
 	}
 
-	p, err := New(context.Background(), target, cl, &rest.Config{})
+	p, err := New(context.Background(), target, cl, &rest.Config{}, nil)
 	if err != nil {
 		t.Fatalf("New() returned error: %v", err)
 	}
 	if p == nil {
 		t.Fatalf("New() returned a nil Provider with a nil error")
+	}
+}
+
+func remoteKubeVirtTarget() *vrouterv1.VRouterTarget {
+	return &vrouterv1.VRouterTarget{
+		ObjectMeta: metav1.ObjectMeta{Name: "target1", Namespace: "foo"},
+		Spec: vrouterv1.VRouterTargetSpec{
+			Provider: vrouterv1.ProviderConfig{
+				Type: vrouterv1.ProviderKubeVirt,
+				KubeVirt: &vrouterv1.KubeVirtConfig{Name: "router", Kubeconfig: &vrouterv1.KubeconfigRef{
+					SecretRef: vrouterv1.SecretKeyRef{Name: "remote", Key: "kubeconfig"},
+				}},
+			},
+		},
+	}
+}
+
+const remoteKubeconfig = `apiVersion: v1
+kind: Config
+current-context: remote
+contexts:
+- name: remote
+  context: {cluster: remote, user: remote}
+clusters:
+- name: remote
+  cluster: {server: "https://remote.example.com:6443"}
+users:
+- name: remote
+  user: {token: abc}
+`
+
+// should fail closed when a target sets kubeconfig but the caller passes no
+// remote client cache, instead of silently using the local cluster.
+func TestNew_KubeVirtKubeconfigWithoutCache_Errors(t *testing.T) {
+	scheme := newTestScheme(t)
+	cl := fake.NewClientBuilder().WithScheme(scheme).Build()
+	_, err := New(context.Background(), remoteKubeVirtTarget(), cl, &rest.Config{}, nil)
+	if err == nil || !strings.Contains(err.Error(), "no remote client cache") {
+		t.Fatalf("error = %v, want a missing-cache error", err)
+	}
+}
+
+// should read the kubeconfig Secret from the target's namespace and build
+// clients for the remote server named in it, not for the local cluster.
+func TestKubeVirtClients_KubeconfigTargetsRemoteServer(t *testing.T) {
+	scheme := newTestScheme(t)
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "remote", Namespace: "foo"},
+		Data:       map[string][]byte{"kubeconfig": []byte(remoteKubeconfig)},
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret, runningVMI("router", "foo")).Build()
+	target := remoteKubeVirtTarget()
+	local := &rest.Config{Host: "https://local.example.com"}
+
+	clients, err := kubeVirtClients(context.Background(), target, cl, local, NewKubeVirtClientCache(scheme))
+	if err != nil {
+		t.Fatalf("kubeVirtClients() error = %v", err)
+	}
+	if clients.RestConfig.Host != "https://remote.example.com:6443" {
+		t.Fatalf("Host = %q, want the remote kubeconfig server", clients.RestConfig.Host)
+	}
+	if clients.Reader == cl {
+		t.Fatalf("Reader is the local client, want a remote client")
+	}
+
+	if _, err := New(context.Background(), target, cl, local, NewKubeVirtClientCache(scheme)); err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+}
+
+// should not fall back to the local cluster when the kubeconfig Secret is
+// missing, even if a local VMI with the same name exists.
+func TestNew_KubeVirtKubeconfigSecretMissing_Errors(t *testing.T) {
+	scheme := newTestScheme(t)
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(runningVMI("router", "foo")).Build()
+	_, err := New(context.Background(), remoteKubeVirtTarget(), cl, &rest.Config{}, NewKubeVirtClientCache(scheme))
+	if err == nil || !strings.Contains(err.Error(), "read kubeconfig secret foo/remote") {
+		t.Fatalf("error = %v, want a missing-Secret error", err)
 	}
 }

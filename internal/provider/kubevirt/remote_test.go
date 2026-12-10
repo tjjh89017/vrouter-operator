@@ -1,0 +1,221 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package kubevirt
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	kubevirtv1 "kubevirt.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
+)
+
+// kubeconfigYAML returns a single-context kubeconfig. clusterExtra and
+// userExtra are extra YAML lines indented under the cluster and user maps.
+func kubeconfigYAML(server, clusterExtra, userExtra string) string {
+	return fmt.Sprintf(`apiVersion: v1
+kind: Config
+current-context: remote
+contexts:
+- name: remote
+  context:
+    cluster: remote
+    user: remote
+clusters:
+- name: remote
+  cluster:
+    server: %s
+%s
+users:
+- name: remote
+  user:
+    token: abc
+%s
+`, server, clusterExtra, userExtra)
+}
+
+func TestRESTConfigFromKubeconfig_ValidTargetsServer(t *testing.T) {
+	data := kubeconfigYAML("https://remote.example.com:6443",
+		"    insecure-skip-tls-verify: true\n    proxy-url: http://proxy.example.com:3128", "")
+	cfg, err := RESTConfigFromKubeconfig([]byte(data))
+	if err != nil {
+		t.Fatalf("RESTConfigFromKubeconfig() error = %v", err)
+	}
+	if cfg.Host != "https://remote.example.com:6443" {
+		t.Fatalf("Host = %q, want the kubeconfig server", cfg.Host)
+	}
+	if cfg.BearerToken != "abc" {
+		t.Fatalf("BearerToken = %q, want the inline token", cfg.BearerToken)
+	}
+	if !cfg.Insecure {
+		t.Fatalf("Insecure = false, want insecure-skip-tls-verify honored")
+	}
+	if cfg.Proxy == nil {
+		t.Fatalf("Proxy = nil, want proxy-url honored")
+	}
+}
+
+func TestRESTConfigFromKubeconfig_RejectedFields(t *testing.T) {
+	const server = "https://remote.example.com:6443"
+	tests := []struct {
+		name         string
+		clusterExtra string
+		userExtra    string
+		wantField    string
+	}{
+		{name: "exec", userExtra: "    exec:\n      apiVersion: client.authentication.k8s.io/v1\n      command: /bin/true",
+			wantField: "exec"},
+		{name: "auth-provider", userExtra: "    auth-provider:\n      name: oidc", wantField: "auth-provider"},
+		{name: "tokenFile", userExtra: "    tokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token",
+			wantField: "tokenFile"},
+		{name: "client-certificate", userExtra: "    client-certificate: /tmp/cert.pem",
+			wantField: "client-certificate"},
+		{name: "client-key", userExtra: "    client-key: /tmp/key.pem", wantField: "client-key"},
+		{name: "certificate-authority", clusterExtra: "    certificate-authority: /tmp/ca.pem",
+			wantField: "certificate-authority"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := RESTConfigFromKubeconfig([]byte(kubeconfigYAML(server, tt.clusterExtra, tt.userExtra)))
+			if err == nil {
+				t.Fatalf("RESTConfigFromKubeconfig() error = nil, want rejection of %s", tt.wantField)
+			}
+			if !strings.Contains(err.Error(), "."+tt.wantField+" is not allowed") {
+				t.Fatalf("error = %q, want it to name the rejected field %q", err.Error(), tt.wantField)
+			}
+		})
+	}
+}
+
+func TestRESTConfigFromKubeconfig_Invalid(t *testing.T) {
+	tests := []struct {
+		name    string
+		data    string
+		wantErr string
+	}{
+		{name: "not yaml", data: "{{{", wantErr: "parse kubeconfig"},
+		{name: "no current-context", data: "apiVersion: v1\nkind: Config\n", wantErr: "no current-context"},
+		{name: "unknown context", data: "apiVersion: v1\nkind: Config\ncurrent-context: missing\n",
+			wantErr: `current-context "missing" not found`},
+		{name: "empty server", data: kubeconfigYAML(`""`, "", ""), wantErr: "has no server"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := RESTConfigFromKubeconfig([]byte(tt.data))
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("error = %v, want substring %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func newRemoteTestScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		t.Fatalf("add client-go scheme: %v", err)
+	}
+	if err := kubevirtv1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add kubevirt scheme: %v", err)
+	}
+	return scheme
+}
+
+func kubeconfigSecret(server string) *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "remote", Namespace: "tenant"},
+		Data:       map[string][]byte{"kubeconfig": []byte(kubeconfigYAML(server, "", ""))},
+	}
+}
+
+var remoteRef = vrouterv1.SecretKeyRef{Name: "remote", Key: "kubeconfig"}
+
+func TestRemoteClientCache_SecretMissing(t *testing.T) {
+	scheme := newRemoteTestScheme(t)
+	cl := fake.NewClientBuilder().WithScheme(scheme).Build()
+	_, err := NewRemoteClientCache(scheme).Get(t.Context(), cl, "tenant", remoteRef)
+	if err == nil || !strings.Contains(err.Error(), "read kubeconfig secret tenant/remote") {
+		t.Fatalf("error = %v, want a missing-Secret error", err)
+	}
+}
+
+func TestRemoteClientCache_KeyMissing(t *testing.T) {
+	scheme := newRemoteTestScheme(t)
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(kubeconfigSecret("https://a.example.com")).Build()
+	ref := vrouterv1.SecretKeyRef{Name: "remote", Key: "other"}
+	_, err := NewRemoteClientCache(scheme).Get(t.Context(), cl, "tenant", ref)
+	if err == nil || !strings.Contains(err.Error(), `no data under key "other"`) {
+		t.Fatalf("error = %v, want a missing-key error", err)
+	}
+}
+
+func TestRemoteClientCache_InvalidKubeconfig(t *testing.T) {
+	scheme := newRemoteTestScheme(t)
+	secret := kubeconfigSecret("https://a.example.com")
+	secret.Data["kubeconfig"] = []byte(kubeconfigYAML("https://a.example.com", "", "    tokenFile: /etc/token"))
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
+	_, err := NewRemoteClientCache(scheme).Get(t.Context(), cl, "tenant", remoteRef)
+	if err == nil || !strings.Contains(err.Error(), "tokenFile is not allowed") {
+		t.Fatalf("error = %v, want the tokenFile rejection", err)
+	}
+}
+
+func TestRemoteClientCache_ReuseAndRebuild(t *testing.T) {
+	ctx := t.Context()
+	scheme := newRemoteTestScheme(t)
+	secret := kubeconfigSecret("https://a.example.com")
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
+	cache := NewRemoteClientCache(scheme)
+
+	first, err := cache.Get(ctx, cl, "tenant", remoteRef)
+	if err != nil {
+		t.Fatalf("first Get() error = %v", err)
+	}
+	if first.RestConfig.Host != "https://a.example.com" {
+		t.Fatalf("Host = %q, want https://a.example.com", first.RestConfig.Host)
+	}
+	second, err := cache.Get(ctx, cl, "tenant", remoteRef)
+	if err != nil {
+		t.Fatalf("second Get() error = %v", err)
+	}
+	if second.RestConfig != first.RestConfig {
+		t.Fatalf("second Get() rebuilt clients for an unchanged Secret, want the cached entry")
+	}
+
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(secret), secret); err != nil {
+		t.Fatalf("get secret: %v", err)
+	}
+	secret.Data["kubeconfig"] = []byte(kubeconfigYAML("https://b.example.com", "", ""))
+	if err := cl.Update(ctx, secret); err != nil {
+		t.Fatalf("update secret: %v", err)
+	}
+	third, err := cache.Get(ctx, cl, "tenant", remoteRef)
+	if err != nil {
+		t.Fatalf("third Get() error = %v", err)
+	}
+	if third.RestConfig == first.RestConfig || third.RestConfig.Host != "https://b.example.com" {
+		t.Fatalf("Host = %q after Secret update, want rebuilt clients for https://b.example.com", third.RestConfig.Host)
+	}
+}

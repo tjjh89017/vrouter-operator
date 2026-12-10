@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 
+	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -36,6 +37,16 @@ import (
 // Re-export core types so callers only need to import this package.
 type Provider = types.Provider
 type ExecStatus = types.ExecStatus
+
+// KubeVirtClientCache caches clients for remote KubeVirt clusters that
+// VRouterTargets reference through provider.kubevirt.kubeconfig.
+type KubeVirtClientCache = kubevirt.RemoteClientCache
+
+// NewKubeVirtClientCache returns an empty KubeVirtClientCache. scheme must
+// contain the KubeVirt and core/v1 types.
+func NewKubeVirtClientCache(scheme *runtime.Scheme) *KubeVirtClientCache {
+	return kubevirt.NewRemoteClientCache(scheme)
+}
 
 // GetProxmoxCluster fetches the ProxmoxCluster referenced by cfg from Kubernetes.
 // If cfg.ClusterRef.Namespace is empty, fallbackNamespace is used.
@@ -55,7 +66,13 @@ func GetProxmoxCluster(ctx context.Context, cfg *vrouterv1.ProxmoxConfig, fallba
 // New creates a Provider from the VRouterTarget's ProviderConfig.
 // For the Proxmox provider it fetches the referenced ProxmoxCluster and uses
 // target.Status.ProxmoxNode as the cached node to avoid redundant API calls.
-func New(ctx context.Context, target *vrouterv1.VRouterTarget, cl client.Client, restCfg *rest.Config) (Provider, error) {
+// For the KubeVirt provider with provider.kubevirt.kubeconfig set, it gets the
+// remote cluster clients from kvCache; kvCache may be nil only when no target
+// uses a kubeconfig.
+func New(
+	ctx context.Context, target *vrouterv1.VRouterTarget, cl client.Client, restCfg *rest.Config,
+	kvCache *KubeVirtClientCache,
+) (Provider, error) {
 	cfg := target.Spec.Provider
 	switch cfg.Type {
 	case vrouterv1.ProviderProxmox:
@@ -86,6 +103,27 @@ func New(ctx context.Context, target *vrouterv1.VRouterTarget, cl client.Client,
 		if ns == "" {
 			ns = target.Namespace
 		}
-		return kubevirt.New(cl, restCfg, cfg.KubeVirt.Name, ns)
+		clients, err := kubeVirtClients(ctx, target, cl, restCfg, kvCache)
+		if err != nil {
+			return nil, err
+		}
+		return kubevirt.New(clients, cfg.KubeVirt.Name, ns), nil
 	}
+}
+
+// kubeVirtClients returns the clients for the cluster that runs the target's
+// VM: the remote cluster named by provider.kubevirt.kubeconfig, or the local
+// cluster when kubeconfig is nil.
+func kubeVirtClients(
+	ctx context.Context, target *vrouterv1.VRouterTarget, cl client.Client, restCfg *rest.Config,
+	kvCache *KubeVirtClientCache,
+) (kubevirt.Clients, error) {
+	kc := target.Spec.Provider.KubeVirt.Kubeconfig
+	if kc == nil {
+		return kubevirt.LocalClients(cl, restCfg)
+	}
+	if kvCache == nil {
+		return kubevirt.Clients{}, fmt.Errorf("provider.kubevirt.kubeconfig is set but no remote client cache is configured")
+	}
+	return kvCache.Get(ctx, cl, target.Namespace, kc.SecretRef)
 }

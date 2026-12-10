@@ -39,34 +39,46 @@ import (
 	providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
 )
 
+// Clients holds the Kubernetes clients the provider uses to reach the cluster
+// that runs the VM. Reader serves the VMI Get and the virt-launcher Pod List;
+// Clientset and RestConfig serve the pod exec.
+type Clients struct {
+	Reader     client.Reader
+	Clientset  kubernetes.Interface
+	RestConfig *rest.Config
+}
+
+// LocalClients returns Clients for the cluster the operator runs in. reader is
+// the manager client; restCfg is the manager rest.Config.
+func LocalClients(reader client.Reader, restCfg *rest.Config) (Clients, error) {
+	cs, err := kubernetes.NewForConfig(restCfg)
+	if err != nil {
+		return Clients{}, fmt.Errorf("build kubernetes client: %w", err)
+	}
+	return Clients{Reader: reader, Clientset: cs, RestConfig: restCfg}, nil
+}
+
 // Provider implements provider.Provider for KubeVirt via SPDY exec into virt-launcher + QGA.
 type Provider struct {
-	client    client.Client
-	k8sClient kubernetes.Interface
-	restCfg   *rest.Config
+	clients   Clients
 	vmName    string
 	namespace string
 }
 
-// New creates a KubeVirt provider bound to the given VM.
-func New(cl client.Client, restCfg *rest.Config, vmName, namespace string) (*Provider, error) {
-	k8sClient, err := kubernetes.NewForConfig(restCfg)
-	if err != nil {
-		return nil, fmt.Errorf("build kubernetes client: %w", err)
-	}
+// New creates a KubeVirt provider bound to the given VM. The same code path
+// serves the local cluster and a remote cluster; only clients differ.
+func New(clients Clients, vmName, namespace string) *Provider {
 	return &Provider{
-		client:    cl,
-		k8sClient: k8sClient,
-		restCfg:   restCfg,
+		clients:   clients,
 		vmName:    vmName,
 		namespace: namespace,
-	}, nil
+	}
 }
 
 // IsVMRunning returns true if the VirtualMachineInstance exists and is not in a terminal phase.
 func (p *Provider) IsVMRunning(ctx context.Context) (bool, error) {
 	vmi := &kubevirtv1.VirtualMachineInstance{}
-	if err := p.client.Get(ctx, k8stypes.NamespacedName{Namespace: p.namespace, Name: p.vmName}, vmi); err != nil {
+	if err := p.clients.Reader.Get(ctx, k8stypes.NamespacedName{Namespace: p.namespace, Name: p.vmName}, vmi); err != nil {
 		if client.IgnoreNotFound(err) == nil {
 			return false, nil // VMI not found = VM is stopped
 		}
@@ -298,7 +310,7 @@ func (p *Provider) findVirtLauncherPod(ctx context.Context) (*corev1.Pod, error)
 		opts = append(opts, client.InNamespace(p.namespace))
 	}
 	podList := &corev1.PodList{}
-	if err := p.client.List(ctx, podList, opts...); err != nil {
+	if err := p.clients.Reader.List(ctx, podList, opts...); err != nil {
 		return nil, fmt.Errorf("list virt-launcher pods: %w", err)
 	}
 	if len(podList.Items) == 0 {
@@ -309,7 +321,7 @@ func (p *Provider) findVirtLauncherPod(ctx context.Context) (*corev1.Pod, error)
 
 // execInPod runs a command inside a pod container via SPDY exec and returns stdout + stderr.
 func (p *Provider) execInPod(ctx context.Context, namespace, podName, container string, command []string) (string, string, error) {
-	req := p.k8sClient.CoreV1().RESTClient().Post().
+	req := p.clients.Clientset.CoreV1().RESTClient().Post().
 		Resource("pods").
 		Name(podName).
 		Namespace(namespace).
@@ -321,7 +333,7 @@ func (p *Provider) execInPod(ctx context.Context, namespace, podName, container 
 			Stderr:    true,
 		}, k8sscheme.ParameterCodec)
 
-	exec, err := remotecommand.NewSPDYExecutor(p.restCfg, "POST", req.URL())
+	exec, err := remotecommand.NewSPDYExecutor(p.clients.RestConfig, "POST", req.URL())
 	if err != nil {
 		return "", "", fmt.Errorf("SPDY executor: %w", err)
 	}
