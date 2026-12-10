@@ -30,7 +30,7 @@ import (
 // Only one VRouterConfig is applied to a VRouterTarget. Each apply loads a
 // full configuration, so two configs on one router would replace each other.
 // The active config of a target is the first one in the order of
-// appliesBefore; every other config of that target is in conflict and is
+// ConfigAppliesBefore; every other config of that target is in conflict and is
 // never dispatched.
 
 // configTarget returns the VRouterTarget that cfg applies to.
@@ -39,20 +39,6 @@ func configTarget(cfg *vrouterv1.VRouterConfig) client.ObjectKey {
 		Namespace: vrouterv1.ResolveNamespace(cfg.Spec.TargetRef, cfg.Namespace),
 		Name:      cfg.Spec.TargetRef.Name,
 	}
-}
-
-// appliesBefore reports whether a comes before b in the order that picks the
-// active config of a target: the older creationTimestamp first, then the
-// namespace, then the name. The order is total, so every reader picks the
-// same config from the same set.
-func appliesBefore(a, b *vrouterv1.VRouterConfig) bool {
-	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
-		return a.CreationTimestamp.Before(&b.CreationTimestamp)
-	}
-	if a.Namespace != b.Namespace {
-		return a.Namespace < b.Namespace
-	}
-	return a.Name < b.Name
 }
 
 // activeConfigOtherThan returns the active config of cfg's target when it is
@@ -67,10 +53,10 @@ func activeConfigOtherThan(cfg *vrouterv1.VRouterConfig, configs []vrouterv1.VRo
 		if c.Namespace == cfg.Namespace && c.Name == cfg.Name {
 			continue
 		}
-		if !c.DeletionTimestamp.IsZero() || configTarget(c) != target || !appliesBefore(c, cfg) {
+		if !c.DeletionTimestamp.IsZero() || configTarget(c) != target || !vrouterv1.ConfigAppliesBefore(c, cfg) {
 			continue
 		}
-		if active == nil || appliesBefore(c, active) {
+		if active == nil || vrouterv1.ConfigAppliesBefore(c, active) {
 			active = c
 		}
 	}

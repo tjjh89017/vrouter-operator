@@ -32,9 +32,6 @@ import (
 // never reject an object: the webhook can be off, it reads a cache that can
 // lag, and only the controller decides which config is applied.
 
-const targetInUseWarning = "VRouterTarget %s is already used by %s; only the oldest VRouterConfig of a target is applied, " +
-	"so the VRouterConfig for this target will not be applied while that one exists"
-
 // configTargetKey returns the VRouterTarget that cfg applies to.
 func configTargetKey(cfg *vrouterv1.VRouterConfig) client.ObjectKey {
 	return client.ObjectKey{
@@ -44,30 +41,53 @@ func configTargetKey(cfg *vrouterv1.VRouterConfig) client.ObjectKey {
 }
 
 // configTargetWarnings warns when another VRouterConfig that is not being
-// deleted already uses the target of cfg. A failed lookup gives no warning.
+// deleted uses the target of cfg, and says which of the two is applied, by
+// the order of the controller. A failed lookup gives no warning.
 func configTargetWarnings(ctx context.Context, cl client.Client, cfg *vrouterv1.VRouterConfig) admission.Warnings {
 	var configs vrouterv1.VRouterConfigList
 	if err := cl.List(ctx, &configs); err != nil {
 		return nil
 	}
+	self := cfg.DeepCopy()
+	if self.CreationTimestamp.IsZero() {
+		self.CreationTimestamp = metav1.Now()
+	}
 	target := configTargetKey(cfg)
+	var first *vrouterv1.VRouterConfig
 	for i := range configs.Items {
 		other := &configs.Items[i]
 		if other.Namespace == cfg.Namespace && other.Name == cfg.Name {
 			continue
 		}
-		if other.DeletionTimestamp.IsZero() && configTargetKey(other) == target {
-			return admission.Warnings{fmt.Sprintf(targetInUseWarning, target,
-				fmt.Sprintf("VRouterConfig %s/%s", other.Namespace, other.Name))}
+		if !other.DeletionTimestamp.IsZero() || configTargetKey(other) != target {
+			continue
+		}
+		if first == nil || vrouterv1.ConfigAppliesBefore(other, first) {
+			first = other
 		}
 	}
-	return nil
+	if first == nil {
+		return nil
+	}
+	other := fmt.Sprintf("%s/%s", first.Namespace, first.Name)
+	if vrouterv1.ConfigAppliesBefore(first, self) {
+		return admission.Warnings{fmt.Sprintf("VRouterTarget %s is already used by the older VRouterConfig %s; "+
+			"only the oldest VRouterConfig of a target is applied, so this VRouterConfig will not be applied while %s exists",
+			target, other, other)}
+	}
+	return admission.Warnings{fmt.Sprintf("VRouterTarget %s is also used by VRouterConfig %s; "+
+		"only the oldest VRouterConfig of a target is applied, so this older VRouterConfig will be applied and %s "+
+		"will not be applied while this one exists", target, other, other)}
 }
 
-// bindingTargetWarnings warns, once per target of binding, when another
-// VRouterBinding of the namespace lists the same target, or a VRouterConfig
-// that this binding does not own uses it. A failed lookup gives no warning.
-func bindingTargetWarnings(ctx context.Context, cl client.Client, binding *vrouterv1.VRouterBinding) admission.Warnings {
+// bindingTargetWarnings warns for each target in targets that another
+// VRouterBinding of the namespace lists, or that a VRouterConfig not owned by
+// binding uses. A failed lookup gives no warning.
+func bindingTargetWarnings(ctx context.Context, cl client.Client, binding *vrouterv1.VRouterBinding,
+	targets []client.ObjectKey) admission.Warnings {
+	if len(targets) == 0 {
+		return nil
+	}
 	var bindings vrouterv1.VRouterBindingList
 	if err := cl.List(ctx, &bindings, client.InNamespace(binding.Namespace)); err != nil {
 		return nil
@@ -77,30 +97,69 @@ func bindingTargetWarnings(ctx context.Context, cl client.Client, binding *vrout
 		return nil
 	}
 	var warnings admission.Warnings
-	for _, ref := range binding.Spec.TargetRefs {
-		target := client.ObjectKey{Namespace: vrouterv1.ResolveNamespace(ref, binding.Namespace), Name: ref.Name}
-		if user := otherTargetUser(binding, target, bindings.Items, configs.Items); user != "" {
-			warnings = append(warnings, fmt.Sprintf(targetInUseWarning, target, user))
+	for _, target := range targets {
+		if cfg := otherConfigOnTarget(binding, target, configs.Items); cfg != "" {
+			// The config of this binding for target is created after cfg,
+			// so cfg is the older one and stays applied.
+			warnings = append(warnings, fmt.Sprintf("VRouterTarget %s is already used by the older VRouterConfig %s; "+
+				"only the oldest VRouterConfig of a target is applied, so the VRouterConfig of this binding for it "+
+				"will not be applied while %s exists", target, cfg, cfg))
+			continue
+		}
+		if other := otherBindingOnTarget(binding, target, bindings.Items); other != "" {
+			warnings = append(warnings, fmt.Sprintf("VRouterTarget %s is also listed by VRouterBinding %s; "+
+				"only the oldest VRouterConfig of a target is applied, so the VRouterConfig of only one of the two "+
+				"bindings for it will be applied", target, other))
 		}
 	}
 	return warnings
 }
 
-// otherTargetUser names a binding other than binding that lists target, or a
-// config not owned by binding that uses it, or returns "".
-func otherTargetUser(binding *vrouterv1.VRouterBinding, target client.ObjectKey,
-	bindings []vrouterv1.VRouterBinding, configs []vrouterv1.VRouterConfig) string {
+// bindingTargets returns the targets of binding, in order.
+func bindingTargets(binding *vrouterv1.VRouterBinding) []client.ObjectKey {
+	keys := make([]client.ObjectKey, 0, len(binding.Spec.TargetRefs))
+	for _, ref := range binding.Spec.TargetRefs {
+		keys = append(keys, client.ObjectKey{Namespace: vrouterv1.ResolveNamespace(ref, binding.Namespace), Name: ref.Name})
+	}
+	return keys
+}
+
+// addedTargets returns the targets of newBinding that oldBinding does not
+// list, so that an update warns only about an overlap it adds.
+func addedTargets(oldBinding, newBinding *vrouterv1.VRouterBinding) []client.ObjectKey {
+	had := map[client.ObjectKey]bool{}
+	for _, key := range bindingTargets(oldBinding) {
+		had[key] = true
+	}
+	var added []client.ObjectKey
+	for _, key := range bindingTargets(newBinding) {
+		if !had[key] {
+			added = append(added, key)
+		}
+	}
+	return added
+}
+
+// otherBindingOnTarget names a binding other than binding that lists target,
+// or returns "".
+func otherBindingOnTarget(binding *vrouterv1.VRouterBinding, target client.ObjectKey, bindings []vrouterv1.VRouterBinding) string {
 	for i := range bindings {
 		other := &bindings[i]
 		if other.Name == binding.Name || !other.DeletionTimestamp.IsZero() {
 			continue
 		}
-		for _, ref := range other.Spec.TargetRefs {
-			if ref.Name == target.Name && vrouterv1.ResolveNamespace(ref, other.Namespace) == target.Namespace {
-				return fmt.Sprintf("VRouterBinding %s/%s", other.Namespace, other.Name)
+		for _, key := range bindingTargets(other) {
+			if key == target {
+				return fmt.Sprintf("%s/%s", other.Namespace, other.Name)
 			}
 		}
 	}
+	return ""
+}
+
+// otherConfigOnTarget names a VRouterConfig not owned by binding that uses
+// target, or returns "".
+func otherConfigOnTarget(binding *vrouterv1.VRouterBinding, target client.ObjectKey, configs []vrouterv1.VRouterConfig) string {
 	for i := range configs {
 		cfg := &configs[i]
 		if !cfg.DeletionTimestamp.IsZero() || configTargetKey(cfg) != target {
@@ -110,7 +169,7 @@ func otherTargetUser(binding *vrouterv1.VRouterBinding, target client.ObjectKey,
 			owner.Name == binding.Name && cfg.Namespace == binding.Namespace {
 			continue
 		}
-		return fmt.Sprintf("VRouterConfig %s/%s", cfg.Namespace, cfg.Name)
+		return fmt.Sprintf("%s/%s", cfg.Namespace, cfg.Name)
 	}
 	return ""
 }
