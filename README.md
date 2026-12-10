@@ -63,7 +63,7 @@ Controller                    Controller
 
 ## Prerequisites
 
-- Kubernetes cluster
+- Kubernetes cluster, version 1.30 or later. The `kubevirt` provider runs commands in the guest through the WebSocket pod exec protocol (`v5.channel.k8s.io`), which the API server serves by default from 1.30 (feature gate `TranslateStreamCloseWebsocketRequests`: alpha in 1.29, beta and on by default in 1.30, GA in 1.38). The same minimum applies to a remote KubeVirt cluster. The operator needs `get` and `create` on `pods/exec`.
   - KubeVirt installed for the `kubevirt` provider (tested on Harvester), either in the operator's cluster or in a remote cluster reached through a kubeconfig Secret. The operator also starts on a cluster without KubeVirt; it then turns off its local VMI watch, so restart it after you install KubeVirt there
   - Proxmox VE cluster accessible for the `proxmox` provider
   - [vrouter-daemon](https://github.com/tjjh89017/vrouter-daemon) deployed for the `vrouter-daemon` provider
@@ -187,7 +187,7 @@ spec:
     hostname: "my-router"
 ```
 
-**KubeVirt in another cluster:** set `kubevirt.kubeconfig.secretRef` to a Secret in the VRouterTarget's namespace that holds a kubeconfig for the remote cluster. `kubevirt.namespace` then names a namespace in the remote cluster. The operator uses the kubeconfig's `current-context` and accepts inline credentials only (`token`, `client-certificate-data`, `client-key-data`, `certificate-authority-data`); `exec`, `auth-provider` and file-path fields are rejected. The remote identity needs `get` on `virtualmachineinstances`, `list` on `pods` and `create` on `pods/exec` in the VM's namespace. See [docs/SPEC.md §9.6](docs/SPEC.md) and §8.
+**KubeVirt in another cluster:** set `kubevirt.kubeconfig.secretRef` to a Secret in the VRouterTarget's namespace that holds a kubeconfig for the remote cluster. `kubevirt.namespace` then names a namespace in the remote cluster. The operator uses the kubeconfig's `current-context` and accepts inline credentials only (`token`, `client-certificate-data`, `client-key-data`, `certificate-authority-data`); `exec`, `auth-provider` and file-path fields are rejected. The remote identity needs `get` on `virtualmachineinstances`, `list` on `pods` and `get` plus `create` on `pods/exec` in the VM's namespace. Like the local cluster, the remote cluster must run Kubernetes 1.30 or later (see Prerequisites). See [docs/SPEC.md §9.6](docs/SPEC.md) and §8.
 
 ```yaml
 apiVersion: v1
@@ -462,7 +462,7 @@ The agent supports a `--disconnect-policy` flag that controls behavior when the 
 
 | | KubeVirt | Proxmox VE | vrouter-daemon |
 |---|---|---|---|
-| Config delivery | QGA via SPDY exec | QGA via REST API | gRPC (daemon) |
+| Config delivery | QGA via WebSocket pod exec | QGA via REST API | gRPC (daemon) |
 | Script rendering | Operator-side | Operator-side | Daemon-side |
 | VM running detect | VMI object + watch | Proxmox API | `IsConnected` RPC |
 | Bare metal support | No | No | Yes |
@@ -563,7 +563,7 @@ The KubeVirt provider auto-detects the guest flavor by reading `/etc/os-release`
 
 | Provider | Status | Notes |
 |----------|--------|-------|
-| KubeVirt | ✅ Supported | Same-cluster or remote KubeVirt (kubeconfig Secret); SPDY exec into virt-launcher pod |
+| KubeVirt | ✅ Supported | Same-cluster or remote KubeVirt (kubeconfig Secret, remote Kubernetes 1.30+); pod exec into virt-launcher pod |
 | Proxmox VE | ✅ Supported | REST API + QGA; credentials via ProxmoxCluster |
 | vrouter-daemon (gRPC) | ✅ Supported | Standalone daemon; bare metal or any VM |
 
