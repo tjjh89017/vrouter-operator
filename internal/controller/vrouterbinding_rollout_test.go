@@ -1643,35 +1643,38 @@ func TestOnChange_WaitForApplied_ProgressMessageAccuracy(t *testing.T) {
 	}
 }
 
-// failingStatusPatchClient wraps cl so that every status-subresource Patch
-// call fails with simErr, while every other call (including spec updates and
-// the earlier reconciles' status patches, since those go through the plain
-// cl the test drives beforehand) behaves normally. Used to simulate a
+// failingStatusWriteClient wraps cl so that every status-subresource
+// write fails with simErr, while every other call (including spec updates
+// and the earlier reconciles' status writes, since those go through the
+// plain cl the test drives beforehand) behaves normally. Used to simulate a
 // transient apiserver error (409 conflict, timeout, ...) landing exactly on
-// the rollout-completion Status().Patch call.
-func failingStatusPatchClient(t *testing.T, cl client.Client, simErr error) client.Client {
+// the rollout-completion status write.
+func failingStatusWriteClient(t *testing.T, cl client.Client, simErr error) client.Client {
 	t.Helper()
 	wc, ok := cl.(client.WithWatch)
 	if !ok {
-		t.Fatalf("failingStatusPatchClient: %T does not implement client.WithWatch", cl)
+		t.Fatalf("failingStatusWriteClient: %T does not implement client.WithWatch", cl)
 	}
 	return interceptor.NewClient(wc, interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			return simErr
+		},
 		SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 			return simErr
 		},
 	})
 }
 
-// TestOnChange_WaitForApplied_CompletionStatusPatchFails_ReturnsErrorInsteadOfSilentSuccess
+// TestOnChange_WaitForApplied_CompletionStatusWriteFails_ReturnsErrorInsteadOfSilentSuccess
 // pins the fix for the review finding on setReadyCondition: the rollout-
 // completion call site (the final `r.setReadyCondition(..., ConditionTrue,
 // "ReconcileSucceeded", ...)` in runRollout) must propagate a failed
-// Status().Patch instead of swallowing it. Before the fix, onChange returned
+// status write instead of swallowing it. Before the fix, onChange returned
 // (ctrl.Result{}, nil) here even though the Ready=True write never reached
 // the apiserver -- a false negative with no requeue, no watch, and no
 // SyncPeriod resync to ever retry it, hanging `kubectl wait
 // --for=condition=Ready` on a rollout that had, in fact, completed.
-func TestOnChange_WaitForApplied_CompletionStatusPatchFails_ReturnsErrorInsteadOfSilentSuccess(t *testing.T) {
+func TestOnChange_WaitForApplied_CompletionStatusWriteFails_ReturnsErrorInsteadOfSilentSuccess(t *testing.T) {
 	t0, t1 := rolloutTarget("t0"), rolloutTarget("t1")
 	tmpl := rolloutTemplate("cfg")
 	pollInterval := 10 * time.Second
@@ -1694,21 +1697,21 @@ func TestOnChange_WaitForApplied_CompletionStatusPatchFails_ReturnsErrorInsteadO
 	}
 
 	simErr := errors.NewInternalError(fmt.Errorf("simulated apiserver failure"))
-	rf := &VRouterBindingReconciler{Client: failingStatusPatchClient(t, cl, simErr), Scheme: scheme}
+	rf := &VRouterBindingReconciler{Client: failingStatusWriteClient(t, cl, simErr), Scheme: scheme}
 
 	result, err := rf.onChange(ctx, reconcile.Request{}, binding)
 	if err == nil {
-		t.Fatalf("completion reconcile: onChange returned (result=%+v, err=nil) despite a failed status patch -- "+
+		t.Fatalf("completion reconcile: onChange returned (result=%+v, err=nil) despite a failed status write -- "+
 			"the rollout completed but the Ready=True write was lost with nothing scheduled to retry it", result)
 	}
 }
 
-// TestOnChange_FixedInterval_CompletionStatusPatchFails_ReturnsErrorInsteadOfSilentSuccess
+// TestOnChange_FixedInterval_CompletionStatusWriteFails_ReturnsErrorInsteadOfSilentSuccess
 // is the mode: FixedInterval counterpart of the WaitForApplied test above,
 // pinning the same fix at the other completion call site in runRollout (the
 // bottom-of-function True/ReconcileSucceeded stamp reached once every target
 // matches and the frontier's wait has elapsed).
-func TestOnChange_FixedInterval_CompletionStatusPatchFails_ReturnsErrorInsteadOfSilentSuccess(t *testing.T) {
+func TestOnChange_FixedInterval_CompletionStatusWriteFails_ReturnsErrorInsteadOfSilentSuccess(t *testing.T) {
 	t0, t1 := rolloutTarget("t0"), rolloutTarget("t1")
 	tmpl := rolloutTemplate("cfg")
 	waitInterval := time.Hour
@@ -1734,11 +1737,11 @@ func TestOnChange_FixedInterval_CompletionStatusPatchFails_ReturnsErrorInsteadOf
 	backdateFrontier(t, cl, binding, 2*waitInterval)
 
 	simErr := errors.NewInternalError(fmt.Errorf("simulated apiserver failure"))
-	rf := &VRouterBindingReconciler{Client: failingStatusPatchClient(t, cl, simErr), Scheme: scheme}
+	rf := &VRouterBindingReconciler{Client: failingStatusWriteClient(t, cl, simErr), Scheme: scheme}
 
 	result, err := rf.onChange(ctx, reconcile.Request{}, binding)
 	if err == nil {
-		t.Fatalf("completion reconcile: onChange returned (result=%+v, err=nil) despite a failed status patch -- "+
+		t.Fatalf("completion reconcile: onChange returned (result=%+v, err=nil) despite a failed status write -- "+
 			"the rollout completed but the Ready=True write was lost with nothing scheduled to retry it", result)
 	}
 }
