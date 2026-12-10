@@ -262,35 +262,46 @@ func TestExecScript_ShortWriteStartsNothing(t *testing.T) {
 	}
 }
 
-// should end a transfer that passes its time bound, so the reconcile worker
-// is not held, and still close the handle and remove the part file after
-// the bound has passed.
+// should end a transfer that passes its time bound or the deadline of the
+// caller, so the reconcile worker is not held, and still close the handle
+// and remove the part file after the transfer has ended.
 func TestExecScript_TransferTimeoutEndsSlowTransfer(t *testing.T) {
-	f := newFakeGuestFS(t)
-	f.writeDelay = 50 * time.Millisecond
-	clients := qgaClients(t, f.server(t))
-	clients.WriteChunk = RemoteWriteChunk
-	p := New(clients, "vm1", "ns")
-	p.transferTimeout = 300 * time.Millisecond
-	// 65 writes of 50 ms each take more than 3 seconds without the bound.
-	start := time.Now()
-	_, err := p.ExecScript(t.Context(), configForScript(t, qga.MaxScriptBytes), "", true)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("ExecScript error = %v, want the deadline of the transfer", err)
+	cases := map[string]struct {
+		transferTimeout, callerTimeout time.Duration
+	}{
+		"transfer bound":  {transferTimeout: 300 * time.Millisecond, callerTimeout: time.Minute},
+		"caller deadline": {callerTimeout: 300 * time.Millisecond},
 	}
-	if took := time.Since(start); took > 2*time.Second {
-		t.Errorf("ExecScript took %s, want it ended near the 300 ms bound", took)
-	}
-	calls := f.executed()
-	if !slices.Contains(calls, "guest-file-close") {
-		t.Errorf("guest calls = %v, want the handle closed", calls)
-	}
-	for _, argv := range f.guest.Execs() {
-		if argv[0] != "/bin/rm" {
-			t.Errorf("guest command %q ran, want only the removal", argv[:2])
-		}
-	}
-	if files := f.guest.Files(); len(files) != 0 {
-		t.Errorf("files after the transfer timed out: %q, want none", files)
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeGuestFS(t)
+			f.writeDelay = 50 * time.Millisecond
+			clients := qgaClients(t, f.server(t))
+			clients.WriteChunk = RemoteWriteChunk
+			p := New(clients, "vm1", "ns")
+			p.transferTimeout = tc.transferTimeout
+			ctx, cancel := context.WithTimeout(t.Context(), tc.callerTimeout)
+			defer cancel()
+			// 65 writes of 50 ms each take more than 3 seconds without a bound.
+			start := time.Now()
+			_, err := p.ExecScript(ctx, configForScript(t, qga.MaxScriptBytes), "", true)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("ExecScript error = %v, want the deadline", err)
+			}
+			if took := time.Since(start); took > 2*time.Second {
+				t.Errorf("ExecScript took %s, want it ended near the 300 ms bound", took)
+			}
+			if calls := f.executed(); !slices.Contains(calls, "guest-file-close") {
+				t.Errorf("guest calls = %v, want the handle closed", calls)
+			}
+			for _, argv := range f.guest.Execs() {
+				if argv[0] != "/bin/rm" {
+					t.Errorf("guest command %q ran, want only the removal", argv[:2])
+				}
+			}
+			if files := f.guest.Files(); len(files) != 0 {
+				t.Errorf("files after the transfer ended: %q, want none", files)
+			}
+		})
 	}
 }

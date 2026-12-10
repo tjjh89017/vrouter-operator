@@ -357,33 +357,45 @@ func TestExecScript_TooLargeMakesNoCall(t *testing.T) {
 	}
 }
 
-// should end a transfer that passes its time bound, so the reconcile worker
-// is not held, and still remove the parts written so far after the bound has
-// passed.
+// should end a transfer that passes its time bound or the deadline of the
+// caller, so the reconcile worker is not held, and still remove the parts
+// written so far after the transfer has ended.
 func TestExecScript_TransferTimeoutEndsSlowTransfer(t *testing.T) {
-	f := newFakeGuestFS(t)
-	f.writeDelay = 200 * time.Millisecond
-	p, srv := newCachedNodeProvider(f.handler(t))
-	defer srv.Close()
-	p.transferTimeout = 300 * time.Millisecond
-	// Six parts of 200 ms each take more than a second without the bound.
-	start := time.Now()
-	_, err := p.ExecScript(t.Context(), configForScript(t, qga.MaxScriptBytes), "", true)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("ExecScript error = %v, want the deadline of the transfer", err)
+	cases := map[string]struct {
+		transferTimeout, callerTimeout time.Duration
+	}{
+		"transfer bound":  {transferTimeout: 300 * time.Millisecond, callerTimeout: time.Minute},
+		"caller deadline": {callerTimeout: 300 * time.Millisecond},
 	}
-	if took := time.Since(start); took > 900*time.Millisecond {
-		t.Errorf("ExecScript took %s, want it ended near the 300 ms bound", took)
-	}
-	for _, argv := range f.guest.Execs() {
-		if argv[0] != "/bin/rm" {
-			t.Errorf("guest command %q ran, want only the removal", argv[:2])
-		}
-	}
-	if f.execs.Load() != 1 {
-		t.Errorf("agent/exec calls = %d, want only the removal", f.execs.Load())
-	}
-	if files := f.guest.Files(); len(files) != 0 {
-		t.Errorf("files after the transfer timed out: %q, want none", files)
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeGuestFS(t)
+			f.writeDelay = 200 * time.Millisecond
+			p, srv := newCachedNodeProvider(f.handler(t))
+			defer srv.Close()
+			p.transferTimeout = tc.transferTimeout
+			ctx, cancel := context.WithTimeout(t.Context(), tc.callerTimeout)
+			defer cancel()
+			// Six parts of 200 ms each take more than a second without a bound.
+			start := time.Now()
+			_, err := p.ExecScript(ctx, configForScript(t, qga.MaxScriptBytes), "", true)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("ExecScript error = %v, want the deadline", err)
+			}
+			if took := time.Since(start); took > 900*time.Millisecond {
+				t.Errorf("ExecScript took %s, want it ended near the 300 ms bound", took)
+			}
+			for _, argv := range f.guest.Execs() {
+				if argv[0] != "/bin/rm" {
+					t.Errorf("guest command %q ran, want only the removal", argv[:2])
+				}
+			}
+			if f.execs.Load() != 1 {
+				t.Errorf("agent/exec calls = %d, want only the removal", f.execs.Load())
+			}
+			if files := f.guest.Files(); len(files) != 0 {
+				t.Errorf("files after the transfer ended: %q, want none", files)
+			}
+		})
 	}
 }
