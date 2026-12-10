@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -306,8 +307,8 @@ func TestExecScript_WritesRenderedScriptAndReturnsPID(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Errorf("decode file-write payload: %v", err)
 		}
-		if payload.File != qga.ScriptPath {
-			t.Errorf("file-write path = %q, want %q", payload.File, qga.ScriptPath)
+		if dir, name := path.Split(payload.File); dir != qga.ScriptDir+"/" || !strings.HasPrefix(name, qga.ScriptPrefix) {
+			t.Errorf("file-write path = %q, want a %s file in %s", payload.File, qga.ScriptPrefix, qga.ScriptDir)
 		}
 		capturedContent = payload.Content
 		_, _ = w.Write([]byte(`{"data":{}}`))

@@ -303,15 +303,20 @@ func checkFileWriteSize(content, payload []byte) error {
 	return nil
 }
 
-// ExecScript renders the vbash apply script, writes it to the router via the
-// Proxmox agent file-write endpoint, and executes it asynchronously via agent exec.
+// ExecScript renders the vbash apply script, writes it to a new router file
+// for this call only via the Proxmox agent file-write endpoint, and executes
+// it asynchronously via agent exec.
 // Returns the PID for polling via GetExecStatus.
 func (p *Provider) ExecScript(ctx context.Context, config, commands string, save bool) (int64, error) {
 	content, err := qga.RenderScript(config, commands, save)
 	if err != nil {
 		return 0, fmt.Errorf("render script: %w", err)
 	}
-	payload, err := fileWritePayload(qga.ScriptPath, content)
+	scriptPath, err := qga.NewScriptPath()
+	if err != nil {
+		return 0, err
+	}
+	payload, err := fileWritePayload(scriptPath, content)
 	if err != nil {
 		return 0, err
 	}
@@ -324,9 +329,21 @@ func (p *Provider) ExecScript(ctx context.Context, config, commands string, save
 		return 0, err
 	}
 	if err := p.agentFileWrite(ctx, node, payload); err != nil {
+		p.removeScript(ctx, node, scriptPath)
 		return 0, err
 	}
-	return p.agentExec(ctx, node, []string{"/bin/vbash", qga.ScriptPath})
+	pid, err := p.agentExec(ctx, node, []string{"/bin/vbash", scriptPath})
+	if err != nil {
+		p.removeScript(ctx, node, scriptPath)
+		return 0, err
+	}
+	return pid, nil
+}
+
+// removeScript removes a script file that no run will start, best effort.
+// The stale-file sweep of a later apply script removes it if this fails.
+func (p *Provider) removeScript(ctx context.Context, node, scriptPath string) {
+	_, _ = p.agentExec(ctx, node, []string{"/bin/rm", "-f", "--", scriptPath})
 }
 
 // GetExecStatus polls the result of a previously started script.

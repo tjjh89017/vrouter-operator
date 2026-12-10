@@ -219,8 +219,8 @@ func guestFileWriteArg(handle int64, content []byte) string {
 	return fmt.Sprintf(qga.CmdFileWrite, handle, base64.StdEncoding.EncodeToString(content))
 }
 
-// ExecScript renders the vbash apply script, writes it to the router via QGA,
-// and executes it asynchronously. Returns the guest-exec PID for polling.
+// ExecScript renders the vbash apply script, writes it via QGA to a new
+// router file for this call only, and executes it asynchronously. Returns the guest-exec PID for polling.
 func (p *Provider) ExecScript(ctx context.Context, config, commands string, save bool) (int64, error) {
 	content, err := qga.RenderScript(config, commands, save)
 	if err != nil {
@@ -237,31 +237,18 @@ func (p *Provider) ExecScript(ctx context.Context, config, commands string, save
 		}
 	}
 
-	// Write script to router via QGA file operations.
-	openResp, err := p.runQGA(ctx, fmt.Sprintf(qga.CmdFileOpen, qga.ScriptPath))
+	scriptPath, err := qga.NewScriptPath()
 	if err != nil {
-		return 0, fmt.Errorf("guest-file-open: %w", err)
+		return 0, err
 	}
-	var openResult struct {
-		Return int64 `json:"return"`
-	}
-	if err := json.Unmarshal([]byte(openResp), &openResult); err != nil {
-		return 0, fmt.Errorf("guest-file-open parse: %w", err)
-	}
-	handle := openResult.Return
-
-	if _, err := p.runQGA(ctx, guestFileWriteArg(handle, content)); err != nil {
-		// Best effort: an open handle stays in the guest agent until closed.
-		_, _ = p.runQGA(ctx, fmt.Sprintf(qga.CmdFileClose, handle))
-		return 0, fmt.Errorf("guest-file-write: %w", err)
-	}
-	if _, err := p.runQGA(ctx, fmt.Sprintf(qga.CmdFileClose, handle)); err != nil {
-		return 0, fmt.Errorf("guest-file-close: %w", err)
+	if err := p.writeScript(ctx, scriptPath, content); err != nil {
+		return 0, err
 	}
 
 	// Execute the script asynchronously, capturing output.
-	resp, err := p.runQGA(ctx, fmt.Sprintf(qga.CmdExecScript, qga.ScriptPath))
+	resp, err := p.runQGA(ctx, fmt.Sprintf(qga.CmdExecScript, scriptPath))
 	if err != nil {
+		p.removeScript(ctx, scriptPath)
 		return 0, fmt.Errorf("guest-exec: %w", err)
 	}
 	var result struct {
@@ -273,6 +260,40 @@ func (p *Provider) ExecScript(ctx context.Context, config, commands string, save
 		return 0, fmt.Errorf("guest-exec parse: %w", err)
 	}
 	return result.Return.PID, nil
+}
+
+// writeScript writes content to the guest file scriptPath via QGA file
+// operations. On a failed write it removes the file, best effort.
+func (p *Provider) writeScript(ctx context.Context, scriptPath string, content []byte) error {
+	openResp, err := p.runQGA(ctx, fmt.Sprintf(qga.CmdFileOpen, scriptPath))
+	if err != nil {
+		return fmt.Errorf("guest-file-open: %w", err)
+	}
+	var openResult struct {
+		Return int64 `json:"return"`
+	}
+	if err := json.Unmarshal([]byte(openResp), &openResult); err != nil {
+		return fmt.Errorf("guest-file-open parse: %w", err)
+	}
+	handle := openResult.Return
+
+	if _, err := p.runQGA(ctx, guestFileWriteArg(handle, content)); err != nil {
+		// Best effort: an open handle stays in the guest agent until closed.
+		_, _ = p.runQGA(ctx, fmt.Sprintf(qga.CmdFileClose, handle))
+		p.removeScript(ctx, scriptPath)
+		return fmt.Errorf("guest-file-write: %w", err)
+	}
+	if _, err := p.runQGA(ctx, fmt.Sprintf(qga.CmdFileClose, handle)); err != nil {
+		p.removeScript(ctx, scriptPath)
+		return fmt.Errorf("guest-file-close: %w", err)
+	}
+	return nil
+}
+
+// removeScript removes a script file that no run will start, best effort.
+// The stale-file sweep of a later apply script removes it if this fails.
+func (p *Provider) removeScript(ctx context.Context, scriptPath string) {
+	_, _ = p.runQGA(ctx, fmt.Sprintf(qga.CmdExecRemoveFile, scriptPath))
 }
 
 // GetExecStatus polls the result of a previously started script via guest-exec-status.

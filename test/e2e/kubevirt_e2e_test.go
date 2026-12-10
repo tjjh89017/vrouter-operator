@@ -181,6 +181,15 @@ var _ = Describe("KubeVirt provider data path", Ordered, Label("kubevirt-e2e"), 
 			g.Expect(strings.TrimSpace(out)).To(Equal(appliedHostname),
 				"guest hostname does not reflect the applied config yet")
 		}, applyTimeout, applyPoll).Should(Succeed())
+
+		By("verifying that the apply script removed its file, in a directory closed to other users")
+		out, err := qgaGuestExec(kvNamespace, launcherPod, qgaDomain, "/usr/bin/find",
+			"/root", "/tmp", "-maxdepth", "1", "-name", "vrouter-apply*.sh")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(strings.TrimSpace(out)).To(BeEmpty(), "apply script files remain in the guest")
+		out, err = qgaGuestExec(kvNamespace, launcherPod, qgaDomain, "/usr/bin/stat", "-c", "%a %U", "/root")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(strings.TrimSpace(out)).To(Equal("700 root"), "mode and owner of the script directory")
 	})
 
 	// Item E3 appends the failure-path It(...) here, reusing the VM booted in
