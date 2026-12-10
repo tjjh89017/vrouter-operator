@@ -469,7 +469,7 @@ func (r *ProxmoxClusterReconciler) setSyncedCondition(ctx context.Context, clust
 		Type:    "Synced",
 		Status:  status,
 		Reason:  reason,
-		Message: msg,
+		Message: statusMessage(msg),
 	})
 	_ = r.Status().Patch(ctx, cluster, patch)
 }
