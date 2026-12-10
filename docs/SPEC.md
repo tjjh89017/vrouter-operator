@@ -640,13 +640,18 @@ for _, cfg := range existing.Items {
 | Apply | Pre-check → dispatch `ExecScript(config, commands, save)` (provider renders/writes/executes internally) → poll |
 | Status | `phase` is display-only; `observedGeneration` + `execPID` drive control flow |
 
-**Uncached read of its own object:** each reconcile reads the VRouterConfig from the API server (the manager's API reader), not from the informer cache. An event that arrives while `ExecScript` runs queues the config again, and that reconcile starts as soon as the dispatching one returns — often before the cache has the dispatch's status patch. A cached copy without `execPID`/`observedGeneration` would dispatch the same generation a second time; the API read always sees the patch, because the work queue never runs one object in two reconciles at once. The cost is one GET per reconcile of this controller.
+**Stale reads and writes:** each reconcile reads the VRouterConfig from the informer cache, which can lag behind the status write of the previous reconcile: an event that arrives while `ExecScript` runs queues the config again, and that reconcile can start before the cache has the dispatch's status write. Every write of this controller (status, finalizer) is an `Update` that carries the `resourceVersion` of the copy read in this reconcile, so the API server rejects a write decided from a stale copy, or from a copy that another writer (for example the VRouterBinding controller updating the spec) changed since, with a conflict. A rejected write is dropped. The controller logs one info line for it (object, the rejected write, the generation) and returns the conflict error, so the manager queues the config again with its rate limiter, and the next reconcile decides again from a newer copy.
+
+A stale copy can still lead to a second `ExecScript` for a generation that is already dispatched. The second run does no harm: the apply script takes a non-blocking guest lock, so a run that starts while another apply runs on the router exits at once with the busy exit code (75) and loads nothing; a run that starts after the first one ended loads the same full configuration again, with the same result. The record of the second dispatch carries the stale `resourceVersion` and is rejected, so the status keeps the pid of the first run. A second load gives the same router configuration when `commands` holds only configuration commands (`set`, `delete`), because `load` replaces the whole configuration first. Commands with side effects outside the configuration, for example an operational `run` command that generates a key or resets a session, run a second time too.
+
+A write conflict drops what the rejected write would have recorded. For the record of an exec result this matters: the provider has already released the result. The daemon provider then reports the result as lost, and the config is applied again. The KubeVirt and Proxmox providers report a released pid as a plain error, so the config waits for the apply timeout and is marked Failed (reason ApplyTimeout); a new generation is dispatched after that, the same generation is not.
 
 **Reconcile flow:**
 
 ```
 Reconcile():
-  read VRouterConfig uncached (see above)
+  read VRouterConfig from the informer cache (see above)
+  any write conflict below → log it at info level, return the conflict error
   if DeletionTimestamp set → onDelete (remove finalizer)
   if finalizer missing    → add finalizer, requeue
   → onChange
@@ -701,6 +706,10 @@ onChange():
          generation check in step 6 before it ever runs — deadlock the
          config exactly like the "exec result lost" case, immune even to a
          spec update.
+       → exit code 75 (busy: another apply run held the guest lock, and this
+         run loaded nothing) → clear execPID, set phase=Pending, condition
+         Applied=False (reason=ApplyBusy), requeue(3s), so the next reconcile
+         dispatches the same generation again. This is not a failure.
        → normal exit with exitCode == 0 (no signal) and no failure marker in
          the apply output → clear execPID, set phase=Applied, condition
          Applied=True (stamped with the generation this exec was dispatched

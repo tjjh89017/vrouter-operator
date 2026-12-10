@@ -83,6 +83,18 @@ func (s *ExecStatus) Succeeded() bool {
 	return s.Exited && s.Signal == 0 && s.ExitCode == 0
 }
 
+// ApplyBusyExitCode is the exit code of an apply script that found another
+// apply run holding the guest lock on the router. It exits before it loads
+// anything. 75 is EX_TEMPFAIL of sysexits.h; neither the shell nor the
+// configuration commands of the router exit with it.
+const ApplyBusyExitCode = 75
+
+// IsApplyBusy reports whether an apply script exited because another apply
+// run held the guest lock on the router.
+func (s *ExecStatus) IsApplyBusy() bool {
+	return s.Exited && s.Signal == 0 && s.ExitCode == ApplyBusyExitCode
+}
+
 // ExitText describes how the process ended, for an error or status message.
 func (s *ExecStatus) ExitText() string {
 	if s.Signal != 0 {

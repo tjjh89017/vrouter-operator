@@ -260,7 +260,6 @@ func main() {
 		RestConfig:      mgr.GetConfig(),
 		KubeVirtClients: kubeVirtClients,
 		SkipVMIWatch:    !localKubeVirt,
-		APIReader:       mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "VRouterConfig")
 		os.Exit(1)
