@@ -542,7 +542,7 @@ Webhooks require cert-manager for TLS (see [Installation](#installation)) and ca
 | `Pending` | Waiting for VM to be ready, or not applied because an older `VRouterConfig` uses the same target (reason `TargetConflict`) |
 | `Applying` | Script dispatched, waiting for completion |
 | `Applied` | Config applied successfully |
-| `Failed` | Script exited with non-zero code, was killed by a signal, or is too large for the provider (no auto-retry; edit spec to retry) |
+| `Failed` | Script exited with non-zero code, was killed by a signal, or is too large for the provider (no auto-retry; edit spec to retry. A second VRouterConfig of the same target that had run there and then stops can trigger one more apply) |
 
 The `Applied` condition is set for `kubectl wait` support:
 
