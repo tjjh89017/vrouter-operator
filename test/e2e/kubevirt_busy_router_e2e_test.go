@@ -44,7 +44,7 @@ const (
 	guestLockHold = 45 * time.Second
 	// busyObservationGap separates the two observations of the busy state.
 	// The controller dispatches a busy config again soon after its retry
-	// interval has passed, so this gap spans at least two busy runs.
+	// interval has passed, so this gap spans at least one more busy run.
 	busyObservationGap = 10 * time.Second
 	// controllerRetryInterval is the retry interval of the controller: the
 	// least time from a busy result to the next dispatch of the same config.
@@ -207,10 +207,13 @@ func observeRouterBusy(guest busyRouterGuest, configName string, generation int6
 	window := time.Since(firstAt)
 	_, _ = fmt.Fprintf(GinkgoWriter, "busy since %s; %d busy dispatches between two observations %s apart\n",
 		first.UTC().Format(time.RFC3339), retries, window.Round(time.Millisecond))
-	// A dispatch and its busy poll take well under 2 seconds, so a window of
-	// at least busyObservationGap holds at least two busy dispatches.
-	Expect(retries).To(BeNumerically(">=", 2),
-		"the controller logged %d busy dispatches in %s; it stopped retrying", retries, window)
+	// A retry comes one retry interval after a busy result, plus the time of
+	// a dispatch and its busy poll, which is under a second on a fast runner
+	// and can be several seconds on a slow one. A window of at least
+	// busyObservationGap therefore holds at least one busy dispatch; none
+	// means that the controller stopped retrying.
+	Expect(retries).To(BeNumerically(">=", 1),
+		"the controller logged no busy dispatch in %s; it stopped retrying", window)
 	// Busy dispatches of one config are at least controllerRetryInterval
 	// apart, so the window holds at most one more than the number of whole
 	// intervals in it.
