@@ -96,6 +96,17 @@ req := clientset.CoreV1().RESTClient().Post().
     }, scheme.ParameterCodec)
 ```
 
+**virt-launcher pod selection.** A VMI can have more than one virt-launcher pod: the source and target pods during a live migration, the finished source pod after it, and a terminating pod. The provider selects the pod with the rule of KubeVirt's `controller.CurrentVMIPod`, plus a phase filter:
+
+- List the pods in the VMI namespace with the labels `kubevirt.io=virt-launcher` and `kubevirt.io/created-by=<VMI UID>`, and keep those that the VMI controls (controller owner reference).
+- Keep the pods in phase `Running` that have no `deletionTimestamp`.
+- When `vmi.status.nodeName` is set, keep the pods on that node. During a migration it names the source node until the target takes over.
+- Take the newest pod by `creationTimestamp`; the pod name breaks a tie.
+
+The deprecated label `vm.kubevirt.io/name` is not used: its value is `spec.hostname`, or the VMI name cut at the first dot, so it can miss the pod or match the pod of another VM. When no pod qualifies, the lookup returns the wrapped error `kubevirt.ErrNoLauncherPod`. It surfaces through `CheckReady`, so VRouterController requeues after 10s (§7.2 step 3) and does not set `Failed`. There is no fallback to a pod on another node: during a migration, that pod's domain is not active yet.
+
+The provider keeps the VMI that `IsVMRunning` read and the pod it selected for the rest of the reconcile (a provider serves one reconcile). One reconcile therefore makes one VMI Get and at most one Pod List, however many QGA commands it runs. If `IsVMRunning` did not run first, the lookup gets the VMI itself.
+
 ### 2.4 Proxmox VE Provider
 
 Uses Proxmox REST API to execute QGA commands on remote Proxmox nodes. API credentials and endpoints are managed by a `ProxmoxCluster` CRD; `VRouterTarget` references the cluster via `spec.provider.proxmox.clusterRef`. Supports endpoint failover (tries endpoints in order).
@@ -948,7 +959,7 @@ rules:
   verbs: ["get"]            # IsVMRunning
 - apiGroups: [""]
   resources: ["pods"]
-  verbs: ["list"]           # find the virt-launcher pod by label vm.kubevirt.io/name
+  verbs: ["list"]           # find the virt-launcher pod by label kubevirt.io/created-by (§2.3)
 - apiGroups: [""]
   resources: ["pods/exec"]
   verbs: ["get", "create"]  # virsh qemu-agent-command in the compute container

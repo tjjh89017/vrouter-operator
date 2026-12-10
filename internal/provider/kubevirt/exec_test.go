@@ -30,9 +30,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -416,10 +414,9 @@ func TestRemoteClientCache_SetsExecTimeout(t *testing.T) {
 func qgaClients(t *testing.T, host string) Clients {
 	t.Helper()
 	clients := testClients(t, host, 10*time.Second)
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-		Name: "virt-launcher-vm1", Namespace: "ns", Labels: map[string]string{"vm.kubevirt.io/name": "vm1"},
-	}}
-	clients.Reader = fake.NewClientBuilder().WithScheme(clientgoscheme.Scheme).WithObjects(pod).Build()
+	vmi := testVMI("vm1", "u1", "n1")
+	pod := launcherPod("virt-launcher-vm1", vmi, "vm1", "n1", corev1.PodRunning, 0)
+	clients.Reader = fake.NewClientBuilder().WithScheme(newRemoteTestScheme(t)).WithObjects(vmi, pod).Build()
 	return clients
 }
 
