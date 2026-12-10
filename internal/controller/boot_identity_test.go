@@ -27,6 +27,7 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
 	providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
@@ -82,13 +83,14 @@ func remoteTarget(status vrouterv1.VRouterTargetStatus) *vrouterv1.VRouterTarget
 	}
 }
 
-func newTargetReconciler(t *testing.T, target *vrouterv1.VRouterTarget) (*VRouterTargetReconciler, client.Client) {
+func newTargetReconciler(t *testing.T, target *vrouterv1.VRouterTarget,
+	configs ...client.Object) (*VRouterTargetReconciler, client.Client) {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := vrouterv1.AddToScheme(scheme); err != nil {
 		t.Fatalf("register scheme: %v", err)
 	}
-	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(target).
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append(configs, target)...).
 		WithStatusSubresource(&vrouterv1.VRouterTarget{}).Build()
 	return &VRouterTargetReconciler{Client: cl, Scheme: scheme}, cl
 }
@@ -244,7 +246,7 @@ func TestRecordBoot_RebootTimeOnlyMovesForward(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			status := vrouterv1.VRouterTargetStatus{BootID: bootA, LastRebootTime: stored.DeepCopy()}
-			if !recordBoot(&status, bootB, tt.bootTime) {
+			if !recordBoot(&status, bootB, tt.bootTime, nil) {
 				t.Fatalf("recordBoot reported no change")
 			}
 			if !status.LastRebootTime.Time.Equal(tt.want) {
@@ -359,8 +361,9 @@ func TestBootChange_AfterApplyInSameBoot_NoSecondApply(t *testing.T) {
 	}
 }
 
-// should keep the stamp of targets without a boot ID: Proxmox and local
-// KubeVirt targets stamp lastRebootTime as before.
+// should keep the stamp of Proxmox and local KubeVirt targets
+// (lastRebootTime, as before), and stamp the dispatch time for a remote
+// target, with or without a boot ID.
 func TestRebootHandledTime_OtherTargetsUnchanged(t *testing.T) {
 	reboot := metav1.NewTime(time.Unix(1000, 0))
 	now := time.Unix(5000, 0)
@@ -369,18 +372,125 @@ func TestRebootHandledTime_OtherTargetsUnchanged(t *testing.T) {
 	proxmox.Spec.Provider.Proxmox = &vrouterv1.ProxmoxConfig{VMID: 100}
 	local := remoteTarget(vrouterv1.VRouterTargetStatus{LastRebootTime: &reboot, BootID: bootA})
 	local.Spec.Provider.KubeVirt.Kubeconfig = nil
-	noBootID := remoteTarget(vrouterv1.VRouterTargetStatus{LastRebootTime: &reboot})
 
-	for name, target := range map[string]*vrouterv1.VRouterTarget{
-		"proxmox": proxmox, "local KubeVirt": local, "remote without boot ID": noBootID,
-	} {
+	for name, target := range map[string]*vrouterv1.VRouterTarget{"proxmox": proxmox, "local KubeVirt": local} {
 		if got := rebootHandledTime(target, now); got == nil || !got.Equal(&reboot) {
 			t.Fatalf("%s: rebootHandledTime = %v, want lastRebootTime %v", name, got, reboot)
 		}
 	}
 
-	withBootID := remoteTarget(vrouterv1.VRouterTargetStatus{LastRebootTime: &reboot, BootID: bootA})
-	if got := rebootHandledTime(withBootID, now); got == nil || !got.Time.Equal(now) {
-		t.Fatalf("remote with boot ID: rebootHandledTime = %v, want the dispatch time %v", got, now)
+	for name, bootID := range map[string]string{"remote with boot ID": bootA, "remote without boot ID": ""} {
+		target := remoteTarget(vrouterv1.VRouterTargetStatus{LastRebootTime: &reboot, BootID: bootID})
+		if got := rebootHandledTime(target, now); got == nil || !got.Time.Equal(now) {
+			t.Fatalf("%s: rebootHandledTime = %v, want the dispatch time %v", name, got, now)
+		}
+	}
+}
+
+// configFor is a config of target r1 whose last dispatch stamped handled.
+func configFor(name string, handled *metav1.Time) *vrouterv1.VRouterConfig {
+	cfg := appliedConfig(handled)
+	cfg.Name = name
+	return cfg
+}
+
+// should set lastRebootTime with the first boot ID when a config of the
+// target was dispatched before that boot started: the guest rebooted before
+// the first successful read, and a save: false config was lost.
+func TestPoll_FirstBootIDAfterEarlierDispatchSetsReboot(t *testing.T) {
+	dispatched := metav1.NewTime(time.Unix(1000, 0))
+	inBoot := metav1.NewTime(time.Unix(3000, 0))
+	r, cl := newTargetReconciler(t, remoteTarget(vrouterv1.VRouterTargetStatus{VMRunning: true}),
+		configFor("c1", &inBoot), configFor("c2", &dispatched), configFor("c3", nil))
+	prov := &fakeBootProvider{running: true, reads: []bootRead{{id: bootA, bootTime: time.Unix(2000, 0)}}}
+
+	got := pollOnce(t, r, cl, prov)
+	if got.Status.BootID != bootA {
+		t.Fatalf("bootID = %q, want %q", got.Status.BootID, bootA)
+	}
+	if got.Status.LastRebootTime == nil || !got.Status.LastRebootTime.Time.Equal(time.Unix(2000, 0)) {
+		t.Fatalf("lastRebootTime = %v, want the boot time %v", got.Status.LastRebootTime, time.Unix(2000, 0))
+	}
+}
+
+// should set no lastRebootTime with the first boot ID when the configs were
+// dispatched in the current boot, or carry no dispatch stamp (an operator
+// version without boot IDs stamps none for a remote target), or belong to
+// another target. This is the first poll after an upgrade.
+func TestPoll_FirstBootIDAfterUpgradeSetsNoReboot(t *testing.T) {
+	inBoot := metav1.NewTime(time.Unix(3000, 0))
+	beforeBoot := metav1.NewTime(time.Unix(1000, 0))
+	other := configFor("other", &beforeBoot)
+	other.Spec.TargetRef.Name = "r2"
+	r, cl := newTargetReconciler(t, remoteTarget(vrouterv1.VRouterTargetStatus{VMRunning: true}),
+		configFor("c1", &inBoot), configFor("c2", nil), other)
+	prov := &fakeBootProvider{running: true, reads: []bootRead{{id: bootA, bootTime: time.Unix(2000, 0)}}}
+
+	got := pollOnce(t, r, cl, prov)
+	if got.Status.BootID != bootA || got.Status.LastRebootTime != nil {
+		t.Fatalf("status = %+v, want bootID %q and no lastRebootTime", got.Status, bootA)
+	}
+}
+
+// should never move lastRebootTime back with a first boot ID: a CRD without
+// the bootID field drops the ID on every write, so each poll is a first
+// record, and the boot time it derives can be a second earlier than the
+// stored one.
+func TestRecordBoot_FirstIDNeverMovesRebootTimeBack(t *testing.T) {
+	stored := metav1.NewTime(time.Unix(2000, 0))
+	dispatched := metav1.NewTime(time.Unix(1000, 0))
+	for _, bootTime := range []time.Time{time.Unix(2000, 300_000_000), time.Unix(1999, 0)} {
+		status := vrouterv1.VRouterTargetStatus{LastRebootTime: stored.DeepCopy()}
+		recordBoot(&status, bootA, bootTime, &dispatched)
+		if !status.LastRebootTime.Equal(&stored) {
+			t.Fatalf("boot at %v: lastRebootTime = %v, want %v kept", bootTime, status.LastRebootTime, stored)
+		}
+	}
+}
+
+// should record nothing when the configs of the target cannot be listed, so
+// the next poll decides the first boot ID again.
+func TestPoll_FirstBootIDListErrorChangesNothing(t *testing.T) {
+	r, cl := newTargetReconciler(t, remoteTarget(vrouterv1.VRouterTargetStatus{VMRunning: true}))
+	r.Client = interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			return errors.New("cache not synced")
+		},
+	})
+	prov := &fakeBootProvider{running: true, reads: []bootRead{{id: bootA, bootTime: time.Unix(2000, 0)}}}
+
+	got := pollOnce(t, r, cl, prov)
+	if got.Status.BootID != "" {
+		t.Fatalf("bootID = %q, want none after a failed list", got.Status.BootID)
+	}
+}
+
+// should apply a config once again when the guest rebooted after the config
+// applied and before the target read its first boot ID.
+func TestBootMissedBeforeFirstRead_ForcesOneReapply(t *testing.T) {
+	cfg := appliedConfig(nil)
+	cfg.Status.Phase = vrouterv1.PhasePending
+	if n := reconcileUntilDone(t, cfg, remoteTarget(vrouterv1.VRouterTargetStatus{})); n != 1 {
+		t.Fatalf("first apply: dispatches = %d, want 1", n)
+	}
+	stamp := cfg.Status.LastRebootHandledTime
+	if stamp == nil {
+		t.Fatalf("the dispatch to a target without a boot ID stamped no time")
+	}
+
+	stored := cfg.DeepCopy()
+	stored.ResourceVersion = ""
+	r, cl := newTargetReconciler(t, remoteTarget(vrouterv1.VRouterTargetStatus{VMRunning: true}), stored)
+	reboot := stamp.Add(30 * time.Second)
+	got := pollOnce(t, r, cl, &fakeBootProvider{running: true, reads: []bootRead{{id: bootB, bootTime: reboot}}})
+	if got.Status.LastRebootTime == nil {
+		t.Fatalf("lastRebootTime not set for the boot after the dispatch")
+	}
+
+	if n := reconcileUntilDone(t, cfg, got); n != 1 {
+		t.Fatalf("after the missed reboot: dispatches = %d, want 1", n)
+	}
+	if n := reconcileUntilDone(t, cfg, got); n != 0 {
+		t.Fatalf("same boot again: dispatches = %d, want 0", n)
 	}
 }
