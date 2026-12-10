@@ -210,6 +210,12 @@ func main() {
 	// Shared by the VRouterTarget and VRouterConfig controllers so both reuse
 	// one client set per remote KubeVirt kubeconfig Secret.
 	kubeVirtClients := provider.NewKubeVirtClientCache(mgr.GetScheme())
+	// The cache removes entries of remote clusters that no target used for a
+	// while; the manager runs that sweep and stops it on shutdown.
+	if err := mgr.Add(kubeVirtClients); err != nil {
+		setupLog.Error(err, "unable to add the remote KubeVirt client cache sweep to manager")
+		os.Exit(1)
+	}
 
 	// A watch on a kind the cluster does not serve never syncs and stops the
 	// manager, so the local VMI watch depends on KubeVirt being installed.

@@ -51,16 +51,32 @@ const (
 	// one guest-exec-status reply that carries the apply script's base64
 	// output, which stays far below this for a router config commit.
 	RemoteExecOutputLimit = 1 << 20
+	// RemoteClientIdleTTL is how long a cache entry may go unused before a
+	// sweep removes it. Every remote VRouterTarget gets its clients at least
+	// once per 60s poll, so a target that still exists keeps its entry even
+	// when several polls in a row fail before they reach the cache. An entry
+	// of a deleted target, or of a Secret reference no target uses any more,
+	// goes away instead of staying for the life of the process.
+	RemoteClientIdleTTL = 10 * time.Minute
+	// RemoteClientSweepInterval is the time between two sweeps for idle
+	// entries. Half the idle time removes an unused entry between 10 and 15
+	// minutes after its last use, at the cost of one map walk per sweep.
+	RemoteClientSweepInterval = RemoteClientIdleTTL / 2
 )
 
 // RemoteClientCache builds and caches Clients for remote KubeVirt clusters.
 // An entry is keyed by the kubeconfig Secret namespace, name and key, and is
-// rebuilt when the Secret resourceVersion changes. It is safe for concurrent use.
+// rebuilt when the Secret resourceVersion changes. Start runs a sweep that
+// removes entries that no Get used for the idle time. It is safe for
+// concurrent use.
 type RemoteClientCache struct {
 	scheme          *runtime.Scheme
 	requestTimeout  time.Duration
 	execTimeout     time.Duration
 	execOutputLimit int
+	idleTTL         time.Duration
+	sweepInterval   time.Duration
+	now             func() time.Time
 	mu              sync.Mutex
 	entries         map[remoteKey]remoteEntry
 }
@@ -74,6 +90,7 @@ type remoteKey struct {
 type remoteEntry struct {
 	resourceVersion string
 	clients         Clients
+	lastUsed        time.Time
 }
 
 // NewRemoteClientCache returns an empty cache. scheme must contain the
@@ -84,6 +101,9 @@ func NewRemoteClientCache(scheme *runtime.Scheme) *RemoteClientCache {
 		requestTimeout:  RemoteRequestTimeout,
 		execTimeout:     RemoteExecTimeout,
 		execOutputLimit: RemoteExecOutputLimit,
+		idleTTL:         RemoteClientIdleTTL,
+		sweepInterval:   RemoteClientSweepInterval,
+		now:             time.Now,
 		entries:         make(map[remoteKey]remoteEntry),
 	}
 }
@@ -112,14 +132,56 @@ func (c *RemoteClientCache) Get(
 	}
 
 	if e, ok := c.entries[k]; ok && e.resourceVersion == secret.ResourceVersion {
+		e.lastUsed = c.now()
+		c.entries[k] = e
 		return e.clients, nil
 	}
 	clients, err := c.build(data)
 	if err != nil {
 		return Clients{}, fmt.Errorf("kubeconfig secret %s/%s key %q: %w", namespace, ref.Name, ref.Key, err)
 	}
-	c.entries[k] = remoteEntry{resourceVersion: secret.ResourceVersion, clients: clients}
+	c.entries[k] = remoteEntry{resourceVersion: secret.ResourceVersion, clients: clients, lastUsed: c.now()}
 	return clients, nil
+}
+
+// EvictIdle removes the entries that no Get used for the idle time before now,
+// and returns how many it removed. It only drops the cache's reference: a
+// caller that still holds Clients from a removed entry keeps working clients,
+// and the garbage collector frees them after the last caller returns. The
+// next Get for the same Secret builds a new entry.
+func (c *RemoteClientCache) EvictIdle(now time.Time) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for k, e := range c.entries {
+		if now.Sub(e.lastUsed) >= c.idleTTL {
+			delete(c.entries, k)
+			n++
+		}
+	}
+	return n
+}
+
+// Start runs EvictIdle once per sweep interval until ctx is done, and then
+// returns nil. It lets the manager run the sweep as a Runnable.
+func (c *RemoteClientCache) Start(ctx context.Context) error {
+	ticker := time.NewTicker(c.sweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			c.EvictIdle(c.now())
+		}
+	}
+}
+
+// NeedLeaderElection returns false, so the sweep runs on every replica. It
+// frees memory of its own process and writes nothing to the cluster; on a
+// replica that is not the leader the cache stays empty.
+func (c *RemoteClientCache) NeedLeaderElection() bool {
+	return false
 }
 
 func (c *RemoteClientCache) build(data []byte) (Clients, error) {
