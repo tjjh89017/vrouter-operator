@@ -141,18 +141,22 @@ func rebootHandledTime(target *vrouterv1.VRouterTarget, now time.Time) *metav1.T
 }
 
 // earliestDispatch returns the earliest LastRebootHandledTime of the
-// VRouterConfigs that reference target, or nil when none has one. Configs
-// reference a target in their own namespace, as configsForTarget maps them.
+// VRouterConfigs that reference target, or nil when none has one. It reads
+// the configs of every namespace from the cache and matches them by the
+// resolved targetRef, the same key the one-config-per-target rule uses,
+// because a config can reference a target in another namespace when the
+// webhooks are off.
 func earliestDispatch(ctx context.Context, reader client.Reader, target *vrouterv1.VRouterTarget) (*metav1.Time, error) {
-	var list vrouterv1.VRouterConfigList
-	if err := reader.List(ctx, &list, client.InNamespace(target.Namespace)); err != nil {
+	configs, err := listAllConfigs(ctx, reader)
+	if err != nil {
 		return nil, err
 	}
+	key := client.ObjectKeyFromObject(target)
 	var earliest *metav1.Time
-	for i := range list.Items {
-		cfg := &list.Items[i]
+	for i := range configs {
+		cfg := &configs[i]
 		stamp := cfg.Status.LastRebootHandledTime
-		if cfg.Spec.TargetRef.Name != target.Name || stamp == nil {
+		if configTarget(cfg) != key || stamp == nil {
 			continue
 		}
 		if earliest == nil || stamp.Before(earliest) {

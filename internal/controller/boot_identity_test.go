@@ -547,3 +547,35 @@ func TestBootChange_TargetConflictBlocksReapply(t *testing.T) {
 		t.Fatalf("older: phase %q, want Applied", got.Status.Phase)
 	}
 }
+
+// should count a config in another namespace whose targetRef names this
+// target: with the webhooks off, a config can reference a target in another
+// namespace.
+func TestPoll_FirstBootIDCountsConfigOfOtherNamespace(t *testing.T) {
+	dispatched := metav1.NewTime(time.Unix(1000, 0))
+	remote := configFor("c1", &dispatched)
+	remote.Namespace = "tenant"
+	remote.Spec.TargetRef.Namespace = "default"
+	r, cl := newTargetReconciler(t, remoteTarget(vrouterv1.VRouterTargetStatus{VMRunning: true}), remote)
+	prov := &fakeBootProvider{running: true, reads: []bootRead{{id: bootA, bootTime: time.Unix(2000, 0)}}}
+
+	got := pollOnce(t, r, cl, prov)
+	if got.Status.LastRebootTime == nil || !got.Status.LastRebootTime.Time.Equal(time.Unix(2000, 0)) {
+		t.Fatalf("lastRebootTime = %v, want the boot time %v", got.Status.LastRebootTime, time.Unix(2000, 0))
+	}
+}
+
+// should not count a config in the target's namespace whose targetRef names
+// a target of the same name in another namespace.
+func TestPoll_FirstBootIDIgnoresSameNameInOtherNamespace(t *testing.T) {
+	dispatched := metav1.NewTime(time.Unix(1000, 0))
+	elsewhere := configFor("c1", &dispatched)
+	elsewhere.Spec.TargetRef.Namespace = "tenant"
+	r, cl := newTargetReconciler(t, remoteTarget(vrouterv1.VRouterTargetStatus{VMRunning: true}), elsewhere)
+	prov := &fakeBootProvider{running: true, reads: []bootRead{{id: bootA, bootTime: time.Unix(2000, 0)}}}
+
+	got := pollOnce(t, r, cl, prov)
+	if got.Status.BootID != bootA || got.Status.LastRebootTime != nil {
+		t.Fatalf("status = %+v, want bootID %q and no lastRebootTime", got.Status, bootA)
+	}
+}
