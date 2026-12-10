@@ -81,7 +81,10 @@ func (v *VRouterBindingCustomValidator) ValidateCreate(ctx context.Context, obj 
 	vrouterbinding := obj
 	vrouterbindinglog.Info("Validation for VRouterBinding upon creation", "name", vrouterbinding.GetName())
 	warnings := deprecationWarnings(vrouterbinding)
-	return warnings, validateBinding(ctx, v.Client, vrouterbinding)
+	if err := validateBinding(ctx, v.Client, vrouterbinding); err != nil {
+		return warnings, err
+	}
+	return append(warnings, bindingTargetWarnings(ctx, v.Client, vrouterbinding)...), nil
 }
 
 // ValidateUpdate implements admission.Validator so a webhook will be registered for the type VRouterBinding.
@@ -96,7 +99,10 @@ func (v *VRouterBindingCustomValidator) ValidateUpdate(ctx context.Context, oldO
 	if !vrouterbinding.GetDeletionTimestamp().IsZero() {
 		return warnings, nil
 	}
-	return warnings, validateBinding(ctx, v.Client, vrouterbinding)
+	if err := validateBinding(ctx, v.Client, vrouterbinding); err != nil {
+		return warnings, err
+	}
+	return append(warnings, bindingTargetWarnings(ctx, v.Client, vrouterbinding)...), nil
 }
 
 // ValidateDelete implements admission.Validator so a webhook will be registered for the type VRouterBinding.
