@@ -26,6 +26,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -39,11 +40,15 @@ type startFrame struct {
 	dir   string
 	vbash string
 	ran   string
+	// pid is the process ID of the last start.
+	pid int
 }
 
-// fakeVbash copies the script it runs to $RAN and exits with $RC.
+// fakeVbash copies the script it runs to $RAN, writes its process ID to
+// $RAN.pid and exits with $RC.
 const fakeVbash = `#!/bin/sh
 cat -- "$1" > "$RAN"
+echo $$ > "$RAN.pid"
 exit "${RC:-0}"
 `
 
@@ -93,6 +98,7 @@ func (f *startFrame) start(tr *Transfer, parts []string, rc string) (int, string
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	f.pid = cmd.Process.Pid
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
 		return exitErr.ExitCode(), stderr.String()
@@ -154,8 +160,27 @@ func TestStart_KeepsExitCodeOfScript(t *testing.T) {
 	}
 }
 
+// should run the script in the process that the guest agent started, so
+// that the process ID the provider polls is the one of the apply script.
+func TestStart_RunsScriptInStartedProcess(t *testing.T) {
+	f := newStartFrame(t)
+	// Parts of 8 bytes: the process ID stays the same across many parts.
+	tr, parts := f.transfer([]byte("echo hi\n"), 8)
+	if code, stderr := f.start(tr, parts, "0"); code != 0 {
+		t.Fatalf("start exited %d, stderr %q; want 0", code, stderr)
+	}
+	pid, err := os.ReadFile(f.ran + ".pid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(pid)); got != strconv.Itoa(f.pid) {
+		t.Fatalf("the script ran as process %s, want the started process %d", got, f.pid)
+	}
+}
+
 // should neither run a script that does not match its sha256 nor keep it:
-// a wrong sum, a missing part and parts in the wrong order all fail.
+// a wrong sum, a missing part, a part written twice, parts in the wrong
+// order and a part of another dispatch all fail.
 func TestStart_MismatchRunsNothingAndRemovesScript(t *testing.T) {
 	cases := map[string]func(tr *Transfer, parts []string) []string{
 		"wrong sum": func(tr *Transfer, parts []string) []string {
@@ -169,6 +194,28 @@ func TestStart_MismatchRunsNothingAndRemovesScript(t *testing.T) {
 			swapped := slices.Clone(parts)
 			swapped[0], swapped[1] = swapped[1], swapped[0]
 			return swapped
+		},
+		"part written twice": func(_ *Transfer, parts []string) []string {
+			// The data of the first part twice: one of its writes repeated.
+			data, err := os.ReadFile(parts[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(parts[0], append(data, data...), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return parts
+		},
+		"part of another dispatch": func(tr *Transfer, parts []string) []string {
+			other, err := NewTransfer("test", []byte("echo other\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := filepath.Join(filepath.Dir(tr.ScriptPath), filepath.Base(other.PartPath(0)))
+			if err := os.WriteFile(p, other.Data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return append(slices.Clone(parts), p)
 		},
 	}
 	for name, change := range cases {
