@@ -60,10 +60,11 @@ type VRouterConfigStatus struct {
 	// or fails) so a single reboot forces at most one re-apply attempt; a
 	// failing apply does not get re-dispatched forever. A newer
 	// LastRebootTime than this value still forces exactly one fresh re-apply.
-	// For a VM in a remote KubeVirt cluster (experimental), a dispatch stamps
-	// the later of LastRebootTime and the dispatch time: that dispatch ran in
-	// every boot that started before it, so such a boot forces no second
-	// apply, and the first BootID of the target is compared with it.
+	// For a Proxmox target and for a VM in a remote KubeVirt cluster
+	// (experimental), a dispatch stamps the later of LastRebootTime and the
+	// dispatch time: that dispatch ran in every boot that started before it,
+	// so such a boot forces no second apply, and the first BootID of a remote
+	// target is compared with it.
 	// +optional
 	LastRebootHandledTime *metav1.Time `json:"lastRebootHandledTime,omitempty"`
 	// +optional

@@ -361,26 +361,26 @@ func TestBootChange_AfterApplyInSameBoot_NoSecondApply(t *testing.T) {
 	}
 }
 
-// should keep the stamp of Proxmox and local KubeVirt targets
-// (lastRebootTime, as before), and stamp the dispatch time for a remote
-// target, with or without a boot ID.
-func TestRebootHandledTime_OtherTargetsUnchanged(t *testing.T) {
+// should keep the stamp of local KubeVirt targets (lastRebootTime, as
+// before), and stamp the dispatch time for the targets with reboot
+// detection: Proxmox, and a remote target with or without a boot ID.
+func TestRebootHandledTime_PerTargetKind(t *testing.T) {
 	reboot := metav1.NewTime(time.Unix(1000, 0))
 	now := time.Unix(5000, 0)
 
-	proxmox := &vrouterv1.VRouterTarget{Status: vrouterv1.VRouterTargetStatus{LastRebootTime: &reboot}}
-	proxmox.Spec.Provider.Proxmox = &vrouterv1.ProxmoxConfig{VMID: 100}
 	local := remoteTarget(vrouterv1.VRouterTargetStatus{LastRebootTime: &reboot, BootID: bootA})
 	local.Spec.Provider.KubeVirt.Kubeconfig = nil
-
-	for name, target := range map[string]*vrouterv1.VRouterTarget{"proxmox": proxmox, "local KubeVirt": local} {
-		if got := rebootHandledTime(target, now); got == nil || !got.Equal(&reboot) {
-			t.Fatalf("%s: rebootHandledTime = %v, want lastRebootTime %v", name, got, reboot)
-		}
+	if got := rebootHandledTime(local, now); got == nil || !got.Equal(&reboot) {
+		t.Fatalf("local KubeVirt: rebootHandledTime = %v, want lastRebootTime %v", got, reboot)
 	}
 
+	proxmox := proxmoxTargetR1()
+	proxmox.Status.LastRebootTime = &reboot
+	targets := map[string]*vrouterv1.VRouterTarget{"proxmox": proxmox}
 	for name, bootID := range map[string]string{"remote with boot ID": bootA, "remote without boot ID": ""} {
-		target := remoteTarget(vrouterv1.VRouterTargetStatus{LastRebootTime: &reboot, BootID: bootID})
+		targets[name] = remoteTarget(vrouterv1.VRouterTargetStatus{LastRebootTime: &reboot, BootID: bootID})
+	}
+	for name, target := range targets {
 		if got := rebootHandledTime(target, now); got == nil || !got.Time.Equal(now) {
 			t.Fatalf("%s: rebootHandledTime = %v, want the dispatch time %v", name, got, now)
 		}
