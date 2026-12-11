@@ -50,9 +50,26 @@ type fakeGuestFS struct {
 	// failWrite and corruptWrite name a file-write, counted from 1, that
 	// fails or whose first byte changes on the way.
 	failWrite, corruptWrite int
-	// writeDelay holds the reply of each file-write after the data is
-	// written.
-	writeDelay time.Duration
+	// holdWrite names a file-write, counted from 1, whose reply waits after
+	// its data is written until the removal command has run, so a deadline
+	// passes while that part waits.
+	holdWrite int
+	// onHold, when set, runs when the held write starts to wait.
+	onHold func()
+	// lateWrite names a file-write, counted from 1, that waits after its
+	// body is read and before its file is created until the removal command
+	// has run: a write that reaches the guest after the cleanup.
+	lateWrite int
+	// removed is closed when the first removal command has run; done is
+	// closed when the test ends, so no held handler outlives it.
+	removed, done chan struct{}
+	removeOnce    sync.Once
+	// writes counts the file-write handlers that have started and not
+	// returned.
+	writes sync.WaitGroup
+	// beforeRemoval holds the files created before the first removal
+	// command ran.
+	beforeRemoval []string
 	// holdFirstWrite holds the first write until the second write is done,
 	// and holds every start until both writes are done.
 	holdFirstWrite bool
@@ -61,7 +78,19 @@ type fakeGuestFS struct {
 }
 
 func newFakeGuestFS(t *testing.T) *fakeGuestFS {
-	return &fakeGuestFS{guest: guesttest.New(t), secondWritten: make(chan struct{})}
+	f := &fakeGuestFS{guest: guesttest.New(t), secondWritten: make(chan struct{}),
+		removed: make(chan struct{}), done: make(chan struct{})}
+	t.Cleanup(func() { close(f.done) })
+	return f
+}
+
+// untilRemoved waits until the first removal command has run or the test
+// has ended.
+func (f *fakeGuestFS) untilRemoved() {
+	select {
+	case <-f.removed:
+	case <-f.done:
+	}
 }
 
 func (f *fakeGuestFS) wait(t *testing.T) {
@@ -75,6 +104,8 @@ func (f *fakeGuestFS) wait(t *testing.T) {
 func (f *fakeGuestFS) handler(t *testing.T) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/file-write", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
+		f.writes.Add(1)
+		defer f.writes.Done()
 		body, _ := io.ReadAll(r.Body)
 		var payload struct {
 			File    string `json:"file"`
@@ -116,12 +147,27 @@ func (f *fakeGuestFS) handler(t *testing.T) http.Handler {
 		if f.holdFirstWrite && n == 1 {
 			f.wait(t)
 		}
+		if n == f.lateWrite {
+			f.untilRemoved()
+		}
+		f.mu.Lock()
+		select {
+		case <-f.removed:
+		default:
+			f.beforeRemoval = append(f.beforeRemoval, payload.File)
+		}
 		f.guest.Create(payload.File)
 		f.guest.Append(payload.File, data)
+		f.mu.Unlock()
 		if f.holdFirstWrite && n == 2 {
 			close(f.secondWritten)
 		}
-		time.Sleep(f.writeDelay)
+		if n == f.holdWrite {
+			if f.onHold != nil {
+				f.onHold()
+			}
+			f.untilRemoved()
+		}
 		_, _ = w.Write([]byte(`{"data":null}`))
 	})
 	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
@@ -141,7 +187,15 @@ func (f *fakeGuestFS) handler(t *testing.T) http.Handler {
 				f.wait(t)
 			}
 		}
-		_, _ = fmt.Fprintf(w, `{"data":{"pid":%d}}`, f.guest.Exec(payload.Command))
+		// The lock orders the removal against the creation of a file, so
+		// beforeRemoval holds exactly the files that existed when it ran.
+		f.mu.Lock()
+		pid := f.guest.Exec(payload.Command)
+		if payload.Command[0] == "/bin/rm" {
+			f.removeOnce.Do(func() { close(f.removed) })
+		}
+		f.mu.Unlock()
+		_, _ = fmt.Fprintf(w, `{"data":{"pid":%d}}`, pid)
 	})
 	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec-status", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
 		var pid int64
@@ -355,34 +409,75 @@ func TestExecScript_TooLargeMakesNoCall(t *testing.T) {
 	}
 }
 
-// should end a transfer that passes its time bound or the deadline of the
-// caller, so the reconcile worker is not held, and still remove the parts
-// written so far after the transfer has ended.
+// manualDeadline is a context whose deadline passes when the test calls
+// pass, so the order of the deadline and the requests is fixed.
+type manualDeadline struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func newManualDeadline(parent context.Context) *manualDeadline {
+	return &manualDeadline{Context: parent, done: make(chan struct{})}
+}
+
+func (c *manualDeadline) Done() <-chan struct{} { return c.done }
+
+func (c *manualDeadline) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c *manualDeadline) pass() { c.once.Do(func() { close(c.done) }) }
+
+// should end a transfer whose part waits when the transfer bound or the
+// caller's deadline passes, and remove every part file that the guest had
+// when the cleanup ran. The reply of a written part waits until the removal
+// has run, so the deadline passes while it waits: the caller's deadline
+// passes when that part starts to wait, and the transfer bound of 1 s
+// passes during the wait. A write that reaches the guest only after the
+// removal can leave its file (see
+// TestExecScript_WriteAfterCleanupLeavesItsPart); this test checks the files
+// that existed when the removal ran, after every write handler returned.
 func TestExecScript_TransferTimeoutEndsSlowTransfer(t *testing.T) {
 	cases := map[string]struct {
-		transferTimeout, callerTimeout time.Duration
+		transferTimeout time.Duration
+		holdWrite       int
+		manual          bool
 	}{
-		"transfer bound":  {transferTimeout: 300 * time.Millisecond, callerTimeout: time.Minute},
-		"caller deadline": {callerTimeout: 300 * time.Millisecond},
+		// The first part is the one that waits: it is sent at once, so it
+		// reaches the guest well within the bound.
+		"transfer bound":  {transferTimeout: time.Second, holdWrite: 1},
+		"caller deadline": {holdWrite: 2, manual: true},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			f := newFakeGuestFS(t)
-			f.writeDelay = 200 * time.Millisecond
+			f.holdWrite = tc.holdWrite
 			p, srv := newCachedNodeProvider(f.handler(t))
 			defer srv.Close()
 			p.transferTimeout = tc.transferTimeout
-			ctx, cancel := context.WithTimeout(t.Context(), tc.callerTimeout)
-			defer cancel()
-			// Six parts of 200 ms each take more than a second without a bound.
+			ctx := t.Context()
+			if tc.manual {
+				deadline := newManualDeadline(t.Context())
+				f.onHold = deadline.pass
+				ctx = deadline
+			}
+			// Without a bound the transfer waits for the held reply until
+			// the test ends.
 			start := time.Now()
 			_, err := p.ExecScript(ctx, configForScript(t, qga.MaxScriptBytes), "", true)
 			if !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("ExecScript error = %v, want the deadline", err)
 			}
-			if took := time.Since(start); took > 900*time.Millisecond {
-				t.Errorf("ExecScript took %s, want it ended near the 300 ms bound", took)
+			if took := time.Since(start); took > 10*time.Second {
+				t.Errorf("ExecScript took %s, want it ended by the deadline", took)
 			}
+			f.writes.Wait()
 			for _, argv := range f.guest.Execs() {
 				if argv[0] != "/bin/rm" {
 					t.Errorf("guest command %q ran, want only the removal", argv[:2])
@@ -391,9 +486,43 @@ func TestExecScript_TransferTimeoutEndsSlowTransfer(t *testing.T) {
 			if f.execs.Load() != 1 {
 				t.Errorf("agent/exec calls = %d, want only the removal", f.execs.Load())
 			}
-			if files := f.guest.Files(); len(files) != 0 {
-				t.Errorf("files after the transfer ended: %q, want none", files)
+			f.mu.Lock()
+			before := slices.Clone(f.beforeRemoval)
+			f.mu.Unlock()
+			if len(before) < tc.holdWrite {
+				t.Errorf("files written before the removal: %q, want the first %d parts", before, tc.holdWrite)
+			}
+			for _, file := range f.guest.Files() {
+				if slices.Contains(before, file) {
+					t.Errorf("file %s existed when the removal ran and is still there", file)
+				}
 			}
 		})
+	}
+}
+
+// should show the limit of the cleanup: a part write that the caller's
+// deadline ended on the client side, but that reaches the guest only after
+// the removal command, creates its part file after the removal. The file
+// stays in /root until the stale-file sweep of a later apply script sent in
+// parts removes part files older than StaleScriptMinutes.
+func TestExecScript_WriteAfterCleanupLeavesItsPart(t *testing.T) {
+	f := newFakeGuestFS(t)
+	f.lateWrite = 2
+	p, srv := newCachedNodeProvider(f.handler(t))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	// The second write waits before it creates its file until the removal
+	// has run, so the caller's deadline ends it first, whatever the timing.
+	_, err := p.ExecScript(ctx, configForScript(t, qga.MaxScriptBytes), "", true)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ExecScript error = %v, want the deadline", err)
+	}
+	f.writes.Wait()
+	files := f.guest.Files()
+	if len(files) != 1 || !strings.HasPrefix(files[0], "/root/vrouter-apply-") ||
+		!strings.HasSuffix(files[0], ".0001"+qga.PartSuffix) {
+		t.Fatalf("files after the late write: %q, want only the second part", files)
 	}
 }
