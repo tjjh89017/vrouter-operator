@@ -548,10 +548,11 @@ func TestBootChange_TargetConflictBlocksReapply(t *testing.T) {
 	}
 }
 
-// should count a config in another namespace whose targetRef names this
-// target: with the webhooks off, a config can reference a target in another
-// namespace.
-func TestPoll_FirstBootIDCountsConfigOfOtherNamespace(t *testing.T) {
+// should not count a config in another namespace whose targetRef names this
+// target: a config admitted with the webhooks off can reference a target in
+// another namespace, and the controller does not apply it, so its dispatch
+// time from before says nothing about the boots of this target.
+func TestPoll_FirstBootIDIgnoresConfigOfOtherNamespace(t *testing.T) {
 	dispatched := metav1.NewTime(time.Unix(1000, 0))
 	remote := configFor("c1", &dispatched)
 	remote.Namespace = "tenant"
@@ -560,8 +561,9 @@ func TestPoll_FirstBootIDCountsConfigOfOtherNamespace(t *testing.T) {
 	prov := &fakeBootProvider{running: true, reads: []bootRead{{id: bootA, bootTime: time.Unix(2000, 0)}}}
 
 	got := pollOnce(t, r, cl, prov)
-	if got.Status.LastRebootTime == nil || !got.Status.LastRebootTime.Time.Equal(time.Unix(2000, 0)) {
-		t.Fatalf("lastRebootTime = %v, want the boot time %v", got.Status.LastRebootTime, time.Unix(2000, 0))
+	if got.Status.BootID != bootA || got.Status.LastRebootTime != nil {
+		t.Fatalf("bootID = %q, lastRebootTime = %v; want %q and no reboot", got.Status.BootID,
+			got.Status.LastRebootTime, bootA)
 	}
 }
 

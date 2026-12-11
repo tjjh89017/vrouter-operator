@@ -22,6 +22,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
@@ -80,6 +81,12 @@ func (r *VRouterTargetReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	var target vrouterv1.VRouterTarget
 	if err := r.Get(ctx, req.NamespacedName, &target); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	// A refused target is not polled and not requeued: its spec change
+	// starts the next reconcile.
+	if refused, err := r.checkReferences(ctx, &target); refused || err != nil {
+		return ctrl.Result{}, err
 	}
 
 	prov, err := provider.New(ctx, &target, r.Client, provider.Options{
@@ -162,6 +169,33 @@ func (r *VRouterTargetReconciler) poll(ctx context.Context, target *vrouterv1.VR
 	}
 
 	return ctrl.Result{RequeueAfter: vmRunningPollInterval}, nil
+}
+
+// checkReferences reports, in the Ready condition of target, a reference
+// that the controllers do not use, and returns true for such a target. A
+// target whose references can be used loses an earlier report. The status
+// is written only when the condition changes.
+func (r *VRouterTargetReconciler) checkReferences(ctx context.Context, target *vrouterv1.VRouterTarget) (bool, error) {
+	msg := clusterRefRefusal(target)
+	if msg == "" {
+		cond := meta.FindStatusCondition(target.Status.Conditions, vrouterv1.ConditionReady)
+		if cond == nil || cond.Reason != vrouterv1.ReasonUnresolvedReference {
+			return false, nil
+		}
+		meta.RemoveStatusCondition(&target.Status.Conditions, vrouterv1.ConditionReady)
+		return false, writeStatus(ctx, r.Client, target, "remove reference report")
+	}
+	if !meta.SetStatusCondition(&target.Status.Conditions, metav1.Condition{
+		Type:               vrouterv1.ConditionReady,
+		Status:             metav1.ConditionFalse,
+		Reason:             vrouterv1.ReasonUnresolvedReference,
+		Message:            msg,
+		ObservedGeneration: target.Generation,
+	}) {
+		return true, nil
+	}
+	logf.FromContext(ctx).Info("not polling the target", "reason", msg)
+	return true, writeStatus(ctx, r.Client, target, "report a reference of another namespace")
 }
 
 // vmiToVRouterTargets maps a VirtualMachineInstance event to VRouterTarget

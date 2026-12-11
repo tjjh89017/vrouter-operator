@@ -206,8 +206,8 @@ func (r *VRouterConfigReconciler) reconcile(ctx context.Context, req ctrl.Reques
 
 // waitsForNoRetry reports whether cfg has no apply to retry: it is Applied
 // or Failed, or its target cannot be used (another config of the target is
-// the active one, or the target does not exist), so cfg is not dispatched
-// until that changes.
+// the active one, the target does not exist, or a reference names another
+// namespace), so cfg is not dispatched until that changes.
 func waitsForNoRetry(cfg *vrouterv1.VRouterConfig) bool {
 	if cfg.Status.Phase == vrouterv1.PhaseApplied || cfg.Status.Phase == vrouterv1.PhaseFailed {
 		return true
@@ -256,6 +256,13 @@ func (r *VRouterConfigReconciler) dispatchWait(cfg *vrouterv1.VRouterConfig) tim
 func (r *VRouterConfigReconciler) onChange(ctx context.Context, _ ctrl.Request, cfg *vrouterv1.VRouterConfig) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
+	// A config that names a target of another namespace makes no provider
+	// call and takes no part in the conflict rule of that target.
+	if msg := targetRefRefusal(cfg); msg != "" {
+		return ctrl.Result{}, r.markNotApplicable(ctx, cfg, vrouterv1.ReasonUnresolvedReference, msg,
+			"mark Pending for a target reference of another namespace")
+	}
+
 	// A config in conflict makes no provider call.
 	if done, err := r.stopOnTargetConflict(ctx, cfg); done || err != nil {
 		return ctrl.Result{}, err
@@ -281,6 +288,12 @@ func (r *VRouterConfigReconciler) onChange(ctx context.Context, _ ctrl.Request, 
 					configTarget(cfg)), "mark Pending while the target does not exist")
 		}
 		return ctrl.Result{}, fmt.Errorf("get target %q: %w", cfg.Spec.TargetRef.Name, err)
+	}
+	// A spec change of the target queues the config again.
+	if msg := clusterRefRefusal(&target); msg != "" {
+		return ctrl.Result{}, r.markNotApplicable(ctx, cfg, vrouterv1.ReasonUnresolvedReference,
+			fmt.Sprintf("VRouterTarget %s is not used: %s", configTarget(cfg), msg),
+			"mark Pending for a target that is not used")
 	}
 
 	if err := r.clearTargetReport(ctx, cfg); err != nil {
@@ -594,7 +607,8 @@ func (r *VRouterConfigReconciler) requestReapply(ctx context.Context, active *vr
 // clearTargetReport removes a report that the target could not be used from
 // a config whose target can be used now: the conflict report of a config
 // that has become the active one of its target, so that its status no longer
-// names a config that may be gone, and the report of a missing target. Phase
+// names a config that may be gone, the report of a missing target, and the
+// report of a reference to another namespace. Phase
 // stays Pending, so the generation check dispatches the apply.
 func (r *VRouterConfigReconciler) clearTargetReport(ctx context.Context, cfg *vrouterv1.VRouterConfig) error {
 	cond := meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionApplied)
@@ -611,7 +625,8 @@ func (r *VRouterConfigReconciler) clearTargetReport(ctx context.Context, cfg *vr
 // the cause changes, and an event of the target or of another config queues
 // it then.
 func isTargetReport(reason string) bool {
-	return reason == vrouterv1.ReasonTargetConflict || reason == reasonTargetNotFound
+	return reason == vrouterv1.ReasonTargetConflict || reason == reasonTargetNotFound ||
+		reason == vrouterv1.ReasonUnresolvedReference
 }
 
 // markNotApplicable records that cfg is not applied, for reason, and
