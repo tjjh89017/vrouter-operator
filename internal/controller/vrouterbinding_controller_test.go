@@ -436,12 +436,12 @@ func TestOnChange_ParamsRefsListOrder_LaterRefOverridesEarlier(t *testing.T) {
 	}
 }
 
-// TestOnChange_MissingParamsRef_ReturnsErrorLikeMissingTemplate pins that a
+// TestOnChange_MissingParamsRef_ReportedLikeMissingTemplate pins that a
 // paramsRef pointing at a VRouterParams that does not exist is handled the
-// same way as a missing template: onChange returns a wrapped not-found error
-// and does not create the VRouterConfig, instead of silently skipping the
-// missing params layer.
-func TestOnChange_MissingParamsRef_ReturnsErrorLikeMissingTemplate(t *testing.T) {
+// same way as a missing template: the binding reports it as Ready=False,
+// reason UnresolvedReference, and does not create the VRouterConfig, instead
+// of silently skipping the missing params layer.
+func TestOnChange_MissingParamsRef_ReportedLikeMissingTemplate(t *testing.T) {
 	scheme := runtime.NewScheme()
 	if err := vrouterv1.AddToScheme(scheme); err != nil {
 		t.Fatalf("failed to register scheme: %v", err)
@@ -475,12 +475,13 @@ func TestOnChange_MissingParamsRef_ReturnsErrorLikeMissingTemplate(t *testing.T)
 		Build()
 	r := &VRouterBindingReconciler{Client: cl, Scheme: scheme}
 
-	_, err := r.onChange(context.Background(), reconcile.Request{}, binding)
-	if err == nil {
-		t.Fatal("onChange returned nil error, want an error for a paramsRef that does not exist")
+	if _, err := r.onChange(context.Background(), reconcile.Request{}, binding); err != nil {
+		t.Fatalf("onChange returned %v, want nil: the create event of the VRouterParams queues the binding", err)
 	}
-	if !errors.IsNotFound(err) && !strings.Contains(err.Error(), "does-not-exist") {
-		t.Errorf("onChange error = %v, want it to wrap a not-found error naming the missing paramsRef", err)
+	cond := readyCondition(binding)
+	if cond == nil || cond.Reason != vrouterv1.ReasonUnresolvedReference ||
+		!strings.Contains(cond.Message, `paramsRefs[0] names VRouterParams "does-not-exist"`) {
+		t.Errorf("Ready = %+v, want reason %s naming the missing paramsRef", cond, vrouterv1.ReasonUnresolvedReference)
 	}
 
 	var cfg vrouterv1.VRouterConfig

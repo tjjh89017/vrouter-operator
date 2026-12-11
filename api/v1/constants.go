@@ -49,9 +49,10 @@ const ConditionApplyDeferred = "ApplyDeferred"
 const ReasonTargetConflict = "TargetConflict"
 
 // ReasonUnresolvedReference is the reason of a VRouterBinding's Ready=False
-// condition when the controller cannot use one of the binding's references
-// because it names another namespace. The binding then creates, changes and
-// deletes no VRouterConfig until the reference is fixed.
+// condition when the controller cannot use one of the binding's references:
+// the reference names another namespace, or its object does not exist. The
+// binding then creates, changes and deletes no VRouterConfig until the
+// reference is fixed or the object exists.
 const ReasonUnresolvedReference = "UnresolvedReference"
 
 // ConditionReady is the condition type for VRouterBinding.

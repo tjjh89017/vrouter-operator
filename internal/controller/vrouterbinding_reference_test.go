@@ -160,3 +160,124 @@ func TestBinding_ExplicitOwnNamespaceIsAccepted(t *testing.T) {
 		t.Errorf("Ready = %+v, want True", c)
 	}
 }
+
+// A binding keeps all of its targets on one render: with one referenced
+// object missing it writes no config, changes none and deletes no orphan.
+// It reports the missing object and returns no error, so no backoff loop
+// runs; the create event of the object queues the binding again.
+func TestBinding_MissingReferenceWritesNothingAndNamesTheObject(t *testing.T) {
+	cases := []struct {
+		name    string
+		edit    func(b *vrouterv1.VRouterBinding)
+		message string
+	}{
+		{"target", func(b *vrouterv1.VRouterBinding) {
+			b.Spec.TargetRefs = append(b.Spec.TargetRefs, vrouterv1.NameRef{Name: "gone"})
+		}, `targetRefs[2] names VRouterTarget "gone", which does not exist in namespace "default"`},
+		{"template", func(b *vrouterv1.VRouterBinding) {
+			b.Spec.TemplateRefs = append(b.Spec.TemplateRefs, vrouterv1.NameRef{Name: "gone"})
+		}, `templateRefs[1] names VRouterTemplate "gone", which does not exist in namespace "default"`},
+		{"params", func(b *vrouterv1.VRouterBinding) {
+			b.Spec.ParamsRefs = []vrouterv1.NameRef{{Name: "gone"}}
+		}, `paramsRefs[0] names VRouterParams "gone", which does not exist in namespace "default"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api, r := writeFixture(t, []string{"t0", "t1", "t2"}, nil)
+			req := ctrl.Request{NamespacedName: bindingKey}
+			if _, err := r.Reconcile(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			before := map[string]string{}
+			for _, cfg := range listBindingConfigs(t, api) {
+				before[cfg.Name] = cfg.ResourceVersion
+			}
+
+			// A new render for every target, t2 leaves targetRefs (b.t2 would
+			// be an orphan), and one reference is missing.
+			var tmpl vrouterv1.VRouterTemplate
+			if err := api.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "tmpl"}, &tmpl); err != nil {
+				t.Fatal(err)
+			}
+			tmpl.Spec.Config = "cfg2"
+			if err := api.Update(t.Context(), &tmpl); err != nil {
+				t.Fatal(err)
+			}
+			b := readBinding(t, api)
+			b.Spec.TargetRefs = []vrouterv1.NameRef{{Name: "t0"}, {Name: "t1"}}
+			tc.edit(b)
+			if err := api.Update(t.Context(), b); err != nil {
+				t.Fatal(err)
+			}
+
+			res, err := r.Reconcile(t.Context(), req)
+			if err != nil {
+				t.Fatalf("Reconcile returned %v, want nil", err)
+			}
+			if res.RequeueAfter != 0 {
+				t.Errorf("RequeueAfter = %v, want none", res.RequeueAfter)
+			}
+			after := listBindingConfigs(t, api)
+			if len(after) != len(before) {
+				t.Errorf("%d VRouterConfigs, want the %d from before", len(after), len(before))
+			}
+			for _, cfg := range after {
+				if before[cfg.Name] != cfg.ResourceVersion {
+					t.Errorf("%s changed while a reference is missing", cfg.Name)
+				}
+			}
+			c := readyCondition(readBinding(t, api))
+			if c == nil || c.Status != metav1.ConditionFalse || c.Reason != vrouterv1.ReasonUnresolvedReference ||
+				c.Message != tc.message {
+				t.Fatalf("Ready = %+v, want False/%s with message %q", c, vrouterv1.ReasonUnresolvedReference, tc.message)
+			}
+		})
+	}
+}
+
+// The watches queue a binding when an object that it names and that was
+// missing is created.
+func TestBinding_WatchesMapTheCreatedObjectToTheBinding(t *testing.T) {
+	b := rolloutBinding([]string{"t0"}, nil)
+	b.Spec.ParamsRefs = []vrouterv1.NameRef{{Name: "p"}}
+	cl, scheme := newRolloutFixture(t, b)
+	r := &VRouterBindingReconciler{Client: cl, Scheme: scheme}
+	params := &vrouterv1.VRouterParams{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default"}}
+	for name, reqs := range map[string][]ctrl.Request{
+		"target":   r.bindingsForTarget(t.Context(), rolloutTarget("t0")),
+		"template": r.bindingsForTemplate(t.Context(), rolloutTemplate("x")),
+		"params":   r.bindingsForParams(t.Context(), params),
+	} {
+		if len(reqs) != 1 || reqs[0].NamespacedName != bindingKey {
+			t.Errorf("%s: requests = %v, want the binding", name, reqs)
+		}
+	}
+}
+
+// After the missing object is created, the next reconcile writes every
+// target and Ready is True again.
+func TestBinding_MissingTargetCreatedLaterCompletes(t *testing.T) {
+	b := rolloutBinding([]string{"t0", "t1"}, nil)
+	b.Finalizers = []string{vrouterv1.FinalizerName}
+	cl, scheme := newRolloutFixture(t, rolloutTemplate("x"), rolloutTarget("t0"), b)
+	r := &VRouterBindingReconciler{Client: cl, Scheme: scheme}
+	req := ctrl.Request{NamespacedName: bindingKey}
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if cfgs := listBindingConfigs(t, cl); len(cfgs) != 0 {
+		t.Fatalf("%d VRouterConfigs written while t1 is missing, want none", len(cfgs))
+	}
+	if err := cl.Create(t.Context(), rolloutTarget("t1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if cfgs := listBindingConfigs(t, cl); len(cfgs) != 2 {
+		t.Fatalf("%d VRouterConfigs, want 2", len(cfgs))
+	}
+	if c := readyCondition(readBinding(t, cl)); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("Ready = %+v, want True", c)
+	}
+}
