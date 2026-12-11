@@ -458,3 +458,31 @@ func TestRemoteClientCache_SetsExecOutputLimit(t *testing.T) {
 		t.Fatalf("execOutputLimit = %d, want %d", got, RemoteExecOutputLimit)
 	}
 }
+
+// should stop a remote pod exec whose output passes the output limit of the
+// remote client cache: the clients that the cache builds carry the limit into
+// the exec path.
+func TestRemoteExec_OutputLimitOfTheCache(t *testing.T) {
+	const limit = 256 << 10
+	ts := floodingServer(t, channelStdout)
+	scheme := newRemoteTestScheme(t)
+	secret := kubeconfigSecret(ts.URL)
+	secret.Data["kubeconfig"] = []byte(kubeconfigYAML(ts.URL, "    insecure-skip-tls-verify: true", ""))
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
+	cache := NewRemoteClientCache(scheme)
+	cache.execOutputLimit = limit
+	cache.execTimeout = 5 * time.Second
+	clients, err := cache.Get(t.Context(), cl, "tenant", remoteRef)
+	if err != nil {
+		t.Fatalf("cache.Get() error = %v", err)
+	}
+	p := New(clients, "vm1", "ns")
+	stdout, _, err := p.execInPod(t.Context(), "ns", "virt-launcher-vm1", []string{"true"})
+	if !errors.Is(err, errExecOutputTooLarge) {
+		t.Fatalf("error = %v, want an output-too-large error", err)
+	}
+	if len(stdout) > limit {
+		t.Fatalf("kept %d bytes of stdout, want at most %d", len(stdout), limit)
+	}
+	assertNoExecGoroutines(t)
+}
