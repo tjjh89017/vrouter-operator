@@ -165,13 +165,16 @@ func (r *VRouterTargetReconciler) secretToVRouterTargets(ctx context.Context, ob
 	return requests
 }
 
+// targetSpecChanged passes the VRouterTarget events that the poll must
+// answer: a create and a spec change. A status write, of this controller or
+// of the ProxmoxCluster controller, changes no input of the poll; the
+// requeue of every poll and the other watches cover the VM itself.
+var targetSpecChanged = predicate.GenerationChangedPredicate{}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *VRouterTargetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	b := ctrl.NewControllerManagedBy(mgr).
-		// A status write, of this controller or of the ProxmoxCluster
-		// controller, changes no input of the poll; the requeue of every
-		// poll and the watches below cover the VM itself.
-		For(&vrouterv1.VRouterTarget{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		For(&vrouterv1.VRouterTarget{}, builder.WithPredicates(targetSpecChanged)).
 		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.secretToVRouterTargets))
 	if !r.SkipVMIWatch {
 		b = b.Watches(&kubevirtv1.VirtualMachineInstance{}, handler.EnqueueRequestsFromMapFunc(r.vmiToVRouterTargets))
