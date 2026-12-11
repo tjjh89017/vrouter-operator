@@ -262,7 +262,7 @@ status:
 - `paramsRefs` is an ordered, optional list of `VRouterParams` objects (§3.6) to merge as the lowest-priority params layer: later entries override earlier ones, and the fully-merged `paramsRefs` result is itself overridden by this binding's own `params`, which in turn is overridden by the target's `params` (§4.1). An empty or absent `paramsRefs` list is valid and simply contributes no extra layer.
 - `rollout` optionally staggers binding-driven `VRouterConfig` writes across `targetRefs` instead of writing all of them in the same reconcile — see §7.1 "Rollout modes" for the full serial-walk model, and §9.3 for the Go types.
 
-**Same-namespace-only references**: every entry in `templateRef`, `templateRefs`, `paramsRefs`, and `targetRefs` must resolve to an object in the VRouterBinding's own namespace. A `namespace` field left empty defaults to the binding's namespace (as usual); a `namespace` field set to any *other* namespace is rejected by the validating webhook. See §6.2 for the full policy.
+**Same-namespace-only references**: every entry in `templateRef`, `templateRefs`, `paramsRefs`, and `targetRefs` must resolve to an object in the VRouterBinding's own namespace. A `namespace` field left empty defaults to the binding's namespace (as usual); a `namespace` field set to any *other* namespace is rejected by the validating webhook. The BindingController enforces the same rule on every reconcile, so it also holds with the webhooks off and for a binding older than the rule: a binding with such a reference gets `Ready=False`, reason=`UnresolvedReference`, with a message that names the field, kind, name and namespace of the reference, and creates, changes and deletes none of its VRouterConfigs until the reference is fixed (§7.1). See §6.2 for the full policy.
 
 Short names: `vrb`, `vrouterbinding`
 
@@ -486,11 +486,11 @@ Webhooks are disabled when `ENABLE_WEBHOOKS=false` (env var, checked in `cmd/mai
 
 `VRouterBinding.spec.templateRef` / `templateRefs` / `paramsRefs` / `targetRefs`, `VRouterConfig.spec.targetRef`, and `VRouterTarget.spec.provider.proxmox.clusterRef` may only reference objects in the same namespace as the referencing object. `VRouterTarget.spec.provider.kubevirt.kubeconfig.secretRef` has no `namespace` field at all: its Secret is always read from the VRouterTarget's own namespace. If a reference's `namespace` field is left empty it resolves to the referencing object's own namespace (via `ResolveNamespace`, unchanged); if it is set to any *other* namespace, the validating webhook rejects the create/update.
 
-This is a **deliberate, standing design decision**, not a temporary limitation to be lifted later. Allowing an object in one namespace to reference credentials or targets in another namespace — with no authorization check beyond "the name resolves to something" — lets a tenant who can only create objects in their own namespace borrow another namespace's Proxmox API credentials or bind to another namespace's routers, and QGA `guest-exec` reaches the guest as root. Rejecting cross-namespace references at admission removes this confused-deputy path entirely, at the cost of not supporting shared credentials across namespaces.
+This is a **deliberate, standing design decision**, not a temporary limitation to be lifted later. Allowing an object in one namespace to reference credentials or targets in another namespace — with no authorization check beyond "the name resolves to something" — lets a tenant who can only create objects in their own namespace borrow another namespace's Proxmox API credentials or bind to another namespace's routers, and QGA `guest-exec` reaches the guest as root. Rejecting cross-namespace references at admission closes this confused-deputy path for every object that is created or changed while the webhook runs, at the cost of not supporting shared credentials across namespaces. For a VRouterBinding the BindingController refuses a cross-namespace reference too (§3.3, §7.1), so a binding cannot use one even with the webhooks off. `VRouterConfig.spec.targetRef` and `VRouterTarget.spec.provider.proxmox.clusterRef` rely on the webhook alone. `VRouterTarget.spec.provider.kubevirt.namespace` is not a reference to an object of this operator and is not covered by this policy (§9.6).
 
 If multiple namespaces need to target VMs on the same Proxmox cluster, co-locate a `ProxmoxCluster` (and the `Secret` it references via `credentialsRef`) in **each** namespace that needs it, rather than sharing one `ProxmoxCluster` across namespaces. This duplicates the endpoint/credential object but keeps every reference same-namespace and keeps the authorization boundary aligned with Kubernetes RBAC namespace boundaries.
 
-> **Upgrade caveat**: enabling this webhook on an existing installation does not retroactively fix objects created before the webhook existed. A `VRouterBinding`, `VRouterConfig`, or `VRouterTarget` that already has a cross-namespace reference keeps working with its old (now inconsistent) behavior — the webhook only evaluates `ValidateCreate` and `ValidateUpdate`, so an existing object is not re-validated until the next time it is edited (or deleted and recreated). Operators upgrading to a version with this webhook enabled should audit existing objects for cross-namespace references (non-empty `namespace` fields in `templateRef`/`templateRefs`/`paramsRefs`/`targetRefs`/`targetRef`/`clusterRef` that differ from the referencing object's own namespace) before relying on the same-namespace guarantee.
+> **Upgrade caveat**: enabling this webhook on an existing installation does not retroactively fix objects created before the webhook existed. A `VRouterConfig` or `VRouterTarget` that already has a cross-namespace reference keeps working with its old (now inconsistent) behavior — the webhook only evaluates `ValidateCreate` and `ValidateUpdate`, so an existing object is not re-validated until the next time it is edited (or deleted and recreated). A `VRouterBinding` with such a reference stops: the BindingController reports it as `Ready=False`, reason=`UnresolvedReference`, and creates, changes and deletes none of its VRouterConfigs; the configs it generated before stay as they are until the reference is fixed. Operators upgrading to a version with this webhook enabled should audit existing objects for cross-namespace references (non-empty `namespace` fields in `templateRef`/`templateRefs`/`paramsRefs`/`targetRefs`/`targetRef`/`clusterRef` that differ from the referencing object's own namespace) before relying on the same-namespace guarantee.
 
 ---
 
@@ -520,6 +520,7 @@ else:
 **reconcileNormal (onChange)**:
 
 1. **Render** (`renderAll`): resolve the desired VRouterConfig spec for **every** target first, in `targetRefs` order, before any writes happen:
+   - Refuse a reference (`templateRef`, `templateRefs`, `paramsRefs`, `targetRefs`) whose `namespace` names another namespace than the binding's own. The generated VRouterConfig lives in the binding's namespace and its `targetRef` carries the target name only, so a config rendered for a target of another namespace would apply to the target of the same name in the binding's namespace. The binding gets `Ready=False`, reason=`UnresolvedReference`, message e.g. `targetRefs[0] names VRouterTarget "r1" in namespace "other"; a VRouterBinding can reference objects only in its own namespace "default"`. Nothing else of this reconcile runs: no orphan cleanup, no write. The reconcile returns no error; a change of the binding queues it again.
    - Resolve effective template list via `effectiveTemplateRefs()` (deprecated `templateRef` prepended to `templateRefs`)
    - Lookup each template → get VRouterTemplate
    - Lookup each `paramsRefs` entry, in list order → get VRouterParams (optional; an empty or absent list is valid and contributes no extra params layer)
@@ -620,9 +621,9 @@ This evaluation happens at reconcile time, not continuously — after completion
 
 | Condition type | Status=True | Status=False |
 |----------------|-------------|--------------|
-| `Ready` (mode `Disabled`) | all VRouterConfigs reconciled successfully | any reconcile error, or a generated VRouterConfig in target conflict (reason=`TargetConflict`) |
-| `Ready` (mode `FixedInterval`) | the staggered writes for the current render finished (no health check) | rollout in progress (reason=`RolloutInProgress`), a generated VRouterConfig in target conflict at the end of the walk (reason=`TargetConflict`), or a render/orphan-cleanup error (reason=`ReconcileError`) |
-| `Ready` (mode `WaitForApplied`) | every generated VRouterConfig is `Applied` for its current generation | rollout in progress (reason=`RolloutInProgress`), halted on a Failed config or a config in target conflict (reason=`RolloutHalted`), or a render/orphan-cleanup error (reason=`ReconcileError`) |
+| `Ready` (mode `Disabled`) | all VRouterConfigs reconciled successfully | any reconcile error, a reference the controller refuses (reason=`UnresolvedReference`), or a generated VRouterConfig in target conflict (reason=`TargetConflict`) |
+| `Ready` (mode `FixedInterval`) | the staggered writes for the current render finished (no health check) | rollout in progress (reason=`RolloutInProgress`), a generated VRouterConfig in target conflict at the end of the walk (reason=`TargetConflict`), a reference the controller refuses (reason=`UnresolvedReference`), or a render/orphan-cleanup error (reason=`ReconcileError`) |
+| `Ready` (mode `WaitForApplied`) | every generated VRouterConfig is `Applied` for its current generation | rollout in progress (reason=`RolloutInProgress`), halted on a Failed config or a config in target conflict (reason=`RolloutHalted`), a reference the controller refuses (reason=`UnresolvedReference`), or a render/orphan-cleanup error (reason=`ReconcileError`) |
 
 > `ReconcileError` is only set for a `renderAll`/`cleanupOrphans` failure, both of which happen before the mode dispatch. An error from *inside* the rollout walk itself (e.g. a failed get/write of a generated VRouterConfig) is returned as a plain reconcile error — triggering controller-runtime's default requeue-with-backoff — without touching the `Ready` condition, which is left at whatever it was last set to (typically `RolloutInProgress` or `RolloutHalted` from a previous successful reconcile).
 
@@ -1719,6 +1720,10 @@ const ConditionReady   = "Ready"    // VRouterBinding
 // Reason of Applied=False on a VRouterConfig, and of Ready=False on a
 // VRouterBinding, when an older VRouterConfig uses the same VRouterTarget.
 const ReasonTargetConflict = "TargetConflict"
+
+// Reason of Ready=False on a VRouterBinding when the controller cannot use
+// one of its references (§7.1).
+const ReasonUnresolvedReference = "UnresolvedReference"
 ```
 
 ### 9.11 QGA Constants

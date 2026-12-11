@@ -48,6 +48,12 @@ const ConditionApplyDeferred = "ApplyDeferred"
 // VRouterTarget. Only the oldest VRouterConfig of a target is applied.
 const ReasonTargetConflict = "TargetConflict"
 
+// ReasonUnresolvedReference is the reason of a VRouterBinding's Ready=False
+// condition when the controller cannot use one of the binding's references
+// because it names another namespace. The binding then creates, changes and
+// deletes no VRouterConfig until the reference is fixed.
+const ReasonUnresolvedReference = "UnresolvedReference"
+
 // ConditionReady is the condition type for VRouterBinding.
 // Status=True when all VRouterConfigs were reconciled successfully; Status=False on any reconcile error.
 const ConditionReady = "Ready"
