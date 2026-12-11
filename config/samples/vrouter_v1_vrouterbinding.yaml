@@ -7,7 +7,9 @@ metadata:
   name: hostname-binding
   namespace: default
 spec:
-  templateRef:
-    name: hostname-template
+  templateRefs:
+    - name: hostname-template
+  paramsRefs:
+    - name: subnet-params
   targetRefs:
     - name: vyos-with-operator

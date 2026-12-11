@@ -8,7 +8,7 @@ metadata:
   namespace: default
 spec:
   endpoints:
-    - "https://172.30.0.34:8006"
+    - "https://pve.example.com:8006"
   credentialsRef:
     name: proxmox-credentials
   insecureSkipTLSVerify: true
