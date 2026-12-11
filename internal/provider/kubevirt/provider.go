@@ -98,6 +98,15 @@ type Provider struct {
 	// noEndpointProbes keeps the requests to a remote API server from
 	// probing it while it is held.
 	noEndpointProbes bool
+	// now returns the operator time; nil means time.Now.
+	now func() time.Time
+}
+
+func (p *Provider) clock() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
 }
 
 // WithoutEndpointProbes makes p never probe a held remote API server: after

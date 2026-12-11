@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -63,6 +64,32 @@ func TestBootID_OneGuestCall(t *testing.T) {
 	}
 	if got, want := f.executed(), []string{"guest-exec", "guest-exec-status"}; !slices.Equal(got, want) {
 		t.Fatalf("QGA commands = %v, want %v", got, want)
+	}
+}
+
+// should take the operator time for the boot time from the clock of the
+// provider after the guest answered, so the boot time is that time minus the
+// uptime exactly.
+func TestBootID_TimeAfterTheRead(t *testing.T) {
+	sent := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	answered := sent.Add(7 * time.Second)
+	var now atomic.Pointer[time.Time]
+	now.Store(&sent)
+	inner := bootIDGuest(bootIDOutput, 0).reply
+	f := &fakeQGA{reply: func(execute string) string {
+		if execute == "guest-exec-status" {
+			now.Store(&answered)
+		}
+		return inner(execute)
+	}}
+	p := New(qgaClients(t, f.server(t)), "vm1", "ns")
+	p.now = func() time.Time { return *now.Load() }
+	_, bootTime, err := p.BootID(t.Context())
+	if err != nil {
+		t.Fatalf("BootID: %v", err)
+	}
+	if want := answered.Add(-(300*time.Second + 500*time.Millisecond)); !bootTime.Equal(want) {
+		t.Fatalf("bootTime = %v, want %v", bootTime, want)
 	}
 }
 
