@@ -160,3 +160,20 @@ func TestIsVMRunning_CanceledCallIsNotHeld(t *testing.T) {
 		t.Fatalf("a canceled call held the address: %v", err)
 	}
 }
+
+// should not hold the address when a shorter deadline of the caller ends
+// the call: the daemon may only be slow.
+func TestIsVMRunning_CallerDeadlineIsNotHeld(t *testing.T) {
+	s := &isConnectedServer{}
+	r := endpoint.NewRegistry(endpoint.Options{})
+	p := gatedDaemon(t, serveControl(t, s), r)
+	p.connectedTimeout = 5 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := p.IsVMRunning(ctx); err == nil || errors.Is(err, endpoint.ErrUnreachable) {
+		t.Fatalf("IsVMRunning() error = %v, want the deadline error", err)
+	}
+	if _, err := r.Begin(p.endpointKey); err != nil {
+		t.Fatalf("the caller's deadline held the address: %v", err)
+	}
+}
