@@ -305,3 +305,20 @@ func TestExecScript_TransferTimeoutEndsSlowTransfer(t *testing.T) {
 		})
 	}
 }
+
+// should read the boot ID of a remote VM with the same one guest-exec and
+// one guest-exec-status, outside the transfer: the remote write chunk and the
+// transfer time bound do not apply to it.
+func TestBootID_RemoteReadIsNoTransfer(t *testing.T) {
+	f := bootIDGuest(bootIDOutput, 0)
+	clients := qgaClients(t, f.server(t))
+	clients.WriteChunk = RemoteWriteChunk
+	p := New(clients, "vm1", "ns")
+	p.transferTimeout = time.Nanosecond
+	if _, _, err := p.BootID(t.Context()); err != nil {
+		t.Fatalf("BootID: %v", err)
+	}
+	if got, want := f.executed(), []string{"guest-exec", "guest-exec-status"}; !slices.Equal(got, want) {
+		t.Fatalf("QGA commands = %v, want %v", got, want)
+	}
+}
