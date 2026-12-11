@@ -149,3 +149,91 @@ func TestSaveFalseWarnings_UnreadableTarget_NoWarning(t *testing.T) {
 		t.Fatalf("warnings = %q, want none for a target that cannot be read", got)
 	}
 }
+
+func proxmoxTargetNamed(name string) *vrouterv1.VRouterTarget {
+	return &vrouterv1.VRouterTarget{
+		ObjectMeta: metaObj(name),
+		Spec: vrouterv1.VRouterTargetSpec{Provider: vrouterv1.ProviderConfig{
+			Type:    vrouterv1.ProviderProxmox,
+			Proxmox: &vrouterv1.ProxmoxConfig{VMID: 100, ClusterRef: vrouterv1.NameRef{Name: "pve"}},
+		}},
+	}
+}
+
+func TestVRouterConfigValidate_SaveFalseProxmox_NoWarning(t *testing.T) {
+	v := &VRouterConfigCustomValidator{Client: newTestClient(t, proxmoxTargetNamed("r1"))}
+	cfg := &vrouterv1.VRouterConfig{
+		ObjectMeta: metaObj("c1"),
+		Spec:       vrouterv1.VRouterConfigSpec{TargetRef: vrouterv1.NameRef{Name: "r1"}, Save: ptr.To(false)},
+	}
+	warnings, err := v.ValidateCreate(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("unexpected error %v", err)
+	}
+	if got := saveWarningsOf(warnings); len(got) != 0 {
+		t.Fatalf("warnings = %q, want no save warning for a Proxmox target", warnings)
+	}
+}
+
+// An update that changes neither save nor the target gives no warning, so
+// the writes of the operator itself (a finalizer, a generated config) add no
+// log line; changing the target gives it again.
+func TestVRouterConfigValidateUpdate_SaveWarningOnlyOnChange(t *testing.T) {
+	v := &VRouterConfigCustomValidator{Client: newTestClient(t, daemonTarget("d1"), kubevirtTargetNamed("kv"))}
+	cfg := &vrouterv1.VRouterConfig{
+		ObjectMeta: metaObj("c1"),
+		Spec:       vrouterv1.VRouterConfigSpec{TargetRef: vrouterv1.NameRef{Name: "d1"}, Save: ptr.To(false)},
+	}
+	same := cfg.DeepCopy()
+	same.Finalizers = []string{vrouterv1.FinalizerName}
+	warnings, err := v.ValidateUpdate(context.Background(), cfg, same)
+	if err != nil {
+		t.Fatalf("unexpected error %v", err)
+	}
+	if got := saveWarningsOf(warnings); len(got) != 0 {
+		t.Fatalf("unchanged update: warnings = %q, want no save warning", warnings)
+	}
+
+	old := cfg.DeepCopy()
+	old.Spec.TargetRef.Name = "kv"
+	warnings, err = v.ValidateUpdate(context.Background(), old, cfg)
+	if err != nil {
+		t.Fatalf("unexpected error %v", err)
+	}
+	if got := saveWarningsOf(warnings); len(got) != 1 {
+		t.Fatalf("update to a daemon target: warnings = %q, want one save warning", warnings)
+	}
+}
+
+func TestVRouterBindingValidateUpdate_SaveWarningOnlyOnChange(t *testing.T) {
+	tmpl := &vrouterv1.VRouterTemplate{ObjectMeta: metaObj("tmpl1")}
+	cl := newTestClient(t, tmpl, kubevirtTargetNamed("kv"), daemonTarget("d1"))
+	v := &VRouterBindingCustomValidator{Client: cl}
+	binding := &vrouterv1.VRouterBinding{
+		ObjectMeta: metaObj("b1"),
+		Spec: vrouterv1.VRouterBindingSpec{
+			TemplateRefs: []vrouterv1.NameRef{{Name: "tmpl1"}},
+			TargetRefs:   []vrouterv1.NameRef{{Name: "kv"}, {Name: "d1"}},
+			Save:         ptr.To(false),
+		},
+	}
+	same := binding.DeepCopy()
+	same.Finalizers = []string{vrouterv1.FinalizerName}
+	warnings, err := v.ValidateUpdate(context.Background(), binding, same)
+	if err != nil {
+		t.Fatalf("unexpected error %v", err)
+	}
+	if got := saveWarningsOf(warnings); len(got) != 0 {
+		t.Fatalf("unchanged update: warnings = %q, want no save warning", warnings)
+	}
+
+	old := binding.DeepCopy()
+	old.Spec.TargetRefs = []vrouterv1.NameRef{{Name: "kv"}}
+	warnings, err = v.ValidateUpdate(context.Background(), old, binding)
+	if err != nil {
+		t.Fatalf("unexpected error %v", err)
+	}
+	if got := saveWarningsOf(warnings); len(got) != 1 || !strings.Contains(got[0], "d1") {
+		t.Fatalf("update that adds a daemon target: warnings = %q, want one save warning for d1", warnings)
+	}
+}

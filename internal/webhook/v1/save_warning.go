@@ -19,6 +19,7 @@ package v1
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -48,4 +49,18 @@ func saveFalseWarnings(ctx context.Context, cl client.Client, save *bool, target
 		}
 	}
 	return warnings
+}
+
+// effectiveSave is the value of a save field with its CRD default of true.
+func effectiveSave(save *bool) bool {
+	return save == nil || *save
+}
+
+// saveWarningNeeded reports whether an update can change the outcome of
+// saveFalseWarnings. Controller-runtime logs every API warning, so the
+// warning must not come back on each write of the operator itself (a
+// finalizer, a generated config); it is given again only when save or the
+// targets change.
+func saveWarningNeeded(oldSave, newSave *bool, oldTargets, newTargets []client.ObjectKey) bool {
+	return effectiveSave(oldSave) != effectiveSave(newSave) || !slices.Equal(oldTargets, newTargets)
 }

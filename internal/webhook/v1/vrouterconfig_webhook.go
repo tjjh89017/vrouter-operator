@@ -110,7 +110,11 @@ func (v *VRouterConfigCustomValidator) ValidateUpdate(ctx context.Context, oldOb
 	if err := validateVRouterConfig(ctx, v.Client, vrouterconfig); err != nil {
 		return nil, err
 	}
-	warnings := configSaveWarnings(ctx, v.Client, vrouterconfig)
+	var warnings admission.Warnings
+	if saveWarningNeeded(oldObj.Spec.Save, newObj.Spec.Save,
+		[]client.ObjectKey{configTargetKey(oldObj)}, []client.ObjectKey{configTargetKey(newObj)}) {
+		warnings = configSaveWarnings(ctx, v.Client, vrouterconfig)
+	}
 	if configTargetKey(oldObj) == configTargetKey(newObj) {
 		return warnings, nil
 	}
