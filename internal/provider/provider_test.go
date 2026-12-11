@@ -374,24 +374,24 @@ func TestNew_EndpointProbesOption(t *testing.T) {
 			}, nil
 		},
 		"proxmox": func(addr string) (*vrouterv1.VRouterTarget, []client.Object) {
-			return &vrouterv1.VRouterTarget{
+			target := &vrouterv1.VRouterTarget{
 				ObjectMeta: metav1.ObjectMeta{Name: "target1", Namespace: "default"},
 				Spec: vrouterv1.VRouterTargetSpec{Provider: vrouterv1.ProviderConfig{
 					Type:    vrouterv1.ProviderProxmox,
 					Proxmox: &vrouterv1.ProxmoxConfig{VMID: 100, ClusterRef: vrouterv1.NameRef{Name: "cluster1"}},
 				}},
 				Status: vrouterv1.VRouterTargetStatus{ProxmoxNode: "nodeA"},
-			}, []client.Object{
-				&corev1.Secret{
-					ObjectMeta: metav1.ObjectMeta{Name: "pve-creds", Namespace: "default"},
-					Data:       map[string][]byte{"api-token-id": []byte("id"), "api-token-secret": []byte("secret")},
-				},
-				&vrouterv1.ProxmoxCluster{
-					ObjectMeta: metav1.ObjectMeta{Name: "cluster1", Namespace: "default"},
-					Spec: vrouterv1.ProxmoxClusterSpec{Endpoints: []string{"http://" + addr},
-						CredentialsRef: vrouterv1.SecretReference{Name: "pve-creds"}},
-				},
 			}
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "pve-creds", Namespace: "default"},
+				Data:       map[string][]byte{"api-token-id": []byte("id"), "api-token-secret": []byte("secret")},
+			}
+			cluster := &vrouterv1.ProxmoxCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "cluster1", Namespace: "default"},
+				Spec: vrouterv1.ProxmoxClusterSpec{Endpoints: []string{"http://" + addr},
+					CredentialsRef: vrouterv1.SecretReference{Name: "pve-creds"}},
+			}
+			return target, []client.Object{secret, cluster}
 		},
 	}
 	for name, build := range targets {
