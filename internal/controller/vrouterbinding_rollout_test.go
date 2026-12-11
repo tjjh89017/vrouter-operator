@@ -658,6 +658,14 @@ func markConfigFailed(t *testing.T, cl client.Client, targetName string) { //nol
 		t.Fatalf("get VRouterConfig b.%s: %v", targetName, err)
 	}
 	cfg.Status.Phase = vrouterv1.PhaseFailed
+	cfg.Status.ObservedGeneration = cfg.Generation
+	meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
+		Type:               vrouterv1.ConditionApplied,
+		Status:             metav1.ConditionFalse,
+		Reason:             "ConfigFailed",
+		Message:            "apply script exited with code 1",
+		ObservedGeneration: cfg.Generation,
+	})
 	if err := cl.Status().Update(ctx, &cfg); err != nil {
 		t.Fatalf("update VRouterConfig b.%s status: %v", targetName, err)
 	}
