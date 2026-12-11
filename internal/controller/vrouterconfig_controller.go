@@ -295,9 +295,13 @@ func (r *VRouterConfigReconciler) onChange(ctx context.Context, _ ctrl.Request, 
 		return r.waitForEndpoint(ctx, cfg, dispatchDue(cfg, &target), unreachable)
 	}
 	// Any other outcome, an error answer too, shows that the endpoint
-	// answers again.
-	if clearErr := r.clearEndpointUnreachable(ctx, cfg); clearErr != nil {
-		return ctrl.Result{}, errors.Join(err, clearErr)
+	// answers again. A reconcile that goes on to the readiness check removes
+	// the report after that check: an endpoint that answers the VM status
+	// and not the guest agent calls keeps its report without two writes.
+	if err != nil || !running {
+		if clearErr := r.clearEndpointUnreachable(ctx, cfg); clearErr != nil {
+			return ctrl.Result{}, errors.Join(err, clearErr)
+		}
 	}
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("check VM running: %w", err)
@@ -337,6 +341,11 @@ func (r *VRouterConfigReconciler) checkReadyAndDispatch(ctx context.Context, cfg
 	cancel()
 	if unreachable, ok := asUnreachable(err); ok {
 		return r.waitForEndpoint(ctx, cfg, dispatchDue(cfg, target), unreachable)
+	}
+	// Any other outcome, an error answer too, shows that the endpoint
+	// answers again.
+	if clearErr := r.clearEndpointUnreachable(ctx, cfg); clearErr != nil {
+		return ctrl.Result{}, errors.Join(err, clearErr)
 	}
 	if err != nil {
 		return r.handleCheckReadyFailure(ctx, cfg, err)

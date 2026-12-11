@@ -26,9 +26,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 )
 
 // isHeld reports whether the endpoint of rawURL is held, without taking a
@@ -115,56 +121,154 @@ func TestCallerDeadlineDuringAnUpgradeIsNotHeld(t *testing.T) {
 	}
 }
 
-// A probe of an address that accepts and never completes the TLS handshake
-// ends at the connect bound of the registry, well before the request
-// timeout, and the endpoint stays held.
-func TestProbeConnectIsBounded(t *testing.T) {
+// Every request, the first one and a probe, to an address that accepts and
+// never completes the TLS handshake ends at the connect bound of the
+// registry, well before the request timeout. The cause says that no
+// connection was made, and the endpoint stays held.
+func TestConnectIsBounded(t *testing.T) {
 	silent := newSilentListener(t)
 	c := newClock()
-	r := NewRegistry(Options{Now: c.Now, ProbeConnectTimeout: 200 * time.Millisecond})
-	u, _ := url.Parse(silent.url())
-	a, err := r.Begin(context.Background(), Key(u))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = a.End(context.Background(), Failed, &TimeoutError{After: 30 * time.Second})
-	c.Advance(HoldInitial)
-
-	start := time.Now()
-	err = get(context.Background(), gatedClient(r, 30*time.Second, nil), silent.url())
-	took := time.Since(start)
-	var unreachable *UnreachableError
-	if !errors.As(err, &unreachable) || unreachable.Skipped() {
-		t.Fatalf("probe: %v, want an unreachable error of a sent call", err)
-	}
-	var timeout *TimeoutError
-	if !errors.As(err, &timeout) || !timeout.Connect {
-		t.Fatalf("probe: %v, want the connect bound as its error", err)
-	}
-	if took < 200*time.Millisecond || took > 5*time.Second {
-		t.Fatalf("probe took %v, want about the 200ms connect bound", took)
-	}
-	if unreachable.Cause != "no answer within 30s" {
-		t.Fatalf("cause %q, want the cause of the first failed call", unreachable.Cause)
-	}
-	if !isHeld(t, r, silent.url()) {
-		t.Fatal("the endpoint is not held after a failed probe")
+	r := NewRegistry(Options{Now: c.Now, ConnectTimeout: 200 * time.Millisecond})
+	for _, call := range []string{"first request", "probe"} {
+		start := time.Now()
+		err := get(context.Background(), gatedClient(r, 30*time.Second, nil), silent.url())
+		took := time.Since(start)
+		var unreachable *UnreachableError
+		if !errors.As(err, &unreachable) || unreachable.Skipped() {
+			t.Fatalf("%s: %v, want an unreachable error of a sent call", call, err)
+		}
+		var timeout *TimeoutError
+		if !errors.As(err, &timeout) || !timeout.Connect {
+			t.Fatalf("%s: %v, want the connect bound as its error", call, err)
+		}
+		if took < 200*time.Millisecond || took > 5*time.Second {
+			t.Fatalf("%s took %v, want about the 200ms connect bound", call, took)
+		}
+		if unreachable.Cause != "no connection within 200ms" {
+			t.Fatalf("%s: cause %q, want %q", call, unreachable.Cause, "no connection within 200ms")
+		}
+		if !isHeld(t, r, silent.url()) {
+			t.Fatalf("the endpoint is not held after the %s", call)
+		}
+		c.Advance(HoldMax)
 	}
 }
 
-// A request that is not a probe may spend its timeout on the connection
-// set-up: the connect bound is for probes only.
-func TestConnectBoundIsForProbesOnly(t *testing.T) {
+// A request timeout shorter than the connect bound that ends a request
+// before it connected gives the cause "no connection"; one that ends a
+// request on a connection gives "no answer".
+func TestTimeoutCauseTellsConnectionFromAnswer(t *testing.T) {
 	silent := newSilentListener(t)
-	r := NewRegistry(Options{ProbeConnectTimeout: 50 * time.Millisecond})
-	start := time.Now()
-	err := get(context.Background(), gatedClient(r, 400*time.Millisecond, nil), silent.url())
-	var timeout *TimeoutError
-	if !errors.As(err, &timeout) || timeout.Connect || timeout.After != 400*time.Millisecond {
-		t.Fatalf("first request: %v, want the request timeout as its error", err)
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+	for _, tc := range []struct{ url, cause string }{
+		{silent.url(), "no connection within 400ms"},
+		{srv.URL, "no answer within 400ms"},
+	} {
+		r := NewRegistry(Options{ConnectTimeout: 5 * time.Second})
+		err := get(context.Background(), gatedClient(r, 400*time.Millisecond, nil), tc.url)
+		var u *UnreachableError
+		if !errors.As(err, &u) || u.Cause != tc.cause {
+			t.Fatalf("request to %s: %v, want an unreachable error with cause %q", tc.url, err, tc.cause)
+		}
 	}
-	if took := time.Since(start); took < 400*time.Millisecond {
-		t.Fatalf("first request ended after %v, before its timeout", took)
+}
+
+// logLines returns a context whose logger appends each line to lines.
+func logLines(lines *[]string) context.Context {
+	var mu sync.Mutex
+	log := funcr.New(func(prefix, args string) {
+		mu.Lock()
+		defer mu.Unlock()
+		*lines = append(*lines, args)
+	}, funcr.Options{})
+	return logr.NewContext(context.Background(), log)
+}
+
+// The log line of a newly held endpoint names the stage that the connection
+// set-up of the failed request reached, with its time. The error and its
+// cause do not carry it, so the status message of a config stays the same
+// for the whole outage.
+func TestUnreachableLogNamesTheStage(t *testing.T) {
+	silent := newSilentListener(t)
+	refused, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refusedURL := "http://" + refused.Addr().String()
+	_ = refused.Close()
+	for _, tc := range []struct {
+		url       string
+		want, not []string
+	}{
+		{silent.url(), []string{`"stage"="connect done after `, ", TLS started after "}, []string{"TLS done"}},
+		{refusedURL, []string{`"stage"="connect done failed after `}, []string{"TLS"}},
+	} {
+		var lines []string
+		r := NewRegistry(Options{ConnectTimeout: 200 * time.Millisecond})
+		err := get(logLines(&lines), gatedClient(r, 30*time.Second, nil), tc.url)
+		if !errors.Is(err, ErrUnreachable) {
+			t.Fatalf("request to %s: %v, want unreachable", tc.url, err)
+		}
+		if strings.Contains(err.Error(), "after ") {
+			t.Fatalf("the error carries the stage: %v", err)
+		}
+		var held string
+		for _, l := range lines {
+			if strings.Contains(l, "endpoint unreachable") {
+				held = l
+			}
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(held, w) {
+				t.Fatalf("log line %q of %s, want %q in it", held, tc.url, w)
+			}
+		}
+		for _, n := range tc.not {
+			if strings.Contains(held, n) {
+				t.Fatalf("log line %q of %s, want no %q in it", held, tc.url, n)
+			}
+		}
+	}
+}
+
+// A server that accepts the TCP connection and resets it at once is held
+// over https, where the reset ends the TLS handshake before a connection
+// exists, with the cause "connection reset". Over plain http the request
+// was sent on a connection: the endpoint is alive and is not held.
+func TestAcceptAndResetCause(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetLinger(0)
+			}
+			_, _ = c.Read(make([]byte, 1))
+			_ = c.Close()
+		}
+	}()
+	r := NewRegistry(Options{})
+	err = get(context.Background(), gatedClient(r, 2*time.Second, nil), "https://"+ln.Addr().String()+"/x")
+	var u *UnreachableError
+	if !errors.As(err, &u) || u.Cause != "connection reset" {
+		t.Fatalf("https: %v, want an unreachable error with cause %q", err, "connection reset")
+	}
+	plain := "http://" + ln.Addr().String() + "/x"
+	if err := get(context.Background(), gatedClient(r, 2*time.Second, nil), plain); err == nil || errors.Is(err, ErrUnreachable) {
+		t.Fatalf("http: %v, want the reset error, not unreachable", err)
+	}
+	if isHeld(t, r, plain) {
+		t.Fatal("http: a server that resets a sent request is held")
 	}
 }
 
@@ -245,6 +349,8 @@ func TestDescribeCause(t *testing.T) {
 		{errors.New(`Get "https://10.0.0.1:8006/api2/json": net/http: TLS handshake timeout`), "TLS handshake timeout"},
 		{errors.New(`rpc error: code = Unavailable desc = connection error: desc = "transport: Error while dialing: dial tcp 10.0.0.9:50051: connect: connection refused"`), "connection refused"},
 		{errors.New("dial tcp 10.0.0.1:8006: i/o timeout"), "connection timed out"},
+		{&net.OpError{Op: "read", Err: os.NewSyscallError("read", syscall.ECONNRESET)}, "connection reset"},
+		{errors.New("read tcp 10.0.0.2:1->10.0.0.1:8006: read: connection reset by peer"), "connection reset"},
 		{errors.New("something else at 10.0.0.1"), "no answer"},
 	} {
 		if got := describeCause(tc.err); got != tc.want {

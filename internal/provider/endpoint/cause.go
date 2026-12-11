@@ -28,8 +28,9 @@ import (
 // TimeoutError is a call that a bound of the gate or of the caller ended
 // before the endpoint connected or answered.
 type TimeoutError struct {
-	// Connect is set when the bound ended the connection set-up, the dial
-	// and the TLS handshake; otherwise it ended the wait for the answer.
+	// Connect is set when the call had no connection when the bound ended
+	// it: the name lookup, the TCP connect or the TLS handshake was not done.
+	// Otherwise the bound ended the wait for the answer.
 	Connect bool
 	// After is the bound.
 	After time.Duration
@@ -58,6 +59,7 @@ const (
 	causeNoHost      = "no such host"
 	causeNoRoute     = "no route to host"
 	causeUnreachable = "network is unreachable"
+	causeReset       = "connection reset"
 )
 
 // causeTexts are the stable texts of the network errors that the error
@@ -69,6 +71,7 @@ var causeTexts = []struct{ find, cause string }{
 	{causeNoHost, causeNoHost},
 	{causeNoRoute, causeNoRoute},
 	{causeUnreachable, causeUnreachable},
+	{"connection reset by peer", causeReset},
 	{"i/o timeout", "connection timed out"},
 	{"deadline exceeded", "no answer in time"},
 }

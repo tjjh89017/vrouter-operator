@@ -33,6 +33,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-logr/logr"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -44,7 +45,10 @@ const (
 	HoldInitial = 15 * time.Second
 	// HoldMax caps the hold, which doubles after each failed probe. It bounds
 	// how late a recovered endpoint is used again: at most two minutes, two
-	// polls of a VRouterTarget.
+	// polls of a VRouterTarget. It is also how long the record of an endpoint
+	// stays after its first answer: a call that gets no answer in that time
+	// continues the outage with the doubled hold, so an endpoint that answers
+	// some requests and not others does not start at HoldInitial each time.
 	HoldMax = 2 * time.Minute
 	// ProbeLease bounds how long one probe may keep the other calls waiting.
 	// It is longer than the longest single gated call (a 30 s request or pod
@@ -52,12 +56,12 @@ const (
 	// lease; a probe that never reports its end does not block the endpoint
 	// for ever.
 	ProbeLease = 45 * time.Second
-	// ProbeConnectTimeout bounds the connection set-up of a probe, the dial
-	// and the TLS handshake, which a normal request may spend up to its full
-	// timeout on. A working endpoint connects within a second; a probe of an
-	// address that drops packets holds the worker of the prober only this
-	// long, once per hold.
-	ProbeConnectTimeout = 10 * time.Second
+	// ConnectTimeout bounds the connection set-up of every gated request: the
+	// name lookup, the TCP connect and the TLS handshake. A working endpoint
+	// connects within a second; without this bound a request to an address
+	// that drops packets spends its full timeout before the endpoint is held,
+	// and each probe of it costs the prober as long again.
+	ConnectTimeout = 10 * time.Second
 	// RecordIdleTTL is how long the record of an endpoint stays when no call
 	// asks for the endpoint. The keys come from user input (Proxmox
 	// endpoints, kubeconfig servers, daemon addresses), so a record of an
@@ -118,11 +122,11 @@ func (e *UnreachableError) Skipped() bool { return e.Err == nil }
 // Options sets the time values of a Registry. A zero field takes the
 // package default; tests set short values and a simulated clock.
 type Options struct {
-	Now                 func() time.Time
-	HoldInitial         time.Duration
-	HoldMax             time.Duration
-	ProbeLease          time.Duration
-	ProbeConnectTimeout time.Duration
+	Now            func() time.Time
+	HoldInitial    time.Duration
+	HoldMax        time.Duration
+	ProbeLease     time.Duration
+	ConnectTimeout time.Duration
 }
 
 // Registry keeps the state of the endpoints that did not answer. One
@@ -138,7 +142,7 @@ type Registry struct {
 }
 
 // state is the record of one endpoint that did not answer. An endpoint that
-// answers has no record.
+// answers has no record, except for HoldMax after its first answer.
 type state struct {
 	since   time.Time
 	retryAt time.Time
@@ -151,6 +155,9 @@ type state struct {
 	// lastUsed is the last time a call asked for or reported on the
 	// endpoint.
 	lastUsed time.Time
+	// answeredAt is when a call got an answer after the outage; zero while
+	// the endpoint is held. Calls are sent while it is set.
+	answeredAt time.Time
 }
 
 // NewRegistry returns an empty Registry.
@@ -167,8 +174,8 @@ func NewRegistry(opts Options) *Registry {
 	if opts.ProbeLease <= 0 {
 		opts.ProbeLease = ProbeLease
 	}
-	if opts.ProbeConnectTimeout <= 0 {
-		opts.ProbeConnectTimeout = ProbeConnectTimeout
+	if opts.ConnectTimeout <= 0 {
+		opts.ConnectTimeout = ConnectTimeout
 	}
 	return &Registry{opts: opts, states: map[string]*state{}, lastSweep: opts.Now()}
 }
@@ -197,6 +204,9 @@ type Attempt struct {
 	key   string
 	probe bool
 	start time.Time
+	// stage tells how far the connection set-up of the call came; the
+	// transport sets it before End.
+	stage string
 }
 
 // Probe reports whether the call is the probe of a held endpoint. A nil
@@ -216,11 +226,13 @@ func (r *Registry) Begin(ctx context.Context, key string) (*Attempt, error) {
 	defer r.mu.Unlock()
 	now := r.opts.Now()
 	r.sweep(now)
-	st := r.states[key]
-	if st == nil {
+	st := r.record(key, now)
+	if st != nil {
+		st.lastUsed = now
+	}
+	if st == nil || !st.answeredAt.IsZero() {
 		return &Attempt{r: r, key: key, start: now}, nil
 	}
-	st.lastUsed = now
 	held := func(retryAt time.Time) error {
 		return &UnreachableError{Endpoint: key, Since: st.since, Cause: st.cause, RetryAt: retryAt}
 	}
@@ -234,8 +246,8 @@ func (r *Registry) Begin(ctx context.Context, key string) (*Attempt, error) {
 	return &Attempt{r: r, key: key, probe: true, start: now}, nil
 }
 
-// Check returns an *UnreachableError while key has a record, that is from
-// the first failed call until a call gets an answer, and nil otherwise. It
+// Check returns an *UnreachableError while key is held, that is from the
+// first failed call until a call gets an answer, and nil otherwise. It
 // sends nothing and takes no probe. A caller that does not probe uses it
 // before a call whose requests cannot carry its context, such as the API
 // discovery of a client, so that such a call does not probe for it. A nil
@@ -246,6 +258,18 @@ func (r *Registry) Check(key string) error {
 	}
 	_, err := r.Begin(WithoutProbes(context.Background()), key)
 	return err
+}
+
+// record returns the record of key, or nil when it has none. It drops the
+// record of an endpoint that answered at least HoldMax ago. r.mu must be
+// held.
+func (r *Registry) record(key string, now time.Time) *state {
+	st := r.states[key]
+	if st != nil && !st.answeredAt.IsZero() && now.Sub(st.answeredAt) >= r.opts.HoldMax {
+		delete(r.states, key)
+		return nil
+	}
+	return st
 }
 
 // sweep drops the records that no call used for RecordIdleTTL. It walks the
@@ -289,15 +313,16 @@ func (a *Attempt) End(ctx context.Context, outcome Outcome, err error) error {
 	defer r.mu.Unlock()
 	now := r.opts.Now()
 	log := logf.FromContext(ctx)
-	st := r.states[a.key]
+	st := r.record(a.key, now)
 	ownsProbe := st != nil && a.probe && st.probeStart.Equal(a.start)
 	if st != nil {
 		st.lastUsed = now
 	}
 	switch outcome {
 	case Reached:
-		if st != nil {
-			delete(r.states, a.key)
+		if st != nil && st.answeredAt.IsZero() {
+			st.answeredAt = now
+			st.probeStart = time.Time{}
 			log.Info("endpoint reachable again", "endpoint", a.key,
 				"downFor", now.Sub(st.since).Round(time.Second).String())
 		}
@@ -314,8 +339,16 @@ func (a *Attempt) End(ctx context.Context, outcome Outcome, err error) error {
 		st = &state{since: a.start, hold: r.opts.HoldInitial, retryAt: now.Add(r.opts.HoldInitial),
 			cause: describeCause(err), lastUsed: now}
 		r.states[a.key] = st
-		log.Info("endpoint unreachable; calls to it fail at once until it answers a probe",
-			"endpoint", a.key, "cause", st.cause, "retryAt", st.retryAt.UTC().Format(time.RFC3339))
+		a.logUnreachable(log, st)
+	case !st.answeredAt.IsZero():
+		// The endpoint answered a call less than HoldMax ago and fails
+		// again: the outage goes on, with its start, its cause and a doubled
+		// hold.
+		st.answeredAt = time.Time{}
+		st.hold = min(2*st.hold, r.opts.HoldMax)
+		st.retryAt = now.Add(st.hold)
+		st.probeStart = time.Time{}
+		a.logUnreachable(log, st)
 	case ownsProbe:
 		st.hold = min(2*st.hold, r.opts.HoldMax)
 		st.retryAt = now.Add(st.hold)
@@ -327,6 +360,18 @@ func (a *Attempt) End(ctx context.Context, outcome Outcome, err error) error {
 	// A call that started before the endpoint was marked keeps the episode
 	// and its hold.
 	return &UnreachableError{Endpoint: a.key, Since: st.since, Cause: st.cause, RetryAt: st.retryAt, Err: err}
+}
+
+// logUnreachable logs that the endpoint of a is held, with the stage that
+// the connection set-up of the failed call reached.
+func (a *Attempt) logUnreachable(log logr.Logger, st *state) {
+	stage := a.stage
+	if stage == "" {
+		stage = "not traced"
+	}
+	log.Info("endpoint unreachable; calls to it fail at once until it answers a probe",
+		"endpoint", a.key, "downSince", st.since.UTC().Format(time.RFC3339), "cause", st.cause,
+		"stage", stage, "retryAt", st.retryAt.UTC().Format(time.RFC3339))
 }
 
 // IsTLSFailure reports whether err is a failure of the TLS handshake that
