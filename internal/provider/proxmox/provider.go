@@ -109,17 +109,30 @@ func (p *Provider) authHeader() string {
 	return fmt.Sprintf("PVEAPIToken=%s=%s", p.tokenID, p.tokenSecret)
 }
 
+// sendRule says whether a request may reach the guest more than once.
+type sendRule int
+
+const (
+	// sendOnce is a request with an effect on the guest that must not run
+	// twice: the start of the apply script, and a file write that the start
+	// reads. Once such a request reached an endpoint, it can have run even
+	// when its answer was lost; every endpoint reaches the same guest.
+	sendOnce sendRule = iota
+	// safeToRepeat is a request that has no effect on the guest, or one
+	// that a second run leaves the same: a GET, the agent ping, a command
+	// that only reads, and the removal of files that no run uses.
+	safeToRepeat
+)
+
 // tryDo sends method+path+payload to each endpoint in order, stopping at the
 // first endpoint that responds (even with an HTTP error). Returns body and
-// HTTP status code. A GET goes to the next endpoint after any network
-// error. Every other method can have run on the guest once its request
-// reached an endpoint: an agent exec whose answer was lost has started its
-// command, and sending it to the next endpoint, which reaches the same
-// guest, would start it twice. Such a request goes to the next endpoint only
-// when it got no connection to the current one: the dial failed, or the gate
-// of the client held the endpoint. When every endpoint failed, the error is
-// endpoint.Combine of their errors.
-func (p *Provider) tryDo(ctx context.Context, method, path string, payload []byte) ([]byte, int, error) {
+// HTTP status code. A request that is safeToRepeat goes to the next endpoint
+// after any network error, and the transport may send it again on a new
+// connection when the server closed a kept-alive one. A sendOnce request
+// goes to the next endpoint only when it got no connection to the current
+// one: the dial failed, or the gate of the client held the endpoint. When
+// every endpoint failed, the error is endpoint.Combine of their errors.
+func (p *Provider) tryDo(ctx context.Context, method, path string, payload []byte, rule sendRule) ([]byte, int, error) {
 	if p.noEndpointProbes {
 		ctx = endpoint.WithoutProbes(ctx)
 	}
@@ -141,6 +154,9 @@ func (p *Provider) tryDo(ctx context.Context, method, path string, payload []byt
 		if payload != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
+		if rule == safeToRepeat {
+			MarkRepeatable(req)
+		}
 
 		resp, err := p.httpClient.Do(req)
 		if err == nil {
@@ -152,11 +168,20 @@ func (p *Provider) tryDo(ctx context.Context, method, path string, payload []byt
 			}
 		}
 		errs = append(errs, err)
-		if method != http.MethodGet && connected.Load() {
+		if rule == sendOnce && connected.Load() {
 			return nil, 0, fmt.Errorf("%s %s may have run on %s, not sent to another endpoint: %w", method, path, ep, err)
 		}
 	}
 	return nil, 0, fmt.Errorf("all endpoints failed: %w", endpoint.Combine(errs))
+}
+
+// MarkRepeatable lets the Go transport send req again on a new connection
+// when the server closed a kept-alive connection before it answered. The
+// transport does this for a GET on its own, and for any other method only
+// when the request has an Idempotency-Key header; a nil value marks the
+// request and sends no header.
+func MarkRepeatable(req *http.Request) {
+	req.Header["Idempotency-Key"] = nil
 }
 
 // WithoutEndpointProbes makes p never probe a held endpoint: after the hold,
@@ -170,7 +195,7 @@ func (p *Provider) WithoutEndpointProbes() *Provider {
 // get is a convenience wrapper around tryDo for GET requests.
 // Non-2xx responses are returned as errors.
 func (p *Provider) get(ctx context.Context, path string) ([]byte, error) {
-	body, status, err := p.tryDo(ctx, http.MethodGet, path, nil)
+	body, status, err := p.tryDo(ctx, http.MethodGet, path, nil, safeToRepeat)
 	if err != nil {
 		return nil, err
 	}
@@ -182,8 +207,8 @@ func (p *Provider) get(ctx context.Context, path string) ([]byte, error) {
 
 // post is a convenience wrapper around tryDo for POST requests.
 // Non-2xx responses are returned as errors.
-func (p *Provider) post(ctx context.Context, path string, payload []byte) ([]byte, error) {
-	body, status, err := p.tryDo(ctx, http.MethodPost, path, payload)
+func (p *Provider) post(ctx context.Context, path string, payload []byte, rule sendRule) ([]byte, error) {
+	body, status, err := p.tryDo(ctx, http.MethodPost, path, payload, rule)
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +263,7 @@ func (p *Provider) IsVMRunning(ctx context.Context) (bool, error) {
 	}
 
 	path := fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/status/current", node, p.vmid)
-	body, status, err := p.tryDo(ctx, http.MethodGet, path, nil)
+	body, status, err := p.tryDo(ctx, http.MethodGet, path, nil, safeToRepeat)
 	if err != nil {
 		return false, fmt.Errorf("VM status: %w", err)
 	}
@@ -274,7 +299,7 @@ func (p *Provider) CheckReady(ctx context.Context) error {
 		return fmt.Errorf("QGA not responding: %w", err)
 	}
 
-	pid, err := p.agentExec(ctx, node, []string{
+	pid, err := p.agentExec(ctx, node, safeToRepeat, []string{
 		"/usr/bin/systemctl", "show", "-p", "SubState", "--value", qga.VyOSService,
 	})
 	if err != nil {
@@ -383,7 +408,7 @@ func (p *Provider) ExecScript(ctx context.Context, config, commands string, save
 		p.removeScript(ctx, node, scriptPath)
 		return 0, err
 	}
-	pid, err := p.agentExec(ctx, node, []string{"/bin/vbash", scriptPath})
+	pid, err := p.agentExec(ctx, node, sendOnce, []string{"/bin/vbash", scriptPath})
 	if err != nil {
 		p.removeScript(ctx, node, scriptPath)
 		return 0, err
@@ -394,7 +419,7 @@ func (p *Provider) ExecScript(ctx context.Context, config, commands string, save
 // removeScript removes a script file that no run will start, best effort.
 // The stale-file sweep of a later apply script removes it if this fails.
 func (p *Provider) removeScript(ctx context.Context, node, scriptPath string) {
-	_, _ = p.agentExec(ctx, node, []string{"/bin/rm", "-f", "--", scriptPath})
+	_, _ = p.agentExec(ctx, node, safeToRepeat, []string{"/bin/rm", "-f", "--", scriptPath})
 }
 
 // execScriptInParts renders the apply script for a transfer in parts,
@@ -427,7 +452,7 @@ func (p *Provider) execScriptInParts(ctx context.Context, config, commands strin
 			return 0, qga.TransferError(tctx, fmt.Errorf("agent/file-write part %d of %d: %w", i+1, len(chunks), err))
 		}
 	}
-	pid, err := p.agentExec(tctx, node, tr.StartArgs(parts))
+	pid, err := p.agentExec(tctx, node, sendOnce, tr.StartArgs(parts))
 	if err != nil {
 		p.removeFiles(ctx, node, tr.CleanupArgs(parts))
 		return 0, qga.TransferError(tctx, err)
@@ -441,7 +466,7 @@ func (p *Provider) execScriptInParts(ctx context.Context, config, commands strin
 func (p *Provider) removeFiles(ctx context.Context, node string, argv []string) {
 	cctx, cancel := qga.CleanupContext(ctx)
 	defer cancel()
-	_, _ = p.agentExec(cctx, node, argv)
+	_, _ = p.agentExec(cctx, node, safeToRepeat, argv)
 }
 
 // GetExecStatus polls the result of a previously started script.
@@ -471,7 +496,7 @@ func (p *Provider) GetExecStatus(ctx context.Context, pid int64) (*providertypes
 
 // agentPing pings the QEMU guest agent to verify it is responsive.
 func (p *Provider) agentPing(ctx context.Context, node string) error {
-	_, err := p.post(ctx, fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/ping", node, p.vmid), nil)
+	_, err := p.post(ctx, fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/ping", node, p.vmid), nil, safeToRepeat)
 	return err
 }
 
@@ -484,9 +509,12 @@ func fileWritePayload(path string, content []byte) ([]byte, error) {
 	})
 }
 
-// agentFileWrite sends a fileWritePayload body to the agent file-write endpoint.
+// agentFileWrite sends a fileWritePayload body to the agent file-write
+// endpoint. The file is read by the start of the apply script that follows,
+// so a write whose answer was lost is not sent again: a second write still
+// running could change the file under the start.
 func (p *Provider) agentFileWrite(ctx context.Context, node string, payload []byte) error {
-	_, err := p.post(ctx, fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/file-write", node, p.vmid), payload)
+	_, err := p.post(ctx, fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/file-write", node, p.vmid), payload, sendOnce)
 	return err
 }
 
@@ -506,14 +534,15 @@ func (p *Provider) agentFilePartWrite(ctx context.Context, node, path string, da
 }
 
 // agentExec runs a command asynchronously on the guest and returns the PID.
-func (p *Provider) agentExec(ctx context.Context, node string, command []string) (int64, error) {
+// rule says whether the command may run twice.
+func (p *Provider) agentExec(ctx context.Context, node string, rule sendRule, command []string) (int64, error) {
 	payload, err := json.Marshal(map[string]any{
 		"command": command,
 	})
 	if err != nil {
 		return 0, err
 	}
-	body, err := p.post(ctx, fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec", node, p.vmid), payload)
+	body, err := p.post(ctx, fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec", node, p.vmid), payload, rule)
 	if err != nil {
 		return 0, err
 	}

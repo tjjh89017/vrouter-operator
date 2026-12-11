@@ -507,6 +507,8 @@ func (r *ProxmoxClusterReconciler) fetchGuestUptime(ctx context.Context, cluster
 		}
 		req.Header.Set("Authorization", authHeader)
 		req.Header.Set("Content-Type", "application/json")
+		// The command only reads, so it may run again.
+		proxmox.MarkRepeatable(req)
 		resp, err := httpClient.Do(req)
 		if err != nil {
 			errs = append(errs, err)
