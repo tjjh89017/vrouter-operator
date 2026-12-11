@@ -337,8 +337,8 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 		Expect(err).NotTo(HaveOccurred())
 		Expect(applyManifest(kubeconfigSecretManifest(deadSecret, silentKubeconfig))).To(Succeed())
 		Expect(applyManifest(kubeconfigSecretManifest(liveSecret, validKubeconfig))).To(Succeed())
-		Expect(applyManifest(externalTargetManifest(deadTarget, deadSecret, extKubeconfigKey))).To(Succeed())
-		Expect(applyManifest(externalTargetManifest(liveTarget, liveSecret, extKubeconfigKey))).To(Succeed())
+		Expect(applyManifest(externalTargetManifest(deadTarget, extLocalNS, deadSecret, extKubeconfigKey))).To(Succeed())
+		Expect(applyManifest(externalTargetManifest(liveTarget, extLocalNS, liveSecret, extKubeconfigKey))).To(Succeed())
 
 		By("creating the config behind the silent server first, then the config behind the working server")
 		Expect(applyManifest(vrouterConfigManifest(deadConfig, extLocalNS, deadTarget, "vre2esilent"))).To(Succeed())
