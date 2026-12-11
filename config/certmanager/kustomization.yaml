@@ -1,7 +1,10 @@
 resources:
 - issuer.yaml
 - certificate-webhook.yaml
-- certificate-metrics.yaml
+# [METRICS-WITH-CERTS] Uncomment together with cert_metrics_manager_patch.yaml
+# and the metrics-certs replacements in config/default/kustomization.yaml;
+# nothing else uses the metrics-server-cert Secret.
+#- certificate-metrics.yaml
 
 configurations:
 - kustomizeconfig.yaml
