@@ -757,18 +757,21 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 		log.Info("config apply failed", "exitCode", status.ExitCode, "signal", status.Signal, "marker", marker, "stderr", status.Stderr)
 	}
 	pid := cfg.Status.ExecPID
+	now := metav1.NewTime(r.now())
 	return ctrl.Result{}, r.forgetAfter(cfg, r.recordFact(ctx, cfg, "record exec result",
 		func(c *vrouterv1.VRouterConfig, retry bool) bool {
 			if retry && c.Status.ExecPID != pid {
 				return false
 			}
-			setExecResult(c, status, marker, markerFailed)
+			setExecResult(c, status, marker, markerFailed, now)
 			return true
 		}))
 }
 
-// setExecResult writes the result of the exec that just exited into c.
-func setExecResult(c *vrouterv1.VRouterConfig, status *providertypes.ExecStatus, marker string, markerFailed bool) {
+// setExecResult writes the result of the exec that just exited into c; now
+// is the time of the result.
+func setExecResult(c *vrouterv1.VRouterConfig, status *providertypes.ExecStatus, marker string, markerFailed bool,
+	now metav1.Time) {
 	c.Status.ExecPID = 0
 	c.Status.ExecStartedTime = nil
 	meta.RemoveStatusCondition(&c.Status.Conditions, vrouterv1.ConditionApplyDeferred)
@@ -786,7 +789,6 @@ func setExecResult(c *vrouterv1.VRouterConfig, status *providertypes.ExecStatus,
 	// signal ended: it has no exit code, and its output may stop before any
 	// failure marker.
 	if status.Succeeded() && !markerFailed {
-		now := metav1.Now()
 		c.Status.Phase = vrouterv1.PhaseApplied
 		c.Status.LastAppliedTime = &now
 		c.Status.Message = ""
