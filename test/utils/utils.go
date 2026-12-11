@@ -41,7 +41,10 @@ func warnError(err error) {
 	_, _ = fmt.Fprintf(GinkgoWriter, "warning: %v\n", err)
 }
 
-// Run executes the provided command within this context
+// Run runs cmd in the project root and returns its combined stdout and
+// stderr. It changes the working directory of the test process to the
+// project root, and it sets cmd.Env to the environment of the test process
+// plus GO111MODULE=on, so any cmd.Env that the caller set is dropped.
 func Run(cmd *exec.Cmd) (string, error) {
 	dir, _ := GetProjectDir()
 	cmd.Dir = dir
@@ -254,7 +257,8 @@ func GetNonEmptyLines(output string) []string {
 // GetProjectDir returns the project root: the nearest directory at or above
 // the working directory that holds go.mod. `go test` starts each e2e package
 // in its own directory, so the root is found by walking up, not by trimming a
-// fixed package path. Without a go.mod it returns the working directory.
+// fixed package path. Without a go.mod at or above the working directory it
+// returns the working directory and an error.
 func GetProjectDir() (string, error) {
 	wd, err := os.Getwd()
 	if err != nil {
