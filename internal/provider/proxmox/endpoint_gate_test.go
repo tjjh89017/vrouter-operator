@@ -82,7 +82,7 @@ func pingServer(t *testing.T, status int) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	var calls atomic.Int32
 	mux := http.NewServeMux()
-	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/ping", testNode, testVMID), func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc(pingPath, func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(`{"data":{}}`))
@@ -90,6 +90,16 @@ func pingServer(t *testing.T, status int) (*httptest.Server, *atomic.Int32) {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return srv, &calls
+}
+
+// pingPath is the path that pingServer answers.
+var pingPath = fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/ping", testNode, testVMID)
+
+// getPing sends a GET of pingPath through tryDo; a GET goes to the next
+// endpoint after any network error.
+func getPing(p *Provider) error {
+	_, _, err := p.tryDo(context.Background(), http.MethodGet, pingPath, nil)
+	return err
 }
 
 // should skip a silent endpoint at once after its first timeout and serve
@@ -100,7 +110,7 @@ func TestTryDo_HeldEndpointIsSkippedForTheNext(t *testing.T) {
 	srv, calls := pingServer(t, http.StatusOK)
 	p := gatedProvider(endpoint.NewRegistry(endpoint.Options{}), silent, srv.URL)
 
-	if err := p.agentPing(context.Background(), testNode); err != nil {
+	if err := getPing(p); err != nil {
 		t.Fatalf("first ping: %v", err)
 	}
 	start := time.Now()
@@ -127,7 +137,7 @@ func TestTryDo_AllEndpointsHeldGiveTheEarliestRetry(t *testing.T) {
 	second, acceptedSecond := silentEndpoint(t)
 	p := gatedProvider(endpoint.NewRegistry(endpoint.Options{}), first, second)
 
-	err := p.agentPing(context.Background(), testNode)
+	err := getPing(p)
 	var u *endpoint.UnreachableError
 	if !errors.As(err, &u) {
 		t.Fatalf("first ping: %v, want an *UnreachableError", err)
