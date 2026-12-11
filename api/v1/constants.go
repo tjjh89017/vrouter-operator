@@ -36,8 +36,9 @@ const (
 // phase=Applying (reason Applying), when phase=Failed (reasons such as
 // ConfigFailed, ApplyTimeout, ApplyRejected, TransferFailed and
 // ConfigTooLarge), and when phase=Pending because the config is in target
-// conflict (reason TargetConflict) or the router is not ready again after
-// an apply (reason RouterNotReady). A new config has no Applied condition
+// conflict (reason TargetConflict), the router is not ready again after an
+// apply (reason RouterNotReady), or the VM of a local KubeVirt target
+// stopped after an apply (reason VMNotRunning). A new config has no Applied condition
 // until its first dispatch. The condition's observedGeneration is the
 // generation of the spec that the result belongs to: a reader compares it
 // with metadata.generation to tell a result of the current spec from one
