@@ -777,7 +777,7 @@ for _, cfg := range existing.Items {
 
 **Stale reads and writes:** each reconcile reads the VRouterConfig from the informer cache, which can lag behind the status write of the previous reconcile: an event that arrives while `ExecScript` runs queues the config again, and that reconcile can start before the cache has the dispatch's status write. Every write of this controller (status, finalizer) is an `Update` that carries the `resourceVersion` of the copy read in this reconcile, so the API server rejects a write decided from a stale copy, or from a copy that another writer (for example the VRouterBinding controller updating the spec) changed since, with a conflict. A rejected decision is dropped. The controller logs one info line for it (object, the rejected write, the generation) and returns the conflict error, so the manager queues the config again with its rate limiter, and the next reconcile decides again from a newer copy.
 
-Three writes record a fact that cannot be observed again: the record of a dispatch (its pid), the record of an exec result, and the reset to Pending after a busy result (the provider releases a result once it is read, busy or not). On a conflict these are written again on a newer copy read from the cache, with a backoff of about one second in total (10 ms, doubling, 7 steps); a copy with the rejected `resourceVersion` comes from a cache that has not caught up and is skipped. The result and the busy reset are written only while the newer copy still shows the same `execPID`. The dispatch is written only while the newer copy shows no pid and the same status as the copy read in this reconcile; a different status means an earlier reconcile already recorded a dispatch (the stale-cache case), and the record is dropped. A record written after a retry logs one info line. When the budget ends or the newer copy refuses the fact, the conflict is returned as above.
+Three writes record a fact that cannot be observed again: the record of a dispatch (its pid), the record of an exec result, and the reset to Pending after a busy result (the provider releases a result once it is read, busy or not). On a conflict these are written again on a newer copy read from the cache, with a backoff of about one second in total (10 ms, doubling, 7 steps); a copy with the rejected `resourceVersion` comes from a cache that has not caught up and is skipped. The result and the busy reset are written only while the newer copy still shows the same `execPID`. The dispatch is written only while the newer copy shows no pid and the same status as the copy read in this reconcile, apart from the reports that the reconcile removed on its copy; a different status means an earlier reconcile already recorded a dispatch (the stale-cache case), and the record is dropped. A record written after a retry logs one info line. When the budget ends or the newer copy refuses the fact, the conflict is returned as above.
 
 A stale copy can still lead to a second `ExecScript` for a generation that is already dispatched. The second run does no harm: the apply script takes a non-blocking guest lock, so a run that starts while another apply runs on the router exits at once with the busy exit code (75) and loads nothing; a run that starts after the first one ended loads the same full configuration again, with the same result. The record of the second dispatch carries the stale `resourceVersion` and is rejected, so the status keeps the pid of the first run. A second load gives the same router configuration when `commands` holds only configuration commands (`set`, `delete`), because `load` replaces the whole configuration first. Commands with side effects outside the configuration, for example an operational `run` command that generates a key or resets a session, run a second time too.
 
@@ -824,7 +824,8 @@ onChange():
        without any provider call. A spec change of the target queues the
        config again
      Remove a TargetConflict, TargetNotFound or UnresolvedReference report
-     left from an earlier reconcile, create provider
+     left from an earlier reconcile (on the copy only; see "One status
+     write per dispatch" below), create provider
   2. IsVMRunning()
      → false → skip (VM stopped). For a local KubeVirt target, a config
        whose phase is Applied is reset to phase=Pending with Applied=False
@@ -875,7 +876,20 @@ onChange():
   error is then returned as before): of IsVMRunning when it ends the
   reconcile (an error or a stopped VM), else of CheckReady. So an endpoint
   that answers the VM status and not the guest agent keeps the report
-  without a write per reconcile.
+  without a write per reconcile. After CheckReady the removal is made on
+  the copy only (see "One status write per dispatch" below).
+
+  One status write per dispatch: a reconcile that dispatches makes no
+  status write of its own before ExecScript. The removal of a report of an
+  earlier wait (TargetConflict, TargetNotFound, UnresolvedReference, and
+  EndpointUnreachable after CheckReady) is part of the write that records
+  the dispatch. A write before the dispatch would queue the config again,
+  and that reconcile could read the copy without the dispatch record from
+  the cache and dispatch a second time. A reconcile that does not
+  dispatch (CheckReady fails, the script start fails, the provider cannot
+  be built, nothing is due) writes the removal at its end in a write of its
+  own ("remove a report of an earlier wait"), unless another write of the
+  reconcile carried it or a write was rejected.
 
   4. if execPID > 0:
        GetExecStatus(execPID)

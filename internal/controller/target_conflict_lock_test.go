@@ -44,10 +44,10 @@ func reconcileOnLock(t *testing.T, r *VRouterConfigReconciler, api client.Client
 	if done, err := r.stopOnTargetConflict(t.Context(), cfg); done || err != nil {
 		return err
 	}
-	if err := r.clearTargetReport(t.Context(), cfg); err != nil {
-		return err
-	}
-	_, err := r.checkReadyAndDispatch(t.Context(), cfg, prov, &vrouterv1.VRouterTarget{})
+	read := cfg.DeepCopy()
+	removeTargetReport(cfg)
+	result, err := r.checkReadyAndDispatch(t.Context(), cfg, prov, &vrouterv1.VRouterTarget{})
+	_, err = r.writeReportRemoval(t.Context(), read, cfg, result, err)
 	return err
 }
 

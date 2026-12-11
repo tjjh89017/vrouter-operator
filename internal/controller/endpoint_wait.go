@@ -128,18 +128,29 @@ func setEndpointUnreachable(c *vrouterv1.VRouterConfig, u *endpoint.UnreachableE
 }
 
 // clearEndpointUnreachable removes the report of setEndpointUnreachable once
-// the provider answers again, with any answer, an error too. Phase stays
-// Pending, so the generation check dispatches the apply.
+// the provider answers again, with any answer, an error too, and writes it.
+// Phase stays Pending, so the generation check dispatches the apply. It is
+// for a reconcile that does not dispatch; one that dispatches removes the
+// report in the write that records the dispatch (see writeReportRemoval).
 func (r *VRouterConfigReconciler) clearEndpointUnreachable(ctx context.Context, cfg *vrouterv1.VRouterConfig) error {
-	deferred := meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionApplyDeferred)
-	if deferred == nil || deferred.Reason != reasonEndpointUnreachable {
+	if !removeEndpointReport(cfg) {
 		return nil
 	}
-	meta.RemoveStatusCondition(&cfg.Status.Conditions, vrouterv1.ConditionApplyDeferred)
-	if applied := meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionApplied); applied != nil &&
-		applied.Reason == reasonEndpointUnreachable {
-		meta.RemoveStatusCondition(&cfg.Status.Conditions, vrouterv1.ConditionApplied)
-	}
-	cfg.Status.Message = ""
 	return r.updateStatus(ctx, cfg, "remove endpoint unreachable report")
+}
+
+// removeEndpointReport removes the report of setEndpointUnreachable from c
+// and reports whether c had one.
+func removeEndpointReport(c *vrouterv1.VRouterConfig) bool {
+	deferred := meta.FindStatusCondition(c.Status.Conditions, vrouterv1.ConditionApplyDeferred)
+	if deferred == nil || deferred.Reason != reasonEndpointUnreachable {
+		return false
+	}
+	meta.RemoveStatusCondition(&c.Status.Conditions, vrouterv1.ConditionApplyDeferred)
+	if applied := meta.FindStatusCondition(c.Status.Conditions, vrouterv1.ConditionApplied); applied != nil &&
+		applied.Reason == reasonEndpointUnreachable {
+		meta.RemoveStatusCondition(&c.Status.Conditions, vrouterv1.ConditionApplied)
+	}
+	c.Status.Message = ""
+	return true
 }
