@@ -308,6 +308,17 @@ func (r *VRouterConfigReconciler) onChange(ctx context.Context, _ ctrl.Request, 
 		RestConfig: r.RestConfig, KubeVirtClients: r.KubeVirtClients,
 		Endpoints: r.Endpoints, ProxmoxRequestTimeout: r.ProxmoxRequestTimeout,
 	})
+	if errors.Is(err, providertypes.ErrInvalidTarget) {
+		// The target names something that the operator must not reach. It
+		// stays so until its spec changes, and that change queues the config
+		// again, so the refusal is reported like a reference to another
+		// namespace and not retried. The report is decided on the copy that
+		// was read, so an unchanged report is not written again.
+		read.DeepCopyInto(cfg)
+		return ctrl.Result{}, r.markNotApplicable(ctx, cfg, vrouterv1.ReasonUnresolvedReference,
+			fmt.Sprintf("VRouterTarget %s is not used: %s", configTarget(cfg), err),
+			"mark Pending for a target that is not used")
+	}
 	if err != nil {
 		return r.writeReportRemoval(ctx, read, cfg, ctrl.Result{}, fmt.Errorf("build provider: %w", err))
 	}
