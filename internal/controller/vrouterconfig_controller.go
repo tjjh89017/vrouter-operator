@@ -1273,8 +1273,15 @@ func (r *VRouterConfigReconciler) applyConfig(ctx context.Context, cfg *vrouterv
 	before := cfg.Status.DeepCopy()
 	dispatched := cfg.Generation
 	now := metav1.NewTime(r.now())
-	if err := r.recordFact(ctx, cfg, "record dispatch", func(c *vrouterv1.VRouterConfig, retry bool) bool {
+	var recordedPID int64
+	var recorded *vrouterv1.VRouterConfig
+	err = r.recordFact(ctx, cfg, "record dispatch", func(c *vrouterv1.VRouterConfig, retry bool) bool {
 		if retry {
+			if c.Status.ExecPID != 0 && c.Status.ObservedGeneration == dispatched {
+				recordedPID = c.Status.ExecPID
+				recorded = c.DeepCopy()
+				return false
+			}
 			removeTargetReport(c)
 			removeEndpointReport(c)
 			if c.Status.ExecPID != 0 || !equality.Semantic.DeepEqual(c.Status, *before) {
@@ -1283,7 +1290,22 @@ func (r *VRouterConfigReconciler) applyConfig(ctx context.Context, cfg *vrouterv
 		}
 		setDispatched(c, pid, dispatched, now, targetRebootTime)
 		return true
-	}); err != nil {
+	})
+	// A newer copy that records a dispatch of the same generation shows that
+	// this reconcile read a stale copy: the earlier handle stays, and it is
+	// polled like any exec in flight. That is the expected end of a stale
+	// read, not an error. Every other failure of the record is one.
+	// cfg takes the newer copy: the earlier record already removed the
+	// reports of a wait, so no write may remove them again from the stale
+	// copy, which would only be rejected.
+	var conflict *writeConflict
+	if recordedPID != 0 && errors.As(err, &conflict) {
+		log.Info("dispatch not recorded: a newer copy already records a dispatch of this generation",
+			"write", "record dispatch", "pid", pid, "recordedPID", recordedPID, "generation", dispatched)
+		recorded.DeepCopyInto(cfg)
+		return ctrl.Result{RequeueAfter: execPollInterval}, nil
+	}
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: execPollInterval}, nil

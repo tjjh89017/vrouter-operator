@@ -374,8 +374,8 @@ func TestResultRecord_DroppedWhenNewerCopyShowsNoExec(t *testing.T) {
 
 // A stale copy from before the dispatch reaches the next reconcile while the
 // first run still holds the guest lock. The second script exits busy; the
-// newer copy shows the first dispatch, so the second record is dropped and
-// the status keeps the first pid.
+// newer copy shows the first dispatch, so the second record is dropped, the
+// status keeps the first pid, and the first exec is polled with no error.
 func TestStaleDispatchWhileFirstRuns_KeepsFirstPID(t *testing.T) {
 	cfg := lockTestConfig(vrouterv1.PhasePending, 0)
 	cfg.Status.ObservedGeneration = 0
@@ -386,9 +386,9 @@ func TestStaleDispatchWhileFirstRuns_KeepsFirstPID(t *testing.T) {
 	if err := reconcileFromAPI(t, r, api, prov); err != nil {
 		t.Fatalf("dispatch: %v", err)
 	}
-	_, err := r.checkReadyAndDispatch(t.Context(), stale, prov, &vrouterv1.VRouterTarget{})
-	if !apierrors.IsConflict(err) {
-		t.Fatalf("dispatch from the stale copy = %v, want a conflict on its record", err)
+	res, err := r.checkReadyAndDispatch(t.Context(), stale, prov, &vrouterv1.VRouterTarget{})
+	if err != nil || res.RequeueAfter != execPollInterval {
+		t.Fatalf("dispatch from the stale copy = %+v, %v; want no error and a poll after %s", res, err, execPollInterval)
 	}
 	if got := readC1(t, api); got.Status.ExecPID != 41 {
 		t.Fatalf("execPID = %d, want the first pid 41", got.Status.ExecPID)
