@@ -41,6 +41,7 @@ import (
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
 	"github.com/tjjh89017/vrouter-operator/internal/provider/endpoint"
+	"github.com/tjjh89017/vrouter-operator/internal/provider/flavor"
 	"github.com/tjjh89017/vrouter-operator/internal/provider/qga"
 	providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
 )
@@ -350,15 +351,26 @@ func (p *Provider) IsVMRunning(ctx context.Context) (bool, error) {
 	return result.Data.Status == "running", nil
 }
 
+// defaultFlavorID names the flavor whose router service unit the readiness
+// check used before it detected the flavor. A guest whose flavor is not
+// detected is checked with that unit, so that an upgrade of the operator
+// does not make a router that was ready not ready; the flavor detection
+// has not run against a real Proxmox VE host.
+const defaultFlavorID = "vyos"
+
 // CheckReady checks that the guest agent answers, detects the guest OS
 // flavor and waits for the router service unit of that flavor to finish
-// (qga.CheckReady).
+// (qga.CheckReadyOrDefault, with the flavor of defaultFlavorID).
 func (p *Provider) CheckReady(ctx context.Context) error {
 	node, err := p.resolveNode(ctx)
 	if err != nil {
 		return err
 	}
-	return qga.CheckReady(ctx, guest{p: p, node: node}, p.pollInterval)
+	def, err := flavor.ByID(defaultFlavorID)
+	if err != nil {
+		return err
+	}
+	return qga.CheckReadyOrDefault(ctx, guest{p: p, node: node}, p.pollInterval, def)
 }
 
 // guest is the guest agent of the VM of p on node, reached through the

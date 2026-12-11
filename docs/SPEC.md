@@ -48,6 +48,12 @@ type Provider interface {
     // dozenos-router.service) must exit and report substate "exited" — the
     // unit is a oneshot that runs to completion, so readiness is "has
     // finished", not "is-active/running".
+    // An unknown flavor is not ready on KubeVirt. On Proxmox, when the read
+    // of /etc/os-release ran but gave no supported ID (unknown ID, no ID
+    // line, non-zero exit such as a missing file), vyos-router.service is
+    // checked, as before the flavor detection, and a failure of that check
+    // says that the flavor was not detected and the default was used; an
+    // error of the guest agent itself stays an error.
     // vrouter-daemon: no-op (a successful IsVMRunning already implies the
     // agent connection is up and ready).
     CheckReady(ctx context.Context) error

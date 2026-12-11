@@ -594,7 +594,7 @@ How the script reaches the router:
 | [VyOS](https://vyos.io/) | `vyos` | `vyos-router.service` | Validated on Harvester and Proxmox VE |
 | [DozenOS](https://dozenos.github.io/dozenos-nightly-build/) | `dozenos` | `dozenos-router.service` | Community 1:1 rebuild of VyOS rolling with freely downloadable nightly images; used by the CI e2e suite |
 
-The KubeVirt and Proxmox VE providers auto-detect the guest flavor by reading `/etc/os-release` over QGA and resolve the router service unit from its `ID` field; an unknown ID fails loudly instead of guessing. The detection on Proxmox VE has not been run against a real Proxmox VE host. Both flavors share the same vbash/commit semantics, so templates and bindings work unchanged on either.
+The KubeVirt and Proxmox VE providers auto-detect the guest flavor by reading `/etc/os-release` over QGA and resolve the router service unit from its `ID` field; on KubeVirt an unknown ID fails loudly instead of guessing. The detection on Proxmox VE has not been run against a real Proxmox VE host, so on Proxmox VE a guest whose `/etc/os-release` gives no supported `ID` (unknown ID, no `ID` line, missing file) is checked with `vyos-router.service`, as before the detection; when that check fails, the reason says that the flavor was not detected. An error of the guest agent itself is still an error. Both flavors share the same vbash/commit semantics, so templates and bindings work unchanged on either.
 
 ---
 

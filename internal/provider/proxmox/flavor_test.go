@@ -35,9 +35,15 @@ import (
 // not exist.
 type routerGuest struct {
 	osRelease string
-	substates map[string]string
-	mu        sync.Mutex
-	commands  [][]string
+	// noOSRelease makes the read of /etc/os-release exit with code 1, as cat
+	// does for a missing file.
+	noOSRelease bool
+	// statusDown answers every agent/exec-status with HTTP 500, an error of
+	// the guest agent itself.
+	statusDown bool
+	substates  map[string]string
+	mu         sync.Mutex
+	commands   [][]string
 }
 
 func (g *routerGuest) executed() [][]string {
@@ -72,6 +78,10 @@ func (g *routerGuest) handler(t *testing.T) http.Handler {
 		cmd := g.commands[pid-1]
 		g.mu.Unlock()
 		switch {
+		case g.statusDown:
+			http.Error(w, "guest agent not running", http.StatusInternalServerError)
+		case slices.Equal(cmd, []string{"/bin/cat", "/etc/os-release"}) && g.noOSRelease:
+			_, _ = w.Write(execStatusResponse(true, 1, "", "/bin/cat: /etc/os-release: No such file or directory"))
 		case slices.Equal(cmd, []string{"/bin/cat", "/etc/os-release"}):
 			_, _ = w.Write(execStatusResponse(true, 0, g.osRelease, ""))
 		case len(cmd) == 6 && cmd[0] == "/usr/bin/systemctl" && strings.Join(cmd[1:5], " ") == "show -p SubState --value":
@@ -110,15 +120,53 @@ func TestCheckReady_UsesTheUnitOfTheGuestFlavor(t *testing.T) {
 	}
 }
 
-// should refuse readiness for a guest whose /etc/os-release names no
-// supported flavor, without guessing a unit.
-func TestCheckReady_UnknownFlavorIsNotReady(t *testing.T) {
-	g := &routerGuest{osRelease: "ID=debian\n", substates: map[string]string{"vyos-router.service": "exited"}}
+// should check a guest whose flavor is not detected with the unit that the
+// check used before the flavor detection, so that an upgrade of the operator
+// does not make a router that was ready not ready: the read of
+// /etc/os-release ran, but its ID names no supported flavor, it has no ID,
+// or the file is missing.
+func TestCheckReady_UndetectedFlavorUsesTheDefaultUnit(t *testing.T) {
+	for name, g := range map[string]*routerGuest{
+		"unknown ID":   {osRelease: "ID=debian\n"},
+		"no ID":        {osRelease: "NAME=\"Router\"\n"},
+		"missing file": {noOSRelease: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g.substates = map[string]string{"vyos-router.service": "exited"}
+			p, srv := newCachedNodeProvider(g.handler(t))
+			defer srv.Close()
+			if err := p.CheckReady(context.Background()); err != nil {
+				t.Fatalf("CheckReady() = %v, want nil; guest commands %q", err, g.executed())
+			}
+			if got := g.executed(); len(got) != 2 || got[1][5] != "vyos-router.service" {
+				t.Fatalf("guest commands = %q, want the os-release read and the default unit", got)
+			}
+		})
+	}
+}
+
+// should say, when the default unit is not ready, that the flavor was not
+// detected and the default was used.
+func TestCheckReady_DefaultUnitNotReadySaysSo(t *testing.T) {
+	g := &routerGuest{osRelease: "ID=debian\n", substates: map[string]string{"vyos-router.service": "running"}}
 	p, srv := newCachedNodeProvider(g.handler(t))
 	defer srv.Close()
 	err := p.CheckReady(context.Background())
-	if err == nil || !strings.Contains(err.Error(), `unknown guest OS flavor ID "debian"`) {
-		t.Fatalf("CheckReady() = %v, want the unknown flavor error", err)
+	if err == nil || !strings.Contains(err.Error(), `guest OS flavor not detected (unknown guest OS flavor ID "debian")`) ||
+		!strings.Contains(err.Error(), "vyos-router.service not ready (substate=running)") {
+		t.Fatalf("CheckReady() = %v, want the not-detected note and the unit state", err)
+	}
+}
+
+// should keep an error of the guest agent itself as an error, without the
+// default unit.
+func TestCheckReady_AgentErrorIsNotDefaulted(t *testing.T) {
+	g := &routerGuest{statusDown: true, substates: map[string]string{"vyos-router.service": "exited"}}
+	p, srv := newCachedNodeProvider(g.handler(t))
+	defer srv.Close()
+	err := p.CheckReady(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "detect guest OS flavor") {
+		t.Fatalf("CheckReady() = %v, want the error of the flavor detection", err)
 	}
 	if got := g.executed(); len(got) != 1 {
 		t.Fatalf("guest commands = %q, want only the os-release read", got)
