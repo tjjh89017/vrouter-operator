@@ -4,10 +4,10 @@ metadata:
   labels:
     app.kubernetes.io/name: vrouter-operator
     app.kubernetes.io/managed-by: kustomize
-  name: vyos-with-operator-config
+  name: vyos-proxmox-config
   namespace: default
 spec:
   targetRef:
-    name: vyos-with-operator
+    name: vyos-proxmox
   commands: |
-    set system host-name 'aaabbbccc'
+    set system host-name 'vyos-proxmox'
