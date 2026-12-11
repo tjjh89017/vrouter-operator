@@ -164,9 +164,9 @@ type bindingRef struct {
 	ref   vrouterv1.NameRef
 }
 
-// bindingReferences returns every template, params and target reference of
-// binding, in the order renderAll reads them.
-func bindingReferences(binding *vrouterv1.VRouterBinding) []bindingRef {
+// templateReferences returns the template references of binding in render
+// order: the deprecated templateRef first, then templateRefs.
+func templateReferences(binding *vrouterv1.VRouterBinding) []bindingRef {
 	var refs []bindingRef
 	if binding.Spec.TemplateRef != nil { //nolint:staticcheck // backward compat
 		refs = append(refs, bindingRef{"templateRef", "VRouterTemplate", *binding.Spec.TemplateRef}) //nolint:staticcheck // backward compat
@@ -174,18 +174,37 @@ func bindingReferences(binding *vrouterv1.VRouterBinding) []bindingRef {
 	for i, ref := range binding.Spec.TemplateRefs {
 		refs = append(refs, bindingRef{fmt.Sprintf("templateRefs[%d]", i), "VRouterTemplate", ref})
 	}
+	return refs
+}
+
+func paramsReferences(binding *vrouterv1.VRouterBinding) []bindingRef {
+	refs := make([]bindingRef, 0, len(binding.Spec.ParamsRefs))
 	for i, ref := range binding.Spec.ParamsRefs {
 		refs = append(refs, bindingRef{fmt.Sprintf("paramsRefs[%d]", i), "VRouterParams", ref})
 	}
+	return refs
+}
+
+func targetReferences(binding *vrouterv1.VRouterBinding) []bindingRef {
+	refs := make([]bindingRef, 0, len(binding.Spec.TargetRefs))
 	for i, ref := range binding.Spec.TargetRefs {
 		refs = append(refs, bindingRef{fmt.Sprintf("targetRefs[%d]", i), "VRouterTarget", ref})
 	}
 	return refs
 }
 
+// bindingReferences returns every template, params and target reference of
+// binding, in the order renderAll reads them.
+func bindingReferences(binding *vrouterv1.VRouterBinding) []bindingRef {
+	refs := templateReferences(binding)
+	refs = append(refs, paramsReferences(binding)...)
+	return append(refs, targetReferences(binding)...)
+}
+
 // referenceError is a reference of the binding that the controller cannot
-// use. The binding reports it as Ready=False, reason UnresolvedReference,
-// and writes no VRouterConfig.
+// use: it names another namespace, or its object does not exist. The
+// binding reports it as Ready=False, reason UnresolvedReference, and writes
+// no VRouterConfig.
 type referenceError struct {
 	message string
 }
@@ -207,6 +226,23 @@ func checkSameNamespace(binding *vrouterv1.VRouterBinding) error {
 				"%s names %s %q in namespace %q; a VRouterBinding can reference objects only in its own namespace %q",
 				r.field, r.kind, r.ref.Name, r.ref.Namespace, binding.Namespace)}
 		}
+	}
+	return nil
+}
+
+// getReference reads the object of ref in namespace ns from the cache. A
+// missing object is a referenceError: the binding must not apply some of
+// its targets and leave the others, so nothing is written until the object
+// exists. Its create event queues the binding again through the watch on
+// its kind, so the reconcile returns no error and no backoff loop runs.
+func (r *VRouterBindingReconciler) getReference(ctx context.Context, ns string, ref bindingRef, obj client.Object) error {
+	err := r.Get(ctx, client.ObjectKey{Name: ref.ref.Name, Namespace: ns}, obj)
+	if apierrors.IsNotFound(err) {
+		return &referenceError{message: fmt.Sprintf("%s names %s %q, which does not exist in namespace %q",
+			ref.field, ref.kind, ref.ref.Name, ns)}
+	}
+	if err != nil {
+		return fmt.Errorf("get %s %q (namespace %q): %w", ref.kind, ref.ref.Name, ns, err)
 	}
 	return nil
 }
@@ -233,12 +269,12 @@ func (r *VRouterBindingReconciler) renderAll(ctx context.Context, binding *vrout
 	ns := binding.Namespace
 
 	// Step 1: fetch all templates in order.
-	templateRefs := effectiveTemplateRefs(binding)
+	templateRefs := templateReferences(binding)
 	templates := make([]vrouterv1.VRouterTemplate, 0, len(templateRefs))
 	for _, ref := range templateRefs {
 		var tmpl vrouterv1.VRouterTemplate
-		if err := r.Get(ctx, client.ObjectKey{Name: ref.Name, Namespace: ns}, &tmpl); err != nil {
-			return nil, fmt.Errorf("get template %q (namespace %q): %w", ref.Name, ns, err)
+		if err := r.getReference(ctx, ns, ref, &tmpl); err != nil {
+			return nil, err
 		}
 		templates = append(templates, tmpl)
 	}
@@ -246,20 +282,21 @@ func (r *VRouterBindingReconciler) renderAll(ctx context.Context, binding *vrout
 	// Step 1b: fetch all VRouterParams in order (paramsRefs, lowest-priority
 	// params layer; see MergeParamsLayers below).
 	paramsRefsJSON := make([]apiextensionsv1.JSON, 0, len(binding.Spec.ParamsRefs))
-	for _, ref := range binding.Spec.ParamsRefs {
+	for _, ref := range paramsReferences(binding) {
 		var params vrouterv1.VRouterParams
-		if err := r.Get(ctx, client.ObjectKey{Name: ref.Name, Namespace: ns}, &params); err != nil {
-			return nil, fmt.Errorf("get params %q (namespace %q): %w", ref.Name, ns, err)
+		if err := r.getReference(ctx, ns, ref, &params); err != nil {
+			return nil, err
 		}
 		paramsRefsJSON = append(paramsRefsJSON, params.Spec.Params)
 	}
 
 	// Step 2: resolve targets and render one VRouterConfig per target.
 	desired := make([]desiredConfig, 0, len(binding.Spec.TargetRefs))
-	for _, ref := range binding.Spec.TargetRefs {
+	for _, tref := range targetReferences(binding) {
+		ref := tref.ref
 		var target vrouterv1.VRouterTarget
-		if err := r.Get(ctx, client.ObjectKey{Name: ref.Name, Namespace: ns}, &target); err != nil {
-			return nil, fmt.Errorf("get target %q: %w", ref.Name, err)
+		if err := r.getReference(ctx, ns, tref, &target); err != nil {
+			return nil, err
 		}
 
 		// Step 3: merge params — paramsRefs (list order) overridden by
@@ -278,14 +315,14 @@ func (r *VRouterBindingReconciler) renderAll(ctx context.Context, binding *vrout
 			if tmpl.Spec.Config != "" {
 				rendered, err := vrotemplate.Render(tmpl.Spec.Config, params)
 				if err != nil {
-					return nil, fmt.Errorf("render config from template[%d] %q for target %q: %w", i, templateRefs[i].Name, ref.Name, err)
+					return nil, fmt.Errorf("render config from template[%d] %q for target %q: %w", i, templateRefs[i].ref.Name, ref.Name, err)
 				}
 				configParts = append(configParts, rendered)
 			}
 			if tmpl.Spec.Commands != "" {
 				rendered, err := vrotemplate.Render(tmpl.Spec.Commands, params)
 				if err != nil {
-					return nil, fmt.Errorf("render commands from template[%d] %q for target %q: %w", i, templateRefs[i].Name, ref.Name, err)
+					return nil, fmt.Errorf("render commands from template[%d] %q for target %q: %w", i, templateRefs[i].ref.Name, ref.Name, err)
 				}
 				commandParts = append(commandParts, rendered)
 			}
@@ -789,8 +826,9 @@ func (r *VRouterBindingReconciler) onChange(ctx context.Context, _ ctrl.Request,
 	var refErr *referenceError
 	if errors.As(err, &refErr) {
 		// Nothing is written and no orphan is deleted. A change of the
-		// binding queues it again; the Ready write error is returned because
-		// no requeue is scheduled.
+		// binding, or the create event of a missing object, queues it
+		// again; the Ready write error is returned because no requeue is
+		// scheduled.
 		return ctrl.Result{}, r.setReadyCondition(ctx, binding, metav1.ConditionFalse,
 			vrouterv1.ReasonUnresolvedReference, refErr.message)
 	}
