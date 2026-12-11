@@ -29,8 +29,14 @@ spec:
         env:
         - name: KUBERNETES_CLUSTER_DOMAIN
           value: {{ quote .Values.kubernetesClusterDomain }}
-        {{- with .Values.controllerManager.manager.env }}
-        {{- toYaml . | nindent 8 }}
+        {{- range .Values.controllerManager.manager.env }}
+        - name: {{ .name | quote }}
+          {{- if not (kindIs "invalid" .value) }}
+          value: {{ toString .value | quote }}
+          {{- end }}
+          {{- with .valueFrom }}
+          valueFrom: {{- toYaml . | nindent 12 }}
+          {{- end }}
         {{- end }}
         image: {{ .Values.controllerManager.manager.image.repository }}:{{ .Values.controllerManager.manager.image.tag
           | default .Chart.AppVersion }}

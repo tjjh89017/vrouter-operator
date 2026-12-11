@@ -480,7 +480,7 @@ For VRouterTarget, VRouterConfig, VRouterBinding, and ProxmoxCluster, the entire
 
 The target-conflict checks are warnings and not rejections on purpose: the webhooks can be off, the VRouterConfigs of a binding are written by the controller and not by the user, the webhook reads the informer cache, which can lag, and a rejection would also block valid objects (for example a binding that replaces another one while the old one is still being deleted). The VRouterConfig controller is the only enforcement of the rule.
 
-Webhooks are disabled when `ENABLE_WEBHOOKS=false` (env var, checked in `cmd/main.go`).
+Webhooks are disabled when `ENABLE_WEBHOOKS=false` (env var, checked in `cmd/main.go`). This is for a local run of the manager outside a cluster only. The Helm chart and the kustomize manifests always install both webhook configurations with `failurePolicy: Fail`, and the chart has no switch for them, so in a cluster install the API server would reject every create and update of the six CRDs.
 
 #### Same-namespace-only references (standing policy)
 
