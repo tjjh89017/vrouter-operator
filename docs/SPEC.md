@@ -538,7 +538,7 @@ else:
 
 VRouterConfigs are owned by the binding via ownerRef, so K8s GC handles cascade deletion automatically. The controller simply removes the finalizer to unblock deletion (an `Update` of the binding, write `remove finalizer`).
 
-**Writes of the binding.** The reconcile reads the binding from the informer cache. Every write of the binding is an `Update` that carries the `resourceVersion` of that copy: the finalizer (`add finalizer`, `remove finalizer`), the frontier stamp (`stamp rollout frontier`) and the `Ready` condition (write `set Ready <status> <reason>`). A write decided from a copy that is stale, or that changed since it was read (another status write, a spec change), is rejected with a conflict. The controller logs one info line (kind, object, write) and returns the conflict, so the manager queues the binding again, and the next reconcile decides again from a newer copy. None of these writes is a fact that would be lost: each one is decided again from the cache on the next reconcile, so none is retried on a newer copy. The `Ready` condition is written only when it differs from the condition in the copy: a poll of a halted rollout, or of a rollout that waits for every config to be `Applied`, makes no write when nothing changed. A copy that is stale can hide a change; the update event of the binding that brings the newer copy queues the binding again.
+**Writes of the binding.** The reconcile reads the binding from the informer cache. Every write of the binding is an `Update` that carries the `resourceVersion` of that copy: the finalizer (`add finalizer`, `remove finalizer`), the frontier stamp (`stamp rollout frontier`) and the `Ready` condition (write `set Ready <status> <reason>`). A write decided from a copy that is stale, or that changed since it was read (another status write, a spec change), is rejected with a conflict. The controller logs one info line (kind, object, write) and returns the conflict; controller-runtime also logs the returned error as "Reconciler error" (with a stack trace under the development logger that `cmd/main.go` sets). The manager queues the binding again, and the next reconcile decides again from a newer copy. None of these writes is a fact that would be lost: each one is decided again from the cache on the next reconcile, so none is retried on a newer copy. The `Ready` condition is written only when it differs from the condition in the copy: a poll of a halted rollout, or of a rollout that waits for every config to be `Applied`, makes no write when nothing changed. A copy that is stale can hide a change; the update event of the binding that brings the newer copy queues the binding again.
 
 #### Rollout modes (spec.rollout)
 
@@ -951,7 +951,7 @@ kubectl wait --for=condition=Applied vrouterconfig/myconfig --timeout=60s
 
 **CRD upgrade.** Upgrade the CRDs with the operator. With an older ProxmoxCluster CRD the API server prunes `status.lastAttemptTime` on every write, so the wait falls back to `lastSyncTime` alone: a failed poll then sets no time, and an unreachable Proxmox is polled again by the reconciles that the own writes queue, as before this field existed. The `resourceVersion` check of the attempt write still keeps a reconcile on a stale cluster copy from polling.
 
-**Writes and conflicts.** Every write is an `Update` that carries the `resourceVersion` of the copy read in this reconcile (finalizer: `add finalizer`, `remove finalizer`). A conflict logs one info line (kind, object, write). The VRouterTarget status has two writers: this controller and the VRouterTarget controller (`vmRunning`, §7.6). A merge patch would write a value decided from an old copy over a newer one; with `Update`, each writer that decided from an old copy gets a conflict, and neither loses the field of the other. Per write:
+**Writes and conflicts.** Every write is an `Update` that carries the `resourceVersion` of the copy read in this reconcile (finalizer: `add finalizer`, `remove finalizer`). A conflict logs one info line (kind, object, write); for a write that returns the conflict, controller-runtime also logs the returned error as "Reconciler error" (with a stack trace under the development logger that `cmd/main.go` sets). The VRouterTarget status has two writers: this controller and the VRouterTarget controller (`vmRunning`, §7.6; that controller does not return a conflict of its write and polls again after one second). A merge patch would write a value decided from an old copy over a newer one; with `Update`, each writer that decided from an old copy gets a conflict, and neither loses the field of the other. Per write:
 
 - `record sync attempt`, `set Synced False <reason>` (credentials): decided again on the next reconcile; a conflict is returned, no poll is made.
 - `record Proxmox node and reboot time`, `record sync result`, `record failed sync`: facts. The next poll is a full interval away, and a reboot is seen only while the uptime is low (at most 1.5 × `syncInterval`): a late or failed next sync loses it, and the VRouterConfig controller then does not apply the configuration again after the reboot. On a conflict these are written again on a newer copy, with the same budget as the fact records of the VRouterConfig controller (about one second, §7.2). The target result is written only while the newer copy is still the same VMID of this cluster; the reboot time goes through the same tolerance rule as 4b on the newer copy, so a reboot the copy already holds is not moved. The cluster result is written only while the newer copy shows the same `lastAttemptTime`.
@@ -1078,8 +1078,10 @@ Other bounds apply to every provider: one VRouterConfig object must fit in the e
 |------|-------------|
 | Watch | VRouterTarget (primary; only a create or a `metadata.generation` change, so a status write, of this controller or of the ProxmoxCluster controller, does not start an extra poll); VirtualMachineInstance (local KubeVirt only, mapped by name+namespace; registered only when the local cluster serves the kind at startup, see "Clusters without KubeVirt" below); Secret metadata (mapped to the targets whose `kubevirt.kubeconfig.secretRef` names it) |
 | Output | Updates `VRouterTarget.status.vmRunning`; for a running VM in a remote KubeVirt cluster also `status.bootID` and `status.lastRebootTime` |
-| Requeue | `RequeueAfter(60s)` on every path (poll interval), regardless of outcome |
+| Requeue | `RequeueAfter(60s)` (poll interval) after a poll, also when the provider or the VM state check fails; `RequeueAfter(1s)` after a conflict of the status write; any other error of the status write is returned and retried by the rate limiter of the manager |
 | Finalizer | None — this controller only reports status on an object other controllers reference; it does not own external resources to clean up |
+
+**Delays of the watch filter.** A ProxmoxCluster that is created after its target is seen by the target poll after at most 60 seconds, because neither the cluster nor its status writes to the target start a poll. A migrated Proxmox VM is seen by the target poll on its new node after at most 60 seconds, because the new `proxmoxNode` that the ProxmoxCluster controller writes is a status write and starts no poll.
 
 **Reconcile flow (onChange only; there is no delete-time branch):**
 
@@ -1114,9 +1116,11 @@ Other bounds apply to every provider: one VRouterConfig object must fit in the e
 
 6. if step 4 or 5 changed the status: one Update of the status that
    carries the resourceVersion of the cached copy (write "record VM state
-   and boot ID"). A conflict logs one info line and is returned; the
-   manager runs the poll again at once on a newer copy. The write is not
-   retried on a newer copy: the next poll observes every value again (the
+   and boot ID"). A conflict logs one info line and returns
+   requeue(1s) with no error: the ProxmoxCluster controller also writes
+   the status of a Proxmox target, so a conflict is a normal event and
+   not a reconcile error. Any other write error is returned. The write
+   is not retried on a newer copy: the next poll observes every value again (the
    guest keeps its boot ID for the whole boot, and the stored ID stays
    the old one), and takes the same decision. For the first boot ID the
    earliest dispatch is read again; it can only have moved past bootTime
