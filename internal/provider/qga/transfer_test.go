@@ -75,20 +75,45 @@ func newStartFrame(t *testing.T) *startFrame {
 }
 
 // newBusyboxFrame returns a frame whose guest tools are the applets of
-// busybox, as on a router image without coreutils. It skips the test when
-// busybox is missing.
+// busybox, as on a router image without coreutils. A missing busybox fails
+// the test in CI and skips it elsewhere.
 func newBusyboxFrame(t *testing.T) *startFrame {
 	t.Helper()
-	busybox, err := exec.LookPath("busybox")
-	if err != nil {
-		t.Skip("busybox not available in test environment")
-	}
+	requireTools(t, "busybox")
+	busybox, _ := exec.LookPath("busybox")
 	f := newEmptyFrame(t)
 	for _, tool := range guestTools {
 		f.link(tool, busybox)
 	}
 	f.sh = filepath.Join(f.bin, "sh")
 	return f
+}
+
+// newShellFrame returns a frame with the tools of this machine and shell,
+// one of dash, bash and busybox, as the sh that runs the start program.
+func newShellFrame(t *testing.T, shell string) *startFrame {
+	t.Helper()
+	requireTools(t, append([]string{shell}, guestTools[1:]...)...)
+	f := newEmptyFrame(t)
+	for _, tool := range guestTools[1:] {
+		p, _ := exec.LookPath(tool)
+		f.link(tool, p)
+	}
+	p, _ := exec.LookPath(shell)
+	f.link("sh", p)
+	f.sh = filepath.Join(f.bin, "sh")
+	return f
+}
+
+// fakeTool replaces the guest tool with a program that prints output and
+// exits 0.
+func (f *startFrame) fakeTool(tool, output string) {
+	f.t.Helper()
+	f.removeTool(tool)
+	program := "#!" + f.sh + "\ncat > /dev/null\nprintf '%s' '" + output + "'\n"
+	if err := os.WriteFile(filepath.Join(f.bin, tool), []byte(program), 0o700); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 func newEmptyFrame(t *testing.T) *startFrame {
@@ -344,6 +369,37 @@ func TestStart_FailedTransferRunsNothingAndSaysWhy(t *testing.T) {
 				t.Errorf("files after the failed start: %q, want none", files)
 			}
 		})
+	}
+}
+
+// should neither run nor keep the script when sha256sum prints nothing or a
+// cut sum, and say so with the mismatch marker, under dash, bash and the sh
+// of busybox. The sum that the start compares with is cut the same way, so
+// only the length check of the computed sum keeps the two from matching.
+func TestStart_EmptyOrCutSumIsMismatch(t *testing.T) {
+	// The output of the fake sha256sum, and the sum the start compares with.
+	sums := map[string][2]string{"prints nothing": {"", ""}, "prints a cut sum": {"0123abcd  -", "0123abcd"}}
+	for _, shell := range []string{"dash", "bash", "busybox"} {
+		for name, sum := range sums {
+			t.Run(shell+"/"+name, func(t *testing.T) {
+				f := newShellFrame(t, shell)
+				f.fakeTool("sha256sum", sum[0])
+				tr, parts := f.transfer([]byte("echo hi\n"), 4096)
+				tr.Sum = sum[1]
+				code, stderr := f.start(tr, parts, "0")
+				st := providertypes.ExecStatus{Exited: true, ExitCode: code, Stderr: stderr}
+				if why, ok := st.TransferFailure(); !ok || !hasLine(stderr, providertypes.TransferMismatchMarker) {
+					t.Fatalf("start exited %d (%q, %v), stderr %q; want exit %d with the mismatch marker",
+						code, why, ok, stderr, providertypes.TransferFailedExitCode)
+				}
+				if f.exists(f.ran) {
+					t.Error("the script ran")
+				}
+				if files := f.files(); len(files) != 0 {
+					t.Errorf("files after the start: %q, want none", files)
+				}
+			})
+		}
 	}
 }
 
