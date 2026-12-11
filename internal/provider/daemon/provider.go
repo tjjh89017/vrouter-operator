@@ -236,31 +236,44 @@ func (p *Provider) IsVMRunning(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("IsConnected: %w", err)
 	}
-	callCtx, cancel := context.WithTimeout(ctx, p.connectedTimeout)
+	// A caller deadline before the own timeout ends the call first. The
+	// server sees the same deadline in the grpc-timeout header and can end
+	// the stream a moment before the caller's context reports it.
+	ownDeadline := time.Now().Add(p.connectedTimeout)
+	callerDeadline, ok := ctx.Deadline()
+	callerFirst := ok && callerDeadline.Before(ownDeadline)
+	callCtx, cancel := context.WithDeadline(ctx, ownDeadline)
 	defer cancel()
 	resp, err := p.client.IsConnected(callCtx, &controlpb.IsConnectedRequest{AgentId: p.agentID})
-	if err = attempt.End(ctx, isConnectedOutcome(ctx, err), err); err != nil {
+	if err = attempt.End(ctx, isConnectedOutcome(ctx, callerFirst, err), err); err != nil {
 		return false, fmt.Errorf("IsConnected: %w", err)
 	}
 	return resp.Connected, nil
 }
 
 // isConnectedOutcome classifies one IsConnected call that the caller started
-// with ctx. Unavailable is a connection that failed or could not be made,
-// and DeadlineExceeded a call without an answer; both are a daemon that does
-// not answer, unless the caller itself ended the call. Every other status is
-// an answer of the server.
-func isConnectedOutcome(ctx context.Context, err error) endpoint.Outcome {
+// with ctx; callerFirst is set when the caller's deadline comes before the
+// own timeout of the call. Unavailable is a connection that failed or could
+// not be made, and DeadlineExceeded a call without an answer; both are a
+// daemon that does not answer, unless the caller itself ended the call.
+// Every other status is an answer of the server.
+func isConnectedOutcome(ctx context.Context, callerFirst bool, err error) endpoint.Outcome {
 	if err == nil {
 		return endpoint.Reached
 	}
-	if ctx.Err() != nil {
-		return endpoint.Unknown
-	}
 	switch status.Code(err) {
-	case codes.Unavailable, codes.DeadlineExceeded:
+	case codes.DeadlineExceeded:
+		if callerFirst {
+			return endpoint.Unknown
+		}
+		return endpoint.Failed
+	case codes.Unavailable:
 		return endpoint.Failed
 	case codes.Canceled:
+		return endpoint.Unknown
+	}
+	if ctx.Err() != nil {
+		// The caller ended the call with an error that is not a gRPC status.
 		return endpoint.Unknown
 	}
 	return endpoint.Reached
