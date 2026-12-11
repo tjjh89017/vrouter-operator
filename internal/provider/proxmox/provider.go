@@ -29,6 +29,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -125,14 +126,14 @@ const (
 )
 
 // tryDo sends method+path+payload to each endpoint in order, stopping at the
-// first endpoint that responds (even with an HTTP error). Returns body and
-// HTTP status code. A request that is safeToRepeat goes to the next endpoint
+// first endpoint that responds (even with an HTTP error), and returns its
+// answer. A request that is safeToRepeat goes to the next endpoint
 // after any network error, and the transport may send it again on a new
 // connection when the server closed a kept-alive one. A sendOnce request
 // goes to the next endpoint only when it got no connection to the current
 // one: the dial failed, or the gate of the client held the endpoint. When
 // every endpoint failed, the error is endpoint.Combine of their errors.
-func (p *Provider) tryDo(ctx context.Context, method, path string, payload []byte, rule sendRule) ([]byte, int, error) {
+func (p *Provider) tryDo(ctx context.Context, method, path string, payload []byte, rule sendRule) (answer, error) {
 	if p.noEndpointProbes {
 		ctx = endpoint.WithoutProbes(ctx)
 	}
@@ -148,7 +149,7 @@ func (p *Provider) tryDo(ctx context.Context, method, path string, payload []byt
 		})
 		req, err := http.NewRequestWithContext(traced, method, ep+path, body)
 		if err != nil {
-			return nil, 0, err
+			return answer{}, err
 		}
 		req.Header.Set("Authorization", p.authHeader())
 		if payload != nil {
@@ -164,15 +165,15 @@ func (p *Provider) tryDo(ctx context.Context, method, path string, payload []byt
 			respBody, err = io.ReadAll(answerBody(resp))
 			_ = resp.Body.Close()
 			if err == nil {
-				return respBody, resp.StatusCode, nil
+				return answer{body: respBody, status: resp.StatusCode, reason: reasonPhrase(resp)}, nil
 			}
 		}
 		errs = append(errs, err)
 		if rule == sendOnce && connected.Load() {
-			return nil, 0, fmt.Errorf("%s %s may have run on %s, not sent to another endpoint: %w", method, path, ep, err)
+			return answer{}, fmt.Errorf("%s %s may have run on %s, not sent to another endpoint: %w", method, path, ep, err)
 		}
 	}
-	return nil, 0, fmt.Errorf("all endpoints failed: %w", endpoint.Combine(errs))
+	return answer{}, fmt.Errorf("all endpoints failed: %w", endpoint.Combine(errs))
 }
 
 // maxErrorBody bounds the bytes read from the body of an answer that is not
@@ -192,10 +193,48 @@ func answerBody(resp *http.Response) io.Reader {
 	return resp.Body
 }
 
-// errorAnswer returns the error for an answer with a status that is not 2xx.
-func errorAnswer(status int, body []byte) error {
-	return fmt.Errorf("HTTP %d: %s", status,
-		providertypes.Truncate(string(bytes.TrimSpace(body)), providertypes.MaxEmbeddedText))
+// answer is an HTTP answer of the PVE API.
+type answer struct {
+	body   []byte
+	status int
+	// reason is the reason phrase of the status line. PVE puts the message
+	// of a failed API call there, and newer releases also into the "message"
+	// field of the JSON body.
+	reason string
+}
+
+// ok reports whether the status of a is 2xx.
+func (a answer) ok() bool {
+	return a.status >= 200 && a.status < 300
+}
+
+// reasonPhrase returns the reason phrase of the status line of resp.
+func reasonPhrase(resp *http.Response) string {
+	return strings.TrimSpace(strings.TrimPrefix(resp.Status, strconv.Itoa(resp.StatusCode)))
+}
+
+// apiError is an answer of the PVE API with a status that is not 2xx.
+type apiError struct {
+	answer
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("HTTP %d: %s", e.status,
+		providertypes.Truncate(string(bytes.TrimSpace(e.body)), providertypes.MaxEmbeddedText))
+}
+
+// messages returns the error messages that the answer carries: the reason
+// phrase and the "message" field of a JSON body, each without the space
+// around it.
+func (e *apiError) messages() []string {
+	msgs := []string{e.reason}
+	var body struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(e.body, &body) == nil && body.Message != "" {
+		msgs = append(msgs, strings.TrimSpace(body.Message))
+	}
+	return msgs
 }
 
 // MarkRepeatable lets the Go transport send req again on a new connection
@@ -218,27 +257,27 @@ func (p *Provider) WithoutEndpointProbes() *Provider {
 // get is a convenience wrapper around tryDo for GET requests.
 // Non-2xx responses are returned as errors.
 func (p *Provider) get(ctx context.Context, path string) ([]byte, error) {
-	body, status, err := p.tryDo(ctx, http.MethodGet, path, nil, safeToRepeat)
+	a, err := p.tryDo(ctx, http.MethodGet, path, nil, safeToRepeat)
 	if err != nil {
 		return nil, err
 	}
-	if status < 200 || status >= 300 {
-		return nil, errorAnswer(status, body)
+	if !a.ok() {
+		return nil, &apiError{a}
 	}
-	return body, nil
+	return a.body, nil
 }
 
 // post is a convenience wrapper around tryDo for POST requests.
 // Non-2xx responses are returned as errors.
 func (p *Provider) post(ctx context.Context, path string, payload []byte, rule sendRule) ([]byte, error) {
-	body, status, err := p.tryDo(ctx, http.MethodPost, path, payload, rule)
+	a, err := p.tryDo(ctx, http.MethodPost, path, payload, rule)
 	if err != nil {
 		return nil, err
 	}
-	if status < 200 || status >= 300 {
-		return nil, errorAnswer(status, body)
+	if !a.ok() {
+		return nil, &apiError{a}
 	}
-	return body, nil
+	return a.body, nil
 }
 
 // resolveNode discovers which Proxmox node hosts the VM.
@@ -286,15 +325,15 @@ func (p *Provider) IsVMRunning(ctx context.Context) (bool, error) {
 	}
 
 	path := fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/status/current", node, p.vmid)
-	body, status, err := p.tryDo(ctx, http.MethodGet, path, nil, safeToRepeat)
+	a, err := p.tryDo(ctx, http.MethodGet, path, nil, safeToRepeat)
 	if err != nil {
 		return false, fmt.Errorf("VM status: %w", err)
 	}
-	if status == http.StatusNotFound {
+	if a.status == http.StatusNotFound {
 		return false, nil
 	}
-	if status < 200 || status >= 300 {
-		return false, fmt.Errorf("VM status: %w", errorAnswer(status, body))
+	if !a.ok() {
+		return false, fmt.Errorf("VM status: %w", &apiError{a})
 	}
 
 	var result struct {
@@ -302,7 +341,7 @@ func (p *Provider) IsVMRunning(ctx context.Context) (bool, error) {
 			Status string `json:"status"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(body, &result); err != nil {
+	if err := json.Unmarshal(a.body, &result); err != nil {
 		return false, fmt.Errorf("VM status decode: %w", err)
 	}
 	return result.Data.Status == "running", nil
@@ -492,18 +531,10 @@ func (p *Provider) removeFiles(ctx context.Context, node string, argv []string) 
 	_, _ = p.agentExec(cctx, node, safeToRepeat, argv)
 }
 
-// GetExecStatus polls the result of a previously started script.
-//
-// Known limitation: if the guest agent restarted (e.g. after a VM reboot)
-// and no longer knows about pid, the Proxmox agent/exec-status endpoint
-// returns an HTTP error here that is surfaced as a plain error, not
-// providertypes.ErrExecResultLost. That HTTP error is not reliably
-// distinguishable from other transport/API failures (e.g. a transient
-// network blip) using only the status code and body available in get(), and
-// misclassifying a transient failure as "lost" would cause the controller
-// to needlessly re-run the apply script. See providertypes.ErrExecResultLost
-// for the intended signal; wire it up here once a reliable "unknown pid"
-// signal is available.
+// GetExecStatus polls the result of a previously started script. A guest
+// agent that does not know pid, because it restarted or already reported the
+// process as exited, gives an error that wraps
+// providertypes.ErrExecResultLost.
 func (p *Provider) GetExecStatus(ctx context.Context, pid int64) (*providertypes.ExecStatus, error) {
 	node, err := p.resolveNode(ctx)
 	if err != nil {
@@ -511,10 +542,33 @@ func (p *Provider) GetExecStatus(ctx context.Context, pid int64) (*providertypes
 	}
 	st, err := p.agentExecStatus(ctx, node, pid)
 	if err != nil {
+		if unknownPID(err) {
+			return nil, fmt.Errorf("exec-status of pid %d: %w: %w", pid, providertypes.ErrExecResultLost, err)
+		}
 		return nil, err
 	}
 	qga.MarkApplyBusy(st)
 	return st, nil
+}
+
+// agentErrorPrefix is the text that PVE puts before the description of an
+// error answer of the guest agent (check_agent_error in qemu-server
+// PVE/QemuServer/Agent.pm). The API answers such a failure with status 500.
+const agentErrorPrefix = "Agent error: "
+
+// unknownPID reports whether err is an answer with status 500 whose message
+// is the guest agent error for an unknown process ID.
+func unknownPID(err error) bool {
+	var ae *apiError
+	if !errors.As(err, &ae) || ae.status != http.StatusInternalServerError {
+		return false
+	}
+	for _, msg := range ae.messages() {
+		if desc, found := strings.CutPrefix(msg, agentErrorPrefix); found && qga.IsUnknownPID(desc) {
+			return true
+		}
+	}
+	return false
 }
 
 // agentPing pings the QEMU guest agent to verify it is responsive.

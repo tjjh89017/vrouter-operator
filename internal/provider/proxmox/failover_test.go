@@ -235,8 +235,8 @@ func TestTryDo_GetFailsOverAfterALostAnswer(t *testing.T) {
 	first := lostAnswerServer(t, &execs)
 	second := answeringServer(t, &execs, &requests)
 	p := failoverProvider(GatedHTTPClient(false, endpoint.NewRegistry(endpoint.Options{}), 2*time.Second), first.URL, second.URL)
-	if _, status, err := p.tryDo(context.Background(), http.MethodGet, "/api2/json/version", nil, safeToRepeat); err != nil || status != http.StatusOK {
-		t.Fatalf("GET = %d, %v; want 200 from the second endpoint", status, err)
+	if a, err := p.tryDo(context.Background(), http.MethodGet, "/api2/json/version", nil, safeToRepeat); err != nil || a.status != http.StatusOK {
+		t.Fatalf("GET = %d, %v; want 200 from the second endpoint", a.status, err)
 	}
 	if n := requests.Load(); n != 1 {
 		t.Fatalf("the second endpoint got %d requests, want 1", n)

@@ -382,21 +382,16 @@ func (p *Provider) removeFiles(ctx context.Context, argv []string) {
 	_, _ = p.runQGA(cctx, qga.GuestExec(argv, false))
 }
 
-// GetExecStatus polls the result of a previously started script via guest-exec-status.
-//
-// Known limitation: if the guest agent restarted (e.g. after a VM reboot) and
-// no longer knows about pid, guest-exec-status returns a QGA error here that
-// is surfaced as a plain error, not providertypes.ErrExecResultLost. The QGA
-// "unknown pid" error is not reliably distinguishable from other QGA/exec
-// failures (e.g. a transient exec-into-pod hiccup) from runQGA's error
-// string alone, and misclassifying a transient failure as "lost" would cause
-// the controller to needlessly re-run the apply script. See
-// providertypes.ErrExecResultLost for the intended signal; wire it up here
-// once a reliable "unknown pid" signal is available (e.g. a QGA error class
-// in the response).
+// GetExecStatus polls the result of a previously started script via
+// guest-exec-status. A guest agent that does not know pid, because it
+// restarted or already reported the process as exited, gives an error that
+// wraps providertypes.ErrExecResultLost.
 func (p *Provider) GetExecStatus(ctx context.Context, pid int64) (*providertypes.ExecStatus, error) {
 	resp, err := p.runQGA(ctx, fmt.Sprintf(qga.CmdExecStatus, pid))
 	if err != nil {
+		if unknownPID(err) {
+			return nil, fmt.Errorf("guest-exec-status of pid %d: %w: %w", pid, providertypes.ErrExecResultLost, err)
+		}
 		return nil, fmt.Errorf("guest-exec-status: %w", err)
 	}
 	var result struct {
@@ -431,7 +426,7 @@ func (p *Provider) runQGA(ctx context.Context, agentCmd string) (string, error) 
 	stdout, stderr, err := p.execInPod(ctx, pod.Namespace, pod.Name,
 		[]string{"virsh", "qemu-agent-command", domain, agentCmd})
 	if err != nil {
-		return "", fmt.Errorf("virsh exec failed (stderr: %s): %w", providertypes.Truncate(stderr, providertypes.MaxEmbeddedText), err)
+		return "", &virshError{stderr: stderr, err: err}
 	}
 
 	// QGA errors are returned as JSON {"error": {...}} in stdout.
@@ -444,6 +439,40 @@ func (p *Provider) runQGA(ctx context.Context, agentCmd string) (string, error) 
 		return "", fmt.Errorf("QGA error: %s", providertypes.Truncate(qgaErr.Error.Desc, providertypes.MaxEmbeddedText))
 	}
 	return stdout, nil
+}
+
+// virshError is a virsh run in the virt-launcher pod that failed, or a pod
+// exec that did not complete.
+type virshError struct {
+	stderr string
+	err    error
+}
+
+func (e *virshError) Error() string {
+	return fmt.Sprintf("virsh exec failed (stderr: %s): %v", providertypes.Truncate(e.stderr, providertypes.MaxEmbeddedText), e.err)
+}
+
+func (e *virshError) Unwrap() error { return e.err }
+
+// agentErrorPrefix is the text that libvirt puts before the description of
+// an error answer of the guest agent to guest-exec-status
+// (qemuAgentCheckError in src/qemu/qemu_agent.c); virsh prints it on stderr
+// after "error: internal error: " and exits 1.
+const agentErrorPrefix = "unable to execute QEMU agent command 'guest-exec-status': "
+
+// unknownPID reports whether err is a failed virsh run whose stderr holds a
+// line that ends with the guest agent error for an unknown process ID.
+func unknownPID(err error) bool {
+	var ve *virshError
+	if !errors.As(err, &ve) {
+		return false
+	}
+	for _, line := range strings.Split(ve.stderr, "\n") {
+		if _, desc, _ := strings.Cut(line, agentErrorPrefix); qga.IsUnknownPID(desc) {
+			return true
+		}
+	}
+	return false
 }
 
 // ErrNoLauncherPod reports that the VMI has no running virt-launcher pod on
