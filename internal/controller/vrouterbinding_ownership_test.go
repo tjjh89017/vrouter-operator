@@ -78,6 +78,24 @@ func refusedCases() []refusedCase {
 			message: []string{`it is controlled by ConfigMap "keeper"`, "Delete it", vrouterv1.LabelBinding},
 		},
 		{
+			// Only a VRouterBinding of the same name is taken over, not
+			// another kind of the same API group with that name.
+			name: "b controlled by another kind of the API group with the binding's name",
+			owners: []metav1.OwnerReference{{
+				APIVersion: vrouterv1.GroupVersion.String(), Kind: "VRouterParams", Name: "b",
+				UID: "uid-params-b", Controller: new(true),
+			}},
+			message: []string{`it is controlled by VRouterParams "b"`, "Delete it"},
+		},
+		{
+			name: "b controlled by a VRouterBinding of another API group with the binding's name",
+			owners: []metav1.OwnerReference{{
+				APIVersion: "example.com/v1", Kind: "VRouterBinding", Name: "b",
+				UID: "uid-example-b", Controller: new(true),
+			}},
+			message: []string{`it is controlled by VRouterBinding "b"`, "Delete it"},
+		},
+		{
 			// Binding "b.t0" with target "x" and binding "b" with target
 			// "t0.x" both generate "b.t0.x", so another binding can control
 			// a config with a name that binding "b" generates.
