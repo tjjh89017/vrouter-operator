@@ -19,6 +19,7 @@ package kubevirt
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
+	"github.com/tjjh89017/vrouter-operator/internal/provider/endpoint"
 )
 
 const (
@@ -84,8 +86,11 @@ type RemoteClientCache struct {
 	idleTTL         time.Duration
 	sweepInterval   time.Duration
 	now             func() time.Time
-	mu              sync.Mutex
-	entries         map[remoteKey]remoteEntry
+	// endpoints gates the requests of every remote client; nil gives no
+	// gate.
+	endpoints *endpoint.Registry
+	mu        sync.Mutex
+	entries   map[remoteKey]remoteEntry
 }
 
 type remoteKey struct {
@@ -113,6 +118,14 @@ func NewRemoteClientCache(scheme *runtime.Scheme) *RemoteClientCache {
 		now:             time.Now,
 		entries:         make(map[remoteKey]remoteEntry),
 	}
+}
+
+// WithEndpoints makes every remote client that c builds send its requests,
+// including the upgrade of a pod exec, through the gate of endpoints, keyed
+// by the remote API server. Call it before the first Get.
+func (c *RemoteClientCache) WithEndpoints(endpoints *endpoint.Registry) *RemoteClientCache {
+	c.endpoints = endpoints
+	return c
 }
 
 // Get returns Clients for the kubeconfig stored in the Secret ref in namespace.
@@ -196,7 +209,17 @@ func (c *RemoteClientCache) build(data []byte) (Clients, error) {
 	if err != nil {
 		return Clients{}, err
 	}
-	restCfg.Timeout = c.requestTimeout
+	if c.endpoints == nil {
+		restCfg.Timeout = c.requestTimeout
+	} else {
+		// The gate bounds each request with the same timeout. rest.Config
+		// Timeout would also set http.Client.Timeout, whose error drops the
+		// *endpoint.UnreachableError of the gate. The kubeconfig cannot set
+		// WrapTransport, so nothing is replaced.
+		restCfg.WrapTransport = func(rt http.RoundTripper) http.RoundTripper {
+			return c.endpoints.WrapTransport(rt, c.requestTimeout)
+		}
+	}
 	cl, err := client.New(restCfg, client.Options{Scheme: c.scheme})
 	if err != nil {
 		return Clients{}, fmt.Errorf("build remote client: %w", err)

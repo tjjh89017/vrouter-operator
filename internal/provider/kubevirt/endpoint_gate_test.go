@@ -1,0 +1,146 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package kubevirt
+
+import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	kubevirtv1 "kubevirt.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	"github.com/tjjh89017/vrouter-operator/internal/provider/endpoint"
+)
+
+// gatedRemoteClients returns the clients that a gated cache builds for a
+// kubeconfig whose server is ts.
+func gatedRemoteClients(t *testing.T, ts *httptest.Server, r *endpoint.Registry, timeout time.Duration) Clients {
+	t.Helper()
+	scheme := newRemoteTestScheme(t)
+	secret := kubeconfigSecret(ts.URL)
+	secret.Data["kubeconfig"] = []byte(kubeconfigYAML(ts.URL, "    insecure-skip-tls-verify: true", ""))
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
+	cache := NewRemoteClientCache(scheme).WithEndpoints(r)
+	cache.requestTimeout = timeout
+	cache.execTimeout = timeout
+	clients, err := cache.Get(t.Context(), cl, "tenant", remoteRef)
+	if err != nil {
+		t.Fatalf("cache.Get() error = %v", err)
+	}
+	return clients
+}
+
+// countingHangingServer is hangingServer that counts the requests it got.
+func countingHangingServer(t *testing.T) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var n atomic.Int32
+	release := make(chan struct{})
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		n.Add(1)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() {
+		close(release)
+		ts.Close()
+	})
+	return ts, &n
+}
+
+// should bound a request to a remote API server that never answers, hold the
+// server, and fail the next request at once without sending it.
+func TestRemoteClients_SilentServerIsHeld(t *testing.T) {
+	ts, requests := countingHangingServer(t)
+	clients := gatedRemoteClients(t, ts, endpoint.NewRegistry(endpoint.Options{}), 300*time.Millisecond)
+	key := client.ObjectKey{Namespace: "ns", Name: "vm1"}
+
+	start := time.Now()
+	err := clients.Reader.Get(t.Context(), key, &kubevirtv1.VirtualMachineInstance{})
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("VMI Get took %v, want it bounded by the request timeout", took)
+	}
+	var u *endpoint.UnreachableError
+	if !errors.As(err, &u) || !strings.HasPrefix(u.Endpoint, "https://127.0.0.1:") {
+		t.Fatalf("VMI Get error = %v, want an *UnreachableError for the API server", err)
+	}
+	start = time.Now()
+	if err := clients.Reader.Get(t.Context(), key, &kubevirtv1.VirtualMachineInstance{}); !errors.Is(err, endpoint.ErrUnreachable) {
+		t.Fatalf("second VMI Get error = %v, want unreachable", err)
+	}
+	if took := time.Since(start); took > 50*time.Millisecond {
+		t.Fatalf("held request took %v, want it at once", took)
+	}
+	if n := requests.Load(); n != 1 {
+		t.Fatalf("the server got %d requests, want 1", n)
+	}
+}
+
+// should hold the server when a pod exec upgrade gets no answer, and fail
+// the next exec at once.
+func TestRemoteExec_SilentServerIsHeld(t *testing.T) {
+	ts, requests := countingHangingServer(t)
+	clients := gatedRemoteClients(t, ts, endpoint.NewRegistry(endpoint.Options{}), 300*time.Millisecond)
+	p := New(clients, "vm1", "ns")
+
+	_, _, err := p.execInPod(t.Context(), "ns", "virt-launcher-vm1", []string{"true"})
+	if !errors.Is(err, endpoint.ErrUnreachable) {
+		t.Fatalf("exec error = %v, want unreachable", err)
+	}
+	start := time.Now()
+	if _, _, err := p.execInPod(t.Context(), "ns", "virt-launcher-vm1", []string{"true"}); !errors.Is(err, endpoint.ErrUnreachable) {
+		t.Fatalf("second exec error = %v, want unreachable", err)
+	}
+	if took := time.Since(start); took > 50*time.Millisecond {
+		t.Fatalf("held exec took %v, want it at once", took)
+	}
+	if n := requests.Load(); n != 1 {
+		t.Fatalf("the server got %d requests, want 1", n)
+	}
+}
+
+// should keep an API error answer of a remote server as it is: the server
+// answers, so it is not held and the next request is sent.
+func TestRemoteClients_ErrorAnswerIsNotHeld(t *testing.T) {
+	var requests atomic.Int32
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403,` +
+			`"message":"forbidden"}`))
+	}))
+	t.Cleanup(ts.Close)
+	clients := gatedRemoteClients(t, ts, endpoint.NewRegistry(endpoint.Options{}), time.Second)
+	for i := range 2 {
+		before := requests.Load()
+		err := clients.Reader.Get(t.Context(), client.ObjectKey{Namespace: "ns", Name: "vm1"}, &kubevirtv1.VirtualMachineInstance{})
+		if err == nil || errors.Is(err, endpoint.ErrUnreachable) {
+			t.Fatalf("VMI Get %d error = %v, want the error of the answer", i+1, err)
+		}
+		if requests.Load() == before {
+			t.Fatalf("VMI Get %d sent no request: a server that answers is held", i+1)
+		}
+	}
+}

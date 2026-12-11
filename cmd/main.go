@@ -215,7 +215,7 @@ func main() {
 
 	// Shared by the VRouterTarget and VRouterConfig controllers so both reuse
 	// one client set per remote KubeVirt kubeconfig Secret.
-	kubeVirtClients := provider.NewKubeVirtClientCache(mgr.GetScheme())
+	kubeVirtClients := provider.NewKubeVirtClientCache(mgr.GetScheme(), endpoints)
 	// The cache removes entries of remote clusters that no target used for a
 	// while; the manager runs that sweep and stops it on shutdown.
 	if err := mgr.Add(kubeVirtClients); err != nil {

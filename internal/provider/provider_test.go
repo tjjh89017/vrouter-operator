@@ -311,7 +311,7 @@ func TestKubeVirtClients_KubeconfigTargetsRemoteServer(t *testing.T) {
 	target := remoteKubeVirtTarget()
 	local := &rest.Config{Host: "https://local.example.com"}
 
-	clients, err := kubeVirtClients(context.Background(), target, cl, local, NewKubeVirtClientCache(scheme))
+	clients, err := kubeVirtClients(context.Background(), target, cl, local, NewKubeVirtClientCache(scheme, nil))
 	if err != nil {
 		t.Fatalf("kubeVirtClients() error = %v", err)
 	}
@@ -322,7 +322,7 @@ func TestKubeVirtClients_KubeconfigTargetsRemoteServer(t *testing.T) {
 		t.Fatalf("Reader is the local client, want a remote client")
 	}
 
-	if _, err := New(context.Background(), target, cl, Options{RestConfig: local, KubeVirtClients: NewKubeVirtClientCache(scheme)}); err != nil {
+	if _, err := New(context.Background(), target, cl, Options{RestConfig: local, KubeVirtClients: NewKubeVirtClientCache(scheme, nil)}); err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
 }
@@ -333,7 +333,7 @@ func TestNew_KubeVirtKubeconfigSecretMissing_Errors(t *testing.T) {
 	scheme := newTestScheme(t)
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(runningVMI("router", "foo")).Build()
 	_, err := New(context.Background(), remoteKubeVirtTarget(), cl,
-		Options{RestConfig: &rest.Config{}, KubeVirtClients: NewKubeVirtClientCache(scheme)})
+		Options{RestConfig: &rest.Config{}, KubeVirtClients: NewKubeVirtClientCache(scheme, nil)})
 	if err == nil || !strings.Contains(err.Error(), "read kubeconfig secret foo/remote") {
 		t.Fatalf("error = %v, want a missing-Secret error", err)
 	}

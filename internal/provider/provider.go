@@ -46,8 +46,8 @@ type KubeVirtClientCache = kubevirt.RemoteClientCache
 
 // NewKubeVirtClientCache returns an empty KubeVirtClientCache. scheme must
 // contain the KubeVirt and core/v1 types.
-func NewKubeVirtClientCache(scheme *runtime.Scheme) *KubeVirtClientCache {
-	return kubevirt.NewRemoteClientCache(scheme)
+func NewKubeVirtClientCache(scheme *runtime.Scheme, endpoints *endpoint.Registry) *KubeVirtClientCache {
+	return kubevirt.NewRemoteClientCache(scheme).WithEndpoints(endpoints)
 }
 
 // Options holds what New needs besides the target and the client.
