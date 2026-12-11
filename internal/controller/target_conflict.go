@@ -20,6 +20,9 @@ import (
 	"context"
 	"fmt"
 
+	"k8s.io/apimachinery/pkg/api/equality"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -107,7 +110,12 @@ func configsSharingTarget(ctx context.Context, reader client.Reader, obj client.
 
 // targetUseChanged passes the VRouterConfig events that can change the active
 // config of a target: a create, a delete, a change of spec.targetRef, and the
-// start of a deletion. It drops status updates, which are most events.
+// start of a deletion. It also passes a change of the controller owner
+// reference, which decides whether a binding may write the config, so that a
+// binding blocked by a config starts at once when a user sets that reference.
+// The binding writes the reference only when it creates or takes over a
+// config, so its normal updates add no event. It drops status updates, which
+// are most events.
 var targetUseChanged = predicate.Funcs{
 	UpdateFunc: func(e event.UpdateEvent) bool {
 		oldCfg, okOld := e.ObjectOld.(*vrouterv1.VRouterConfig)
@@ -116,6 +124,7 @@ var targetUseChanged = predicate.Funcs{
 			return false
 		}
 		return configTarget(oldCfg) != configTarget(newCfg) ||
-			oldCfg.DeletionTimestamp.IsZero() != newCfg.DeletionTimestamp.IsZero()
+			oldCfg.DeletionTimestamp.IsZero() != newCfg.DeletionTimestamp.IsZero() ||
+			!equality.Semantic.DeepEqual(metav1.GetControllerOf(oldCfg), metav1.GetControllerOf(newCfg))
 	},
 }
