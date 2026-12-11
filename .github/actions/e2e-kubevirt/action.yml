@@ -1,7 +1,7 @@
 name: 'E2E KubeVirt'
 description: >-
   Stand up k3s + KubeVirt + a real DozenOS containerDisk guest on hardware KVM
-  and run the labeled ginkgo e2e suites
+  and run the e2e suites of test/e2e
 
 # Acceptance gate for issue #38 (kubevirt-e2e) and issue #35 (rollout-e2e).
 # The suite owns operator image build/import and `make install`/`make deploy`;
@@ -26,9 +26,9 @@ inputs:
     description: 'Guest containerDisk tag surfaced via E2E_ROUTER_CONTAINERDISK'
     required: true
   label-filter:
-    description: 'Ginkgo label filter of the run'
+    description: 'Ginkgo label filter of the run; empty runs every spec of test/e2e'
     required: false
-    default: 'manager-e2e || kubevirt-e2e || rollout-e2e'
+    default: ''
 
 runs:
   using: 'composite'
@@ -165,7 +165,7 @@ runs:
         set -euo pipefail
         # E2E_TIMEOUT stays below the caller job's timeout-minutes so a hang
         # is reported by `go test` (with goroutine dumps), not a runner kill.
-        # fail-on-empty fails the run if the label filter matches no spec.
+        # fail-on-empty fails the run if no spec is left to run.
         make test-e2e E2E_CLUSTER=k3s GINKGO_LABEL_FILTER="${GINKGO_LABEL_FILTER}" E2E_TIMEOUT=60m \
           GINKGO_EXTRA_FLAGS=-ginkgo.fail-on-empty
 
