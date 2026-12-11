@@ -1241,15 +1241,19 @@ func (r *VRouterConfigReconciler) vmiToVRouterConfigs(ctx context.Context, obj c
 	return requests
 }
 
-// configsForTarget maps a VRouterTarget change to reconcile requests for all VRouterConfigs that reference it.
+// configsForTarget maps a VRouterTarget change to reconcile requests for the
+// VRouterConfigs of its namespace whose targetRef resolves to it. A config
+// that names a target of the same name in another namespace is not queued:
+// the controller does not act on such a target.
 func (r *VRouterConfigReconciler) configsForTarget(ctx context.Context, obj client.Object) []reconcile.Request {
 	var cfgList vrouterv1.VRouterConfigList
 	if err := r.List(ctx, &cfgList, client.InNamespace(obj.GetNamespace())); err != nil {
 		return nil
 	}
+	key := client.ObjectKeyFromObject(obj)
 	var requests []reconcile.Request
 	for i := range cfgList.Items {
-		if cfgList.Items[i].Spec.TargetRef.Name == obj.GetName() {
+		if configTarget(&cfgList.Items[i]) == key {
 			requests = append(requests, reconcile.Request{
 				NamespacedName: k8stypes.NamespacedName{
 					Namespace: cfgList.Items[i].Namespace,
