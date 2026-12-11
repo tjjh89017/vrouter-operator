@@ -126,10 +126,15 @@ KIND_CLUSTER ?= vrouter-operator-test-e2e
 # imported into the node's containerd instead of `kind load`.
 E2E_CLUSTER ?= kind
 
+# E2E_PACKAGE is the Go package of e2e suites that test-e2e runs. The default
+# package holds the suites for one cluster. test-e2e-external sets it to the
+# external KubeVirt package, whose suite needs a second, remote cluster.
+E2E_PACKAGE ?= ./test/e2e/
+
 # GINKGO_LABEL_FILTER optionally focuses the e2e run on specs carrying a given
-# ginkgo label (e.g. GINKGO_LABEL_FILTER=kubevirt-e2e for the k3s KubeVirt CI
-# job, which stands up real KubeVirt + KVM and runs only that labeled spec).
-# Empty by default: the full suite runs, preserving existing behavior.
+# ginkgo label (e.g. GINKGO_LABEL_FILTER=kubevirt-e2e runs only the KubeVirt
+# provider specs; the KubeVirt CI job leaves out the size-limit-e2e spec on a
+# pull request). Empty by default: every spec of E2E_PACKAGE runs.
 GINKGO_LABEL_FILTER ?=
 
 # Extra Ginkgo flags for test-e2e, e.g. -ginkgo.fail-on-empty. Empty by default.
@@ -165,8 +170,12 @@ endif
 
 .PHONY: test-e2e
 test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated Kind environment, or a pre-provisioned cluster via E2E_CLUSTER.
-	KIND_CLUSTER=$(KIND_CLUSTER) E2E_CLUSTER=$(E2E_CLUSTER) go test ./test/e2e/ -v -ginkgo.v -timeout $(E2E_TIMEOUT) $(if $(GINKGO_LABEL_FILTER),"-ginkgo.label-filter=$(GINKGO_LABEL_FILTER)",) $(GINKGO_EXTRA_FLAGS)
+	KIND_CLUSTER=$(KIND_CLUSTER) E2E_CLUSTER=$(E2E_CLUSTER) go test $(E2E_PACKAGE) -v -ginkgo.v -timeout $(E2E_TIMEOUT) $(if $(GINKGO_LABEL_FILTER),"-ginkgo.label-filter=$(GINKGO_LABEL_FILTER)",) $(GINKGO_EXTRA_FLAGS)
 	$(MAKE) cleanup-test-e2e E2E_CLUSTER=$(E2E_CLUSTER)
+
+.PHONY: test-e2e-external
+test-e2e-external: E2E_PACKAGE = ./test/e2e-external/
+test-e2e-external: test-e2e ## Run the external KubeVirt e2e suite. Expects the pre-provisioned operator and remote clusters of its CI job.
 
 .PHONY: cleanup-test-e2e
 cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests (skipped when E2E_CLUSTER!=kind)

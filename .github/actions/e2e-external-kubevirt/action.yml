@@ -2,7 +2,7 @@ name: 'E2E External KubeVirt'
 description: >-
   Stand up two clusters on one runner: host k3s with KubeVirt and a real
   DozenOS guest (remote cluster), and a k3d cluster without KubeVirt that runs
-  the operator. Run the external-kubevirt-e2e ginkgo suite.
+  the operator. Run the external KubeVirt e2e suite of test/e2e-external.
 
 # Acceptance gate for issue #4 (VRouterTarget provider.kubevirt.kubeconfig).
 # The suite owns operator image build/import, `make install`/`make deploy`,
@@ -265,8 +265,8 @@ runs:
         set -euo pipefail
         # E2E_TIMEOUT stays below the caller job's timeout-minutes so a hang
         # is reported by `go test` (with goroutine dumps), not a runner kill.
-        # fail-on-empty fails the run if the label filter matches no spec.
-        make test-e2e E2E_CLUSTER=k3d GINKGO_LABEL_FILTER='external-kubevirt-e2e' E2E_TIMEOUT=30m \
+        # fail-on-empty fails the run if the package has no spec.
+        make test-e2e-external E2E_CLUSTER=k3d E2E_TIMEOUT=30m \
           GINKGO_EXTRA_FLAGS=-ginkgo.fail-on-empty
 
     # Prints no Secret data: Secrets are listed by name only.

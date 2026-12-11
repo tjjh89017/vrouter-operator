@@ -72,9 +72,7 @@ jobs:
           # the size limit; the push to main, the weekly and the manual runs
           # include it.
           label-filter: >-
-            ${{ github.event_name == 'pull_request'
-            && '(manager-e2e || kubevirt-e2e || rollout-e2e) && !size-limit-e2e'
-            || 'manager-e2e || kubevirt-e2e || rollout-e2e' }}
+            ${{ github.event_name == 'pull_request' && '!size-limit-e2e' || '' }}
 
   e2e-external-kubevirt:
     name: E2E External KubeVirt
