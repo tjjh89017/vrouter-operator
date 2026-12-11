@@ -555,8 +555,8 @@ func failedForGeneration(cfg *vrouterv1.VRouterConfig) bool {
 // it was the frontier) counts as not yet Applied in WaitForApplied: the walk
 // keeps polling rather than erroring. The binding controller writes that
 // config again (createOrUpdateOne) when the walk reaches the frontier as a
-// first mismatch; a first mismatch before the frontier waits until the
-// config exists again.
+// first mismatch; for a first mismatch before the frontier, gateRemaining
+// keeps only the time gate and does not call this function.
 func frontierRemaining(mode string, rollout *vrouterv1.RolloutSpec, cfg *vrouterv1.VRouterConfig, frontier *vrouterv1.RolloutStatus, now time.Time) time.Duration {
 	switch mode {
 	case vrouterv1.RolloutModeFixedInterval:
@@ -609,10 +609,15 @@ func (r *VRouterBindingReconciler) gateRemaining(ctx context.Context, binding *v
 	if err != nil {
 		return 0, err
 	}
-	if cfg != nil && !metav1.IsControlledBy(cfg, binding) {
-		// The Applied condition of a config that another object controls
-		// says nothing about the write of this binding: count it as missing.
-		cfg = nil
+	if cfg == nil || !metav1.IsControlledBy(cfg, binding) {
+		// The frontier config is gone or another object controls it: no
+		// write of this binding is in flight there, and its Applied
+		// condition says nothing about one. Waiting for that condition
+		// would wait for ever, because the walk stops at an earlier first
+		// mismatch and never writes the frontier again. Keep only the time
+		// gate, as for a frontier that left targetRefs.
+		d := rolloutWaitDuration(mode, binding.Spec.Rollout)
+		return frontier.LastUpdateTime.Time.Add(d).Sub(now), nil
 	}
 	return frontierRemaining(mode, binding.Spec.Rollout, cfg, frontier, now), nil
 }

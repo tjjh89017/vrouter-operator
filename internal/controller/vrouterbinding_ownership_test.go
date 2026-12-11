@@ -330,35 +330,6 @@ func TestBindingWrite_WaitForApplied_FailedConfigNotControlledIsNoHalt(t *testin
 	assertNotControlledReady(t, binding, "b.t0", tc.cause)
 }
 
-// Mode WaitForApplied: the write gate does not take the Applied condition of
-// a frontier config that the binding does not control as the Applied of its
-// own write.
-func TestBindingRollout_GateIgnoresAppliedOfConfigNotControlled(t *testing.T) {
-	binding := ownedBinding([]string{"t0", "t1"}, &vrouterv1.RolloutSpec{
-		Mode:         vrouterv1.RolloutModeWaitForApplied,
-		PollInterval: metav1.Duration{Duration: 10 * time.Second},
-	})
-	binding.Status.Rollout = &vrouterv1.RolloutStatus{
-		LastUpdatedTarget: "t1",
-		LastUpdateTime:    metav1.NewTime(time.Now().Add(-time.Hour)),
-	}
-	cl, scheme := newRolloutFixture(t, rolloutTemplate("cfg"), rolloutTarget("t0"), rolloutTarget("t1"), binding)
-	r := &VRouterBindingReconciler{Client: cl, Scheme: scheme}
-	createObject(t, cl, configOf("b.t1", "t1", nil, desiredSpec(t, r, binding, "t1")))
-	markConfigApplied(t, cl, "t1", time.Now().Add(-time.Hour))
-
-	res, err := r.onChange(t.Context(), reconcile.Request{}, binding)
-	if err != nil {
-		t.Fatalf("reconcile: %v", err)
-	}
-	if res.RequeueAfter != 10*time.Second {
-		t.Errorf("result = %+v, want a poll after 10s", res)
-	}
-	if _, ok := getConfig(t, cl, "t0"); ok {
-		t.Error("config b.t0 was written on the Applied condition of a config that the binding does not control")
-	}
-}
-
 // Case c ends by itself: the event of the earlier binding's config maps to
 // the binding of the same name, and once the garbage collector deleted that
 // config the next reconcile writes the binding's own config.
