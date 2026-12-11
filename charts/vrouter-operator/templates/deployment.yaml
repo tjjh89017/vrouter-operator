@@ -30,12 +30,9 @@ spec:
         - name: KUBERNETES_CLUSTER_DOMAIN
           value: {{ quote .Values.kubernetesClusterDomain }}
         {{- range .Values.controllerManager.manager.env }}
-        - name: {{ .name | quote }}
+        - {{ toYaml (omit . "value") | indent 10 | trim }}
           {{- if not (kindIs "invalid" .value) }}
-          value: {{ toString .value | quote }}
-          {{- end }}
-          {{- with .valueFrom }}
-          valueFrom: {{- toYaml . | nindent 12 }}
+          value: {{ if kindIs "string" .value }}{{ .value | quote }}{{ else }}{{ .value | toJson | quote }}{{ end }}
           {{- end }}
         {{- end }}
         image: {{ .Values.controllerManager.manager.image.repository }}:{{ .Values.controllerManager.manager.image.tag

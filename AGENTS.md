@@ -54,10 +54,14 @@ make build-installer IMG=<image>
 #     not give ENABLE_WEBHOOKS=false as an example: the chart always installs
 #     the webhook configurations with failurePolicy Fail, so every write of
 #     the six CRDs would then fail
-#   - deployment.yaml: each `env` entry is rendered field by field (name,
-#     value, valueFrom), and `value` goes through toString and quote, so an
-#     unquoted boolean or number in a values file renders as a string
-#     (toYaml would render `value: false`, which the API server rejects)
+#   - deployment.yaml: each `env` entry is rendered with toYaml without its
+#     `value` key (so an unknown key such as a typo still reaches the API
+#     server and is rejected there), and `value` is added quoted: a string as
+#     it is, any other value through toJson. An unquoted boolean or number in
+#     a values file then renders as a string ("false", "536870912"); toYaml
+#     alone renders `value: false`, which the API server rejects, and
+#     toString renders a large number from a values file in e-notation,
+#     because Helm reads it as float64
 #   - values.yaml + deployment.yaml: manager `imagePullPolicy` field wired to
 #     the container spec (helmify does not generate it)
 #   - values.yaml + deployment.yaml: top-level `imagePullSecrets: []` rendered
