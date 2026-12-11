@@ -84,6 +84,7 @@ func (v *VRouterBindingCustomValidator) ValidateCreate(ctx context.Context, obj 
 	if err := validateBinding(ctx, v.Client, vrouterbinding); err != nil {
 		return warnings, err
 	}
+	warnings = append(warnings, saveFalseWarnings(ctx, v.Client, vrouterbinding.Spec.Save, bindingTargets(vrouterbinding))...)
 	return append(warnings, bindingTargetWarnings(ctx, v.Client, vrouterbinding, bindingTargets(vrouterbinding))...), nil
 }
 
@@ -102,6 +103,7 @@ func (v *VRouterBindingCustomValidator) ValidateUpdate(ctx context.Context, oldO
 	if err := validateBinding(ctx, v.Client, vrouterbinding); err != nil {
 		return warnings, err
 	}
+	warnings = append(warnings, saveFalseWarnings(ctx, v.Client, vrouterbinding.Spec.Save, bindingTargets(vrouterbinding))...)
 	added := addedTargets(oldObj, vrouterbinding)
 	return append(warnings, bindingTargetWarnings(ctx, v.Client, vrouterbinding, added)...), nil
 }

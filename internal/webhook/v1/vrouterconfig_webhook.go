@@ -88,7 +88,12 @@ func (v *VRouterConfigCustomValidator) ValidateCreate(ctx context.Context, obj *
 	if err := validateVRouterConfig(ctx, v.Client, vrouterconfig); err != nil {
 		return nil, err
 	}
-	return configTargetWarnings(ctx, v.Client, vrouterconfig), nil
+	return append(configSaveWarnings(ctx, v.Client, vrouterconfig), configTargetWarnings(ctx, v.Client, vrouterconfig)...), nil
+}
+
+// configSaveWarnings warns when cfg sets save: false for a vrouter-daemon target.
+func configSaveWarnings(ctx context.Context, cl client.Client, cfg *vrouterv1.VRouterConfig) admission.Warnings {
+	return saveFalseWarnings(ctx, cl, cfg.Spec.Save, []client.ObjectKey{configTargetKey(cfg)})
 }
 
 // ValidateUpdate implements admission.Validator so a webhook will be registered for the type VRouterConfig.
@@ -105,10 +110,11 @@ func (v *VRouterConfigCustomValidator) ValidateUpdate(ctx context.Context, oldOb
 	if err := validateVRouterConfig(ctx, v.Client, vrouterconfig); err != nil {
 		return nil, err
 	}
+	warnings := configSaveWarnings(ctx, v.Client, vrouterconfig)
 	if configTargetKey(oldObj) == configTargetKey(newObj) {
-		return nil, nil
+		return warnings, nil
 	}
-	return configTargetWarnings(ctx, v.Client, vrouterconfig), nil
+	return append(warnings, configTargetWarnings(ctx, v.Client, vrouterconfig)...), nil
 }
 
 func validateVRouterConfig(ctx context.Context, cl client.Client, cfg *vrouterv1.VRouterConfig) error {

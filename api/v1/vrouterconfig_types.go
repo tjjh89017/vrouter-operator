@@ -26,7 +26,10 @@ type VRouterConfigSpec struct {
 	// TargetRef references the VRouterTarget that describes the provider and router.
 	TargetRef NameRef `json:"targetRef"`
 	// Save controls whether the applied configuration is persisted so it
-	// survives a reboot. Defaults to true when unset.
+	// survives a reboot. Defaults to true when unset. The vrouter-daemon
+	// provider ignores false: its agent always saves the configuration, and
+	// the admission webhook returns a warning for save: false with such a
+	// target.
 	// +kubebuilder:default=true
 	// +optional
 	Save *bool `json:"save,omitempty"`
