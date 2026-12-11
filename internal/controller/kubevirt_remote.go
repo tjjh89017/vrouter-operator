@@ -18,7 +18,11 @@ package controller
 
 import (
 	"context"
+	"sync"
+	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
@@ -68,4 +72,77 @@ func targetsForKubeconfigSecret(ctx context.Context, reader client.Reader, secre
 		}
 	}
 	return out
+}
+
+// kubeconfigRecheck is the wait before a reconcile reads a kubeconfig Secret
+// again when the cache that the provider reads it from has not yet caught
+// up with the Secret event that queued the reconcile. The two caches are
+// fed by two watches of the same API server, so the gap is short.
+const kubeconfigRecheck = 500 * time.Millisecond
+
+// kubeconfigEventMaxAge bounds how long a recorded Secret event can hold
+// reconciles back. A cache that has not caught up by then is not waited
+// for: the provider reads what it has, as before. The check compares
+// resourceVersions for equality only, because they are opaque strings; a
+// typed cache that is already ahead of the recorded event therefore also
+// waits, and this bound limits that worst case to one wait of this length
+// per Secret change.
+const kubeconfigEventMaxAge = 30 * time.Second
+
+// kubeconfigEvents records the resourceVersion of the last event of each
+// kubeconfig Secret that a remote KubeVirt target references. The Secret
+// watch of the controllers sees only metadata, from its own informer; the
+// remote client cache of the provider reads the whole Secret through the
+// typed cache of the manager client, a second informer that can be behind
+// the first. A reconcile queued by the event could then build its clients
+// from the old kubeconfig, and no later event would correct it. The zero
+// value is ready to use.
+type kubeconfigEvents struct {
+	mu   sync.Mutex
+	seen map[k8stypes.NamespacedName]kubeconfigEvent
+}
+
+type kubeconfigEvent struct {
+	resourceVersion string
+	at              time.Time
+}
+
+// record stores the resourceVersion of a Secret event.
+func (e *kubeconfigEvents) record(secret client.Object, now time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.seen == nil {
+		e.seen = make(map[k8stypes.NamespacedName]kubeconfigEvent)
+	}
+	e.seen[client.ObjectKeyFromObject(secret)] = kubeconfigEvent{resourceVersion: secret.GetResourceVersion(), at: now}
+}
+
+// behind reports whether reader still holds an older copy of the kubeconfig
+// Secret of target than the last event showed. A read error is not a lag:
+// the provider reads the Secret again and reports the error. When the copy
+// matches the event, or the event is older than kubeconfigEventMaxAge, the
+// record is dropped.
+func (e *kubeconfigEvents) behind(ctx context.Context, reader client.Reader, target *vrouterv1.VRouterTarget,
+	now time.Time) bool {
+	if !isRemoteKubeVirt(target) {
+		return false
+	}
+	key := k8stypes.NamespacedName{Namespace: target.Namespace, Name: target.Spec.Provider.KubeVirt.Kubeconfig.SecretRef.Name}
+	e.mu.Lock()
+	ev, ok := e.seen[key]
+	e.mu.Unlock()
+	if !ok {
+		return false
+	}
+	var secret corev1.Secret
+	if err := reader.Get(ctx, key, &secret); err == nil && secret.ResourceVersion != ev.resourceVersion &&
+		now.Sub(ev.at) < kubeconfigEventMaxAge {
+		return true
+	}
+	e.mu.Lock()
+	if e.seen[key] == ev {
+		delete(e.seen, key)
+	}
+	e.mu.Unlock()
+	return false
 }

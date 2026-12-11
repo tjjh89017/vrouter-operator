@@ -58,6 +58,8 @@ type VRouterConfigReconciler struct {
 	unconfirmed dispatchCounts
 	// lost bounds the retries of applies whose result was lost.
 	lost dispatchCounts
+	// kubeconfigs holds the versions of the kubeconfig Secret events.
+	kubeconfigs kubeconfigEvents
 	// KubeVirtClients caches clients for remote KubeVirt clusters.
 	KubeVirtClients *provider.KubeVirtClientCache
 	// Endpoints is the shared state of the endpoints that did not answer;
@@ -296,6 +298,14 @@ func (r *VRouterConfigReconciler) onChange(ctx context.Context, _ ctrl.Request, 
 		return ctrl.Result{}, r.markNotApplicable(ctx, cfg, vrouterv1.ReasonUnresolvedReference,
 			fmt.Sprintf("VRouterTarget %s is not used: %s", configTarget(cfg), msg),
 			"mark Pending for a target that is not used")
+	}
+
+	// A rotated kubeconfig: wait until the cache that the provider reads the
+	// Secret from shows the version of the event, so the clients are not
+	// built from the old one.
+	if r.kubeconfigs.behind(ctx, r.Client, &target, r.now()) {
+		log.V(1).Info("kubeconfig Secret not yet in the cache, reading it again", "requeueAfter", kubeconfigRecheck)
+		return ctrl.Result{RequeueAfter: kubeconfigRecheck}, nil
 	}
 
 	// The target can be used now: a report that it could not be used goes.
@@ -1514,6 +1524,9 @@ func (r *VRouterConfigReconciler) configsOnSameTarget(ctx context.Context, obj c
 // build failed on a bad kubeconfig then retries without its error backoff.
 func (r *VRouterConfigReconciler) secretToVRouterConfigs(ctx context.Context, obj client.Object) []reconcile.Request {
 	targets := targetsForKubeconfigSecret(ctx, r.Client, obj)
+	if len(targets) > 0 {
+		r.kubeconfigs.record(obj, r.now())
+	}
 	requests := make([]reconcile.Request, 0, len(targets))
 	for i := range targets {
 		requests = append(requests, r.configsForTarget(ctx, &targets[i])...)
