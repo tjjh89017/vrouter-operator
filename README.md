@@ -76,7 +76,7 @@ Controller                    Controller
 
 ### Prerequisites
 
-- Kubernetes 1.24+
+- Kubernetes 1.30+ (the operator needs the WebSocket pod exec protocol; see [Prerequisites](#prerequisites))
 - [cert-manager](https://cert-manager.io/docs/installation/) installed (required for webhook TLS)
   ```bash
   kubectl apply -f https://github.com/cert-manager/cert-manager/releases/latest/download/cert-manager.yaml
@@ -96,7 +96,7 @@ helm install vrouter-operator ./charts/vrouter-operator \
 # Pin to a specific image tag
 helm install vrouter-operator ./charts/vrouter-operator \
   --namespace vrouter-system --create-namespace \
-  --set controllerManager.manager.image.tag=v0.1.0
+  --set controllerManager.manager.image.tag=1.3.2
 
 # Pull from a private registry
 helm install vrouter-operator ./charts/vrouter-operator \
@@ -125,13 +125,13 @@ helm uninstall vrouter-operator --namespace vrouter-system
 make install          # install CRDs into current cluster
 make deploy           # deploys ghcr.io/tjjh89017/vrouter-operator:latest by default
 # or pin a version:
-make deploy IMG=ghcr.io/tjjh89017/vrouter-operator:v0.1.0
+make deploy IMG=ghcr.io/tjjh89017/vrouter-operator:1.3.2
 ```
 
 ### Single YAML
 
 ```bash
-make build-installer IMG=ghcr.io/tjjh89017/vrouter-operator:v0.1.0   # writes dist/install.yaml
+make build-installer IMG=ghcr.io/tjjh89017/vrouter-operator:1.3.2   # writes dist/install.yaml
 kubectl apply -f dist/install.yaml
 ```
 
