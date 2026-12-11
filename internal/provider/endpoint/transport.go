@@ -93,12 +93,20 @@ func HTTPOutcome(ctx context.Context, res RequestResult) Outcome {
 		return Unknown
 	case !res.Connected && res.Timeout > 0 && res.Elapsed >= res.Timeout*9/10:
 		return Failed
-	case ctx.Err() != nil:
+	case ctx.Err() != nil, callerDeadlinePassed(ctx):
 		return Unknown
 	case res.Connected && closedByPeer(res.Err):
 		return Unknown
 	}
 	return Failed
+}
+
+// callerDeadlinePassed reports whether the deadline of ctx has passed. The
+// WebSocket dialer sets that deadline on the connection, so a read can fail
+// with a timeout a moment before ctx reports its end.
+func callerDeadlinePassed(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
 }
 
 // closedByPeer reports whether err is a connection that the other side
