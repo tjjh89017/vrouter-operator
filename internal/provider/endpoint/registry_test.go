@@ -384,3 +384,59 @@ func TestIdleRecordIsDropped(t *testing.T) {
 		t.Fatalf("Begin() of the dropped endpoint = %v, %v; want a normal call", a, err)
 	}
 }
+
+// late begins a call now and returns it, to end it after a failure.
+func late(t *testing.T, r *Registry) *Attempt {
+	t.Helper()
+	a, err := r.Begin(context.Background(), key)
+	if err != nil {
+		t.Fatalf("Begin() = %v, want a call let through", err)
+	}
+	return a
+}
+
+// An answer of a call that began before the failure that set the hold does
+// not end it, in the first outage and in one that a failure after an answer
+// continues. The next probe begins after the failure and ends the hold, so
+// the rule keeps a recovered endpoint held for at most one hold.
+func TestLateAnswerDoesNotEndTheHold(t *testing.T) {
+	c := newClock()
+	r := NewRegistry(Options{Now: c.Now})
+
+	// First outage: a fast call is in flight when a slow one fails.
+	inFlight := late(t, r)
+	c.Advance(time.Second)
+	_ = fail(t, r)
+	c.Advance(time.Second)
+	if err := inFlight.End(context.Background(), Reached, nil); err != nil {
+		t.Fatal(err)
+	}
+	held(t, r)
+
+	c.Advance(HoldInitial)
+	probe := late(t, r)
+	if !probe.Probe() {
+		t.Fatal("the call after the hold is no probe")
+	}
+	_ = probe.End(context.Background(), Reached, nil)
+	if r.Check(key) != nil {
+		t.Fatal("the endpoint is held after its probe answered")
+	}
+
+	// Continued outage: the same, soon after the answer.
+	inFlight = late(t, r)
+	c.Advance(time.Second)
+	_ = fail(t, r)
+	c.Advance(time.Second)
+	_ = inFlight.End(context.Background(), Reached, nil)
+	u := held(t, r)
+	if hold := u.RetryAt.Sub(c.Now().Add(-time.Second)); hold != 2*HoldInitial {
+		t.Fatalf("continued outage holds for %v, want %v", hold, 2*HoldInitial)
+	}
+	c.Advance(2 * HoldInitial)
+	probe = late(t, r)
+	_ = probe.End(context.Background(), Reached, nil)
+	if r.Check(key) != nil {
+		t.Fatal("the endpoint is held after its probe answered")
+	}
+}
