@@ -268,6 +268,9 @@ func agentHeredocEnd(config string) int {
 // A config with a line that ends the agent's here-document is not sent: the
 // agent would run the lines after it as shell commands, as root on the
 // router. Its handle gives ErrApplyRejected, a final failure.
+//
+// The save argument is not used: the agent always ends its apply script with
+// save, and ApplyConfig has no field for it, so save false has no effect.
 func (p *Provider) ExecScript(_ context.Context, config, commands string, _ bool) (int64, error) {
 	payload, err := json.Marshal(configPayload{Config: config, Commands: commands})
 	if err != nil {

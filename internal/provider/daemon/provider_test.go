@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 
 	controlpb "github.com/tjjh89017/vrouter-daemon/gen/go/controlpb"
 	"github.com/tjjh89017/vrouter-operator/internal/provider/types"
@@ -289,5 +290,30 @@ func TestExecScript_DeadlineOfLargestTimeout(t *testing.T) {
 	}
 	if timeoutSeconds != math.MaxInt32 {
 		t.Errorf("request timeoutSeconds %d, want %d", timeoutSeconds, int32(math.MaxInt32))
+	}
+}
+
+// should send the same request for save false as for save true: the agent
+// always saves, and the request has no field for it.
+func TestExecScript_SaveFalseSendsTheSameRequest(t *testing.T) {
+	var requests []*controlpb.ApplyConfigRequest
+	client := &fakeControlServiceClient{
+		applyConfigFn: func(_ context.Context, in *controlpb.ApplyConfigRequest) (*controlpb.ApplyConfigResponse, error) {
+			requests = append(requests, in)
+			return &controlpb.ApplyConfigResponse{Success: true}, nil
+		},
+	}
+	p := &Provider{client: client, agentID: "agent-1", timeoutSeconds: 60}
+	for _, save := range []bool{true, false} {
+		pid, err := p.ExecScript(context.Background(), "set system host-name test", "set a", save)
+		if err != nil {
+			t.Fatalf("ExecScript save=%v: %v", save, err)
+		}
+		if _, err := waitForExecDone(t, p, pid, 2*time.Second); err != nil {
+			t.Fatalf("GetExecStatus save=%v: %v", save, err)
+		}
+	}
+	if len(requests) != 2 || !proto.Equal(requests[0], requests[1]) {
+		t.Fatalf("requests %v, want two equal requests", requests)
 	}
 }
