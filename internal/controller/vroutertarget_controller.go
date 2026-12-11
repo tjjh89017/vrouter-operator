@@ -71,6 +71,15 @@ type VRouterTargetReconciler struct {
 	// Now returns the current time. Tests set it to a simulated clock; nil
 	// means time.Now.
 	Now func() time.Time
+	// kubeconfigs holds the versions of the kubeconfig Secret events.
+	kubeconfigs kubeconfigEvents
+}
+
+func (r *VRouterTargetReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
 }
 
 // +kubebuilder:rbac:groups=vrouter.kojuro.date,resources=vroutertargets,verbs=get;list;watch;create;update;patch;delete
@@ -93,6 +102,13 @@ func (r *VRouterTargetReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// a conflict of the report is a normal event and is decided again soon,
 	// as after a conflict of the poll write.
 	refusal := clusterRefRefusal(&target)
+	// A rotated kubeconfig: wait until the cache that the provider reads the
+	// Secret from shows the version of the event, so the clients are not
+	// built from the old one.
+	if refusal == "" && r.kubeconfigs.behind(ctx, r.Client, &target, r.now()) {
+		log.V(1).Info("kubeconfig Secret not yet in the cache, reading it again", "requeueAfter", kubeconfigRecheck)
+		return ctrl.Result{RequeueAfter: kubeconfigRecheck}, nil
+	}
 	var prov provider.Provider
 	var buildErr error
 	if refusal == "" {
@@ -247,6 +263,9 @@ func (r *VRouterTargetReconciler) vmiToVRouterTargets(ctx context.Context, obj c
 // effect without waiting for the next poll.
 func (r *VRouterTargetReconciler) secretToVRouterTargets(ctx context.Context, obj client.Object) []reconcile.Request {
 	targets := targetsForKubeconfigSecret(ctx, r.Client, obj)
+	if len(targets) > 0 {
+		r.kubeconfigs.record(obj, r.now())
+	}
 	requests := make([]reconcile.Request, 0, len(targets))
 	for _, t := range targets {
 		requests = append(requests, reconcile.Request{
