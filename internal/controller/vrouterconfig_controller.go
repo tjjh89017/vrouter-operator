@@ -285,14 +285,23 @@ func (r *VRouterConfigReconciler) onChange(ctx context.Context, _ ctrl.Request, 
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("build provider: %w", err)
 	}
+	return r.dispatchIfRunning(ctx, cfg, prov, &target)
+}
+
+// dispatchIfRunning is the part of onChange after the provider is built:
+// the VM state, then the readiness check and the dispatch or poll. It is
+// factored out so tests can drive it with a fake Provider.
+func (r *VRouterConfigReconciler) dispatchIfRunning(ctx context.Context, cfg *vrouterv1.VRouterConfig,
+	prov provider.Provider, target *vrouterv1.VRouterTarget) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
 
 	// Check whether the VM is running; if stopped, return without requeue.
-	// The VRouterTarget controller polls IsVMRunning every 60 s and patches
+	// The VRouterTarget controller polls IsVMRunning every 60 s and writes
 	// Status.VMRunning; that status change triggers a configsForTarget watch
 	// event which will re-enqueue this VRouterConfig when the VM comes back.
 	running, err := prov.IsVMRunning(ctx)
 	if unreachable, ok := asUnreachable(err); ok {
-		return r.waitForEndpoint(ctx, cfg, dispatchDue(cfg, &target), unreachable)
+		return r.waitForEndpoint(ctx, cfg, dispatchDue(cfg, target), unreachable)
 	}
 	// Any other outcome, an error answer too, shows that the endpoint
 	// answers again. A reconcile that goes on to the readiness check removes
@@ -308,16 +317,41 @@ func (r *VRouterConfigReconciler) onChange(ctx context.Context, _ ctrl.Request, 
 	}
 	if !running {
 		log.Info("VM is stopped, skipping reconcile")
-		if isRemoteKubeVirt(&target) {
+		if isRemoteKubeVirt(target) {
 			// No local VMI event announces a remote VM start, and the
 			// target's vmRunning may not change if the VM restarts between
 			// two target polls, so poll here too.
 			return ctrl.Result{RequeueAfter: vmRunningPollInterval}, nil
 		}
+		if isLocalKubeVirt(target) {
+			return ctrl.Result{}, r.markVMStopped(ctx, cfg)
+		}
 		return ctrl.Result{}, nil
 	}
 
-	return r.checkReadyAndDispatch(ctx, cfg, prov, &target)
+	return r.checkReadyAndDispatch(ctx, cfg, prov, target)
+}
+
+// markVMStopped resets an Applied config of a local KubeVirt target whose VM
+// is not running to Pending, so the start of the VM applies it again. Such a
+// target records no reboot time, and the reset of a failed readiness check
+// needs a reconcile while the router boots, which a busy worker or an
+// operator restart can miss. Proxmox and remote KubeVirt targets are not
+// reset: the reboot time of the start forces their one new apply, and a
+// reset as well would apply twice. A Failed config stays Failed.
+func (r *VRouterConfigReconciler) markVMStopped(ctx context.Context, cfg *vrouterv1.VRouterConfig) error {
+	if cfg.Status.Phase != vrouterv1.PhaseApplied {
+		return nil
+	}
+	cfg.Status.Phase = vrouterv1.PhasePending
+	meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
+		Type:               vrouterv1.ConditionApplied,
+		Status:             metav1.ConditionFalse,
+		Reason:             reasonVMNotRunning,
+		Message:            "the VM is not running; the configuration is applied again when it runs",
+		ObservedGeneration: cfg.Status.ObservedGeneration,
+	})
+	return r.updateStatus(ctx, cfg, "mark Pending after the VM stopped")
 }
 
 // checkReadyAndDispatch implements steps 1-3 of onChange: the CheckReady
@@ -1247,3 +1281,7 @@ func (r *VRouterConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	return b.Named("vrouterconfig").Complete(r)
 }
+
+// reasonVMNotRunning is the Applied=False reason of a config whose result
+// was Applied when the VM of its local KubeVirt target stopped.
+const reasonVMNotRunning = "VMNotRunning"

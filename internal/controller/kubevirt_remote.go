@@ -31,6 +31,14 @@ func isRemoteKubeVirt(target *vrouterv1.VRouterTarget) bool {
 	return kv != nil && kv.Kubeconfig != nil
 }
 
+// isLocalKubeVirt reports whether the target's VM runs in the operator's
+// own cluster, where a VMI watch sees its start and stop.
+func isLocalKubeVirt(target *vrouterv1.VRouterTarget) bool {
+	kv := target.Spec.Provider.KubeVirt
+	return target.Spec.Provider.Type != vrouterv1.ProviderProxmox &&
+		target.Spec.Provider.Type != vrouterv1.ProviderVRouterDaemon && kv != nil && kv.Kubeconfig == nil
+}
+
 // localKubeVirtVMIMatches reports whether a local VMI event with the given
 // name and namespace concerns the target. Remote targets never match.
 func localKubeVirtVMIMatches(target *vrouterv1.VRouterTarget, vmiName, vmiNS string) bool {
