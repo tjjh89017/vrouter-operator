@@ -98,7 +98,7 @@ var pingPath = fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/ping", testNode, t
 // getPing sends a GET of pingPath through tryDo; a GET goes to the next
 // endpoint after any network error.
 func getPing(p *Provider) error {
-	_, _, err := p.tryDo(context.Background(), http.MethodGet, pingPath, nil, safeToRepeat)
+	_, err := p.tryDo(context.Background(), http.MethodGet, pingPath, nil, safeToRepeat)
 	return err
 }
 
