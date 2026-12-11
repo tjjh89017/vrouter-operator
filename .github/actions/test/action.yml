@@ -14,6 +14,22 @@ runs:
         path: bin
         key: ${{ runner.os }}-tools-${{ hashFiles('Makefile', 'go.mod') }}
 
+    # The tests of the apply transfer run its start program with the tools
+    # of busybox; in CI a missing busybox fails them instead of skipping.
+    - name: Install busybox
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! command -v busybox > /dev/null; then
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends busybox
+        fi
+        busybox 2>&1 | sed -n 1p
+
     - name: Run tests
       shell: bash
       run: make test
+
+    - name: List the start program tests
+      shell: bash
+      run: go test ./internal/provider/qga/ -run '^TestStart_' -count=1 -v
