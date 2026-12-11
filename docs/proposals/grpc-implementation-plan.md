@@ -1,5 +1,7 @@
 # gRPC Agent Implementation Plan
 
+**Status**: Part B (the operator side) is implemented as the vrouter-daemon provider (`internal/provider/daemon/`, SPEC §9.8). Part A lives in the vrouter-daemon repository. Where this plan differs from the code, the SPEC describes the code.
+
 ## Context
 
 The vrouter-operator currently pushes configuration to VyOS routers inside VMs via QGA (KubeVirt WebSocket pod exec / Proxmox REST). To support bare metal VyOS routers, a standalone daemon service is needed: the daemon manages agent connections and exposes a control API, while the operator calls that API through a provider adapter.

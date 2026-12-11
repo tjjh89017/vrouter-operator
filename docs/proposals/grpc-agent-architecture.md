@@ -1,6 +1,6 @@
 # gRPC Agent Architecture for Bare Metal VyOS
 
-**Status**: Proposal (not yet implemented)
+**Status**: Implemented in a changed form as the vrouter-daemon provider (`internal/provider/daemon/`, SPEC §9.8): a separate vrouter-daemon service holds the agent connections, and the operator calls its `ControlService` over gRPC (see [grpc-implementation-plan.md](grpc-implementation-plan.md)). The text below is the original proposal; where it differs, the SPEC describes the code.
 **Date**: 2026-03-15
 
 ## Goal
@@ -13,7 +13,7 @@ Support bare metal VyOS routers that have no hypervisor-level management channel
 |----------|--------------|-----------------|
 | KubeVirt VM | QGA (hypervisor channel, no network needed) | Yes |
 | Proxmox VM | Proxmox REST API + QGA | Yes |
-| Bare metal VyOS | **None** — no hypervisor, no QGA | No |
+| Bare metal VyOS | **None** — no hypervisor, no QGA | No (at the time of the proposal; now through vrouter-daemon) |
 
 QGA is deliberately retained for KubeVirt — it works without network and is the right choice when SSH/network login must be disabled. The gRPC agent is a new, parallel provider for environments where a hypervisor channel does not exist.
 

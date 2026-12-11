@@ -129,7 +129,7 @@ VRouterStatus (drift detection CRD) would also be per-OS, following the same pat
 
 ## Implementation Priority
 
-1. **gRPC agent** — new capability (bare metal support), larger architectural impact
+1. **gRPC agent** — new capability (bare metal support), larger architectural impact. Done: the vrouter-daemon provider
 2. **Drift detection** — enhancement for existing providers, design should account for both pull (QGA ReadFile) and push (gRPC agent status) patterns
 3. **Multi-OS** — when a second OS is actually needed, not before. The `os` field on Target and per-OS CRD pattern are ready to adopt.
 
