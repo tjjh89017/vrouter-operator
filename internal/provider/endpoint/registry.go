@@ -158,6 +158,10 @@ type state struct {
 	// answeredAt is when a call got an answer after the outage; zero while
 	// the endpoint is held. Calls are sent while it is set.
 	answeredAt time.Time
+	// failedAt is when the failure that set or continued the hold ended.
+	// The answer of a call that began before it is older news than the
+	// failure and does not end the hold.
+	failedAt time.Time
 }
 
 // NewRegistry returns an empty Registry.
@@ -303,7 +307,11 @@ const (
 
 // End records the outcome of the call and returns the error to give the
 // caller: err itself, or for a Failed outcome an *UnreachableError that
-// wraps it. A nil Attempt returns err.
+// wraps it. A Reached outcome ends the hold only for a call that began after
+// the failure that set or continued it: on an endpoint that answers some
+// requests and not others, a fast call that was in flight when a slow one
+// failed must not end the hold at once. The next probe begins after that
+// failure, so it still ends the hold. A nil Attempt returns err.
 func (a *Attempt) End(ctx context.Context, outcome Outcome, err error) error {
 	if a == nil {
 		return err
@@ -320,7 +328,7 @@ func (a *Attempt) End(ctx context.Context, outcome Outcome, err error) error {
 	}
 	switch outcome {
 	case Reached:
-		if st != nil && st.answeredAt.IsZero() {
+		if st != nil && st.answeredAt.IsZero() && !a.start.Before(st.failedAt) {
 			st.answeredAt = now
 			st.probeStart = time.Time{}
 			log.Info("endpoint reachable again", "endpoint", a.key,
@@ -337,7 +345,7 @@ func (a *Attempt) End(ctx context.Context, outcome Outcome, err error) error {
 	switch {
 	case st == nil:
 		st = &state{since: a.start, hold: r.opts.HoldInitial, retryAt: now.Add(r.opts.HoldInitial),
-			cause: describeCause(err), lastUsed: now}
+			cause: describeCause(err), lastUsed: now, failedAt: now}
 		r.states[a.key] = st
 		a.logUnreachable(log, st)
 	case !st.answeredAt.IsZero():
@@ -345,11 +353,13 @@ func (a *Attempt) End(ctx context.Context, outcome Outcome, err error) error {
 		// again: the outage goes on, with its start, its cause and a doubled
 		// hold.
 		st.answeredAt = time.Time{}
+		st.failedAt = now
 		st.hold = min(2*st.hold, r.opts.HoldMax)
 		st.retryAt = now.Add(st.hold)
 		st.probeStart = time.Time{}
 		a.logUnreachable(log, st)
 	case ownsProbe:
+		st.failedAt = now
 		st.hold = min(2*st.hold, r.opts.HoldMax)
 		st.retryAt = now.Add(st.hold)
 		st.probeStart = time.Time{}
