@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -259,6 +260,12 @@ type desiredConfig struct {
 	Spec vrouterv1.VRouterConfigSpec
 }
 
+// generatedConfigName returns the name of the VRouterConfig that the
+// binding named bindingName generates for the target named targetName.
+func generatedConfigName(bindingName, targetName string) string {
+	return bindingName + "." + targetName
+}
+
 // renderAll resolves templates, paramsRefs, and targets, then renders one
 // desired VRouterConfig per targetRef, in targetRefs order. It performs no
 // writes; callers create/update VRouterConfigs from the returned slice.
@@ -333,7 +340,7 @@ func (r *VRouterBindingReconciler) renderAll(ctx context.Context, binding *vrout
 		}
 
 		desired = append(desired, desiredConfig{
-			Name:   fmt.Sprintf("%s.%s", binding.Name, ref.Name),
+			Name:   generatedConfigName(binding.Name, ref.Name),
 			Target: ref,
 			Spec: vrouterv1.VRouterConfigSpec{
 				TargetRef: vrouterv1.NameRef{Name: ref.Name},
@@ -347,11 +354,16 @@ func (r *VRouterBindingReconciler) renderAll(ctx context.Context, binding *vrout
 	return desired, nil
 }
 
-// cleanupOrphans deletes VRouterConfigs owned by this binding that are no
-// longer in the desired set. Deleting a VRouterConfig only removes the K8s
-// object (its onDelete just drops the finalizer) and never triggers a commit
-// on the router, so this is safe to run every reconcile, independent of
-// rollout mode or progress.
+// cleanupOrphans deletes the VRouterConfigs of the binding's namespace that
+// carry the binding label of this binding, whose controller owner reference
+// names this binding by UID, and that are no longer in the desired set. The
+// label only narrows the list: a user can copy it onto a config of their own,
+// and a binding deleted and created again under the same name leaves configs
+// with the label whose controller is the old UID. Such configs are left
+// alone; the garbage collector deletes those of the old binding. Deleting a
+// VRouterConfig only removes the K8s object (its onDelete just drops the
+// finalizer) and never triggers a commit on the router, so this is safe to
+// run every reconcile, independent of rollout mode or progress.
 func (r *VRouterBindingReconciler) cleanupOrphans(ctx context.Context, binding *vrouterv1.VRouterBinding, desired []desiredConfig) error {
 	log := logf.FromContext(ctx)
 
@@ -368,7 +380,7 @@ func (r *VRouterBindingReconciler) cleanupOrphans(ctx context.Context, binding *
 		return fmt.Errorf("list VRouterConfigs: %w", err)
 	}
 	for i := range existing.Items {
-		if !desiredNames[existing.Items[i].Name] {
+		if !desiredNames[existing.Items[i].Name] && metav1.IsControlledBy(&existing.Items[i], binding) {
 			if err := r.Delete(ctx, &existing.Items[i]); err != nil {
 				return fmt.Errorf("delete orphan VRouterConfig %q: %w", existing.Items[i].Name, err)
 			}
@@ -380,19 +392,74 @@ func (r *VRouterBindingReconciler) cleanupOrphans(ctx context.Context, binding *
 
 // createOrUpdateAll writes every desired VRouterConfig in one pass. This is
 // the write step for RolloutModeDisabled only — see the mode dispatch
-// comment in onChange.
-func (r *VRouterBindingReconciler) createOrUpdateAll(ctx context.Context, binding *vrouterv1.VRouterBinding, desired []desiredConfig) error {
+// comment in onChange. A config that the binding does not control is
+// skipped and the other configs are still written, as a config in target
+// conflict does not stop the others either. The message of the first
+// skipped config is returned for the Ready condition, or "" when none was
+// skipped.
+func (r *VRouterBindingReconciler) createOrUpdateAll(ctx context.Context, binding *vrouterv1.VRouterBinding, desired []desiredConfig) (string, error) {
+	var notControlled string
 	for _, d := range desired {
-		if err := r.createOrUpdateOne(ctx, binding, d); err != nil {
-			return err
+		err := r.createOrUpdateOne(ctx, binding, d)
+		var ncErr *configNotControlledError
+		if errors.As(err, &ncErr) {
+			if notControlled == "" {
+				notControlled = ncErr.message
+			}
+			continue
+		}
+		if err != nil {
+			return "", err
 		}
 	}
-	return nil
+	return notControlled, nil
+}
+
+// configNotControlledError reports that a VRouterConfig with a desired name
+// exists and that the binding is not its controller, so the binding writes
+// nothing to it.
+type configNotControlledError struct {
+	message string
+}
+
+func (e *configNotControlledError) Error() string { return e.message }
+
+// checkControlled returns a configNotControlledError when cfg exists and its
+// controller owner reference does not name binding by UID. Every released
+// version of the operator wrote its generated configs with
+// SetControllerReference, so a config of this binding always has the
+// reference; a config without one was made by someone else and must not be
+// taken over. SetControllerReference itself compares the owner by group,
+// kind and name only, and would replace the UID of an earlier binding of the
+// same name, so the UID is checked here first.
+func checkControlled(binding *vrouterv1.VRouterBinding, cfg *vrouterv1.VRouterConfig) error {
+	if cfg == nil || metav1.IsControlledBy(cfg, binding) {
+		return nil
+	}
+	var cause string
+	owner := metav1.GetControllerOf(cfg)
+	switch {
+	case owner == nil:
+		cause = "it has no controller owner reference"
+	case owner.Kind == "VRouterBinding" && owner.Name == binding.Name &&
+		strings.HasPrefix(owner.APIVersion, vrouterv1.GroupVersion.Group+"/"):
+		cause = fmt.Sprintf("it is controlled by an earlier VRouterBinding %q with UID %s; "+
+			"the garbage collector deletes it, and the binding then writes its own config", owner.Name, owner.UID)
+	default:
+		cause = fmt.Sprintf("it is controlled by %s %q", owner.Kind, owner.Name)
+	}
+	return &configNotControlledError{message: fmt.Sprintf(
+		"VRouterConfig %q exists and is not controlled by this VRouterBinding: %s. "+
+			"The binding does not change it. Delete it, or remove the label %s from it and create it again under another name",
+		cfg.Name, cause, vrouterv1.LabelBinding)}
 }
 
 // createOrUpdateOne writes a single desired VRouterConfig. Shared by the
 // one-pass write (createOrUpdateAll) and the rollout walk, which writes at
-// most one config per reconcile.
+// most one config per reconcile. It returns a configNotControlledError, and
+// writes nothing, when the config exists and this binding does not control
+// it; the check uses the copy that the update would carry, so the update
+// fails on a conflict if the config changed since.
 func (r *VRouterBindingReconciler) createOrUpdateOne(ctx context.Context, binding *vrouterv1.VRouterBinding, d desiredConfig) error {
 	log := logf.FromContext(ctx)
 
@@ -403,6 +470,11 @@ func (r *VRouterBindingReconciler) createOrUpdateOne(ctx context.Context, bindin
 		},
 	}
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, cfg, func() error {
+		if cfg.ResourceVersion != "" {
+			if err := checkControlled(binding, cfg); err != nil {
+				return err
+			}
+		}
 		if cfg.Labels == nil {
 			cfg.Labels = map[string]string{}
 		}
@@ -532,10 +604,15 @@ func (r *VRouterBindingReconciler) gateRemaining(ctx context.Context, binding *v
 		return frontier.LastUpdateTime.Time.Add(d).Sub(now), nil
 	}
 
-	cfgName := fmt.Sprintf("%s.%s", binding.Name, frontier.LastUpdatedTarget)
+	cfgName := generatedConfigName(binding.Name, frontier.LastUpdatedTarget)
 	cfg, err := r.getExistingConfig(ctx, binding, cfgName)
 	if err != nil {
 		return 0, err
+	}
+	if cfg != nil && !metav1.IsControlledBy(cfg, binding) {
+		// The Applied condition of a config that another object controls
+		// says nothing about the write of this binding: count it as missing.
+		cfg = nil
 	}
 	return frontierRemaining(mode, binding.Spec.Rollout, cfg, frontier, now), nil
 }
@@ -623,6 +700,11 @@ func (r *VRouterBindingReconciler) firstHaltingFailedConfig(ctx context.Context,
 		if existing == nil {
 			continue
 		}
+		if !metav1.IsControlledBy(existing, binding) {
+			// Not a config of this binding: its phase says nothing about
+			// the rollout, and the walk stops before it with its own report.
+			continue
+		}
 		if !equality.Semantic.DeepEqual(existing.Spec, d.Spec) {
 			// Spec changed for this config: resume path, not a halt.
 			continue
@@ -676,6 +758,13 @@ func (r *VRouterBindingReconciler) setReadyUnlessConflict(ctx context.Context, b
 		return r.setReadyCondition(ctx, binding, metav1.ConditionTrue, "ReconcileSucceeded", message)
 	}
 	return r.setReadyCondition(ctx, binding, metav1.ConditionFalse, vrouterv1.ReasonTargetConflict, conflict)
+}
+
+// reportNotControlled sets Ready=False, reason ConfigNotControlled, with the
+// message of err, a configNotControlledError. It returns the write error,
+// because the caller schedules no requeue.
+func (r *VRouterBindingReconciler) reportNotControlled(ctx context.Context, binding *vrouterv1.VRouterBinding, err error) error {
+	return r.setReadyCondition(ctx, binding, metav1.ConditionFalse, vrouterv1.ReasonConfigNotControlled, err.Error())
 }
 
 // firstNotAppliedConfig scans desired in targetRefs order and returns the
@@ -755,6 +844,15 @@ func (r *VRouterBindingReconciler) runRollout(ctx context.Context, binding *vrou
 			return ctrl.Result{}, err
 		}
 
+		// A config that the binding does not control is neither written nor
+		// passed, even when its spec matches the render: the walk stops
+		// before it, without a stamp, so the frontier never moves past it.
+		// The VRouterConfig watch queues the binding again when that config
+		// is deleted, so no requeue is scheduled.
+		if ncErr := checkControlled(binding, existing); ncErr != nil {
+			return ctrl.Result{}, r.reportNotControlled(ctx, binding, ncErr)
+		}
+
 		if existing == nil || !equality.Semantic.DeepEqual(existing.Spec, d.Spec) {
 			// First mismatch: the only place that writes a config this reconcile.
 			wait, err := r.gateRemaining(ctx, binding, mode, frontier, d, now)
@@ -770,6 +868,18 @@ func (r *VRouterBindingReconciler) runRollout(ctx context.Context, binding *vrou
 				return ctrl.Result{}, err
 			}
 			if err := r.createOrUpdateOne(ctx, binding, d); err != nil {
+				// Another object created or took over the config after the
+				// read above. The stamp stays first so that a crash between
+				// stamp and write never shortens the wait; for a refused
+				// write the previous frontier is put back in the same status
+				// update as the Ready report. A stamp left on a target that
+				// was never written would let the walk write it at once, as
+				// "first mismatch is the frontier", without the wait of the
+				// previous frontier.
+				if ncErr := (*configNotControlledError)(nil); errors.As(err, &ncErr) {
+					binding.Status.Rollout = frontier
+					return ctrl.Result{}, r.reportNotControlled(ctx, binding, ncErr)
+				}
 				return ctrl.Result{}, err
 			}
 			return ctrl.Result{RequeueAfter: postWriteRequeueInterval(mode, binding.Spec.Rollout)}, nil
@@ -858,9 +968,18 @@ func (r *VRouterBindingReconciler) onChange(ctx context.Context, _ ctrl.Request,
 		return r.runRollout(ctx, binding, desired)
 	}
 
-	if err := r.createOrUpdateAll(ctx, binding, desired); err != nil {
+	notControlled, err := r.createOrUpdateAll(ctx, binding, desired)
+	if err != nil {
 		_ = r.setReadyCondition(ctx, binding, metav1.ConditionFalse, "ReconcileError", err.Error())
 		return ctrl.Result{}, err
+	}
+	if notControlled != "" {
+		// Like a target conflict: the other configs are written, no requeue
+		// is scheduled, and the Ready write error is returned. The
+		// VRouterConfig watch queues the binding again when the config in
+		// the way is deleted.
+		return ctrl.Result{}, r.setReadyCondition(ctx, binding, metav1.ConditionFalse,
+			vrouterv1.ReasonConfigNotControlled, notControlled)
 	}
 
 	// Terminal path with no other scheduled requeue (mode: Disabled writes
@@ -882,8 +1001,11 @@ func (r *VRouterBindingReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&vrouterv1.VRouterParams{}, handler.EnqueueRequestsFromMapFunc(r.bindingsForParams)).
 		// Re-reconcile the bindings whose configs share a target with a
 		// config that was created, deleted or retargeted, so that their
-		// Ready condition reports a target conflict, or its end.
-		Watches(&vrouterv1.VRouterConfig{}, handler.EnqueueRequestsFromMapFunc(r.bindingsOnSameTarget),
+		// Ready condition reports a target conflict, or its end; and the
+		// bindings that generate a config of that name, so that a binding
+		// blocked by a config that it does not control writes its own
+		// config once that one is deleted.
+		Watches(&vrouterv1.VRouterConfig{}, handler.EnqueueRequestsFromMapFunc(r.bindingsForConfig),
 			builder.WithPredicates(targetUseChanged)).
 		Named("vrouterbinding").
 		Complete(r)
@@ -921,6 +1043,40 @@ func (r *VRouterBindingReconciler) bindingsForTarget(ctx context.Context, obj cl
 		for _, ref := range list.Items[i].Spec.TargetRefs {
 			ns := vrouterv1.ResolveNamespace(ref, list.Items[i].Namespace)
 			if ref.Name == obj.GetName() && ns == obj.GetNamespace() {
+				reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
+				break
+			}
+		}
+	}
+	return reqs
+}
+
+// bindingsForConfig returns the requests of bindingsOnSameTarget and of
+// bindingsNamingConfig, each binding once.
+func (r *VRouterBindingReconciler) bindingsForConfig(ctx context.Context, obj client.Object) []reconcile.Request {
+	reqs := r.bindingsOnSameTarget(ctx, obj)
+	for _, req := range r.bindingsNamingConfig(ctx, obj) {
+		if !slices.Contains(reqs, req) {
+			reqs = append(reqs, req)
+		}
+	}
+	return reqs
+}
+
+// bindingsNamingConfig returns reconcile requests for the bindings of obj's
+// namespace that generate a VRouterConfig with obj's name, whoever controls
+// obj. A config without a controller owner reference, or controlled by
+// another object, maps to no binding through its owner, yet it blocks the
+// binding whose generated name it has.
+func (r *VRouterBindingReconciler) bindingsNamingConfig(ctx context.Context, obj client.Object) []reconcile.Request {
+	var list vrouterv1.VRouterBindingList
+	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range list.Items {
+		for _, ref := range list.Items[i].Spec.TargetRefs {
+			if generatedConfigName(list.Items[i].Name, ref.Name) == obj.GetName() {
 				reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
 				break
 			}

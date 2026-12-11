@@ -65,6 +65,14 @@ const ReasonTargetConflict = "TargetConflict"
 // reference is fixed or the object exists.
 const ReasonUnresolvedReference = "UnresolvedReference"
 
+// ReasonConfigNotControlled is the reason of a VRouterBinding's Ready=False
+// condition when a VRouterConfig with the name that the binding generates
+// for a target already exists and the binding is not its controller: it has
+// no controller owner reference, another object controls it, or an earlier
+// binding of the same name (another UID) controls it. The binding writes
+// nothing to that config and does not delete it.
+const ReasonConfigNotControlled = "ConfigNotControlled"
+
 // ConditionReady is the condition type of a VRouterBinding. Status=True,
 // reason ReconcileSucceeded, depends on spec.rollout.mode: with Disabled,
 // every generated VRouterConfig was written; with FixedInterval, the
@@ -73,8 +81,10 @@ const ReasonUnresolvedReference = "UnresolvedReference"
 // its current generation. Status=False with reason RolloutInProgress while
 // the rollout walk runs, RolloutHalted when it stops, TargetConflict when a
 // generated VRouterConfig is not applied because an older one uses the same
-// VRouterTarget, UnresolvedReference when a reference cannot be used, and
-// ReconcileError on a render or orphan cleanup error.
+// VRouterTarget, UnresolvedReference when a reference cannot be used,
+// ConfigNotControlled when a VRouterConfig with a generated name is not
+// controlled by the binding, and ReconcileError on a render or orphan
+// cleanup error.
 const ConditionReady = "Ready"
 
 // BoolValue resolves a pointer bool field to a concrete value: nil means
