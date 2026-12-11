@@ -302,6 +302,76 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 		expectGuestHostnameOnRemote(hostname)
 	})
 
+	// A remote API server that accepts connections and never answers must
+	// not hold back a config behind a working server. The silent server is a
+	// pod in the operator cluster.
+	It("applies a config behind a working server while another remote server does not answer", func() {
+		const (
+			silentName   = "ext-silent"
+			deadSecret   = "ext-silent-kubeconfig"
+			deadTarget   = "ext-silent"
+			deadConfig   = "ext-silent-config"
+			liveSecret   = "ext-live-kubeconfig"
+			liveTarget   = "ext-live"
+			liveConfig   = "ext-live-config"
+			statusPoll   = 2 * time.Second
+			reportWithin = time.Minute
+		)
+		DeferCleanup(func() {
+			deleteLocal("vrouterconfig", deadConfig, liveConfig)
+			deleteLocal("vroutertarget", deadTarget, liveTarget)
+			deleteLocal("secret", deadSecret, liveSecret)
+			deleteLocal("service", silentName)
+			deleteLocal("pod", silentName)
+		})
+
+		By("starting a server in the operator cluster that accepts connections and never answers")
+		Expect(applyManifest(silentServerManifest(silentName))).To(Succeed(), "Failed to create the silent server")
+		_, err := utils.Run(exec.Command("kubectl", "-n", extLocalNS, "wait", "--for=condition=Ready",
+			"pod/"+silentName, "--timeout=3m"))
+		Expect(err).NotTo(HaveOccurred(), "the silent server pod is not Ready")
+
+		silentKubeconfig, err := buildRemoteKubeconfig(
+			fmt.Sprintf("https://%s.%s.svc:6443", silentName, extLocalNS), remoteCAData,
+			&clientcmdapi.AuthInfo{Token: "never-sent"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(applyManifest(kubeconfigSecretManifest(deadSecret, silentKubeconfig))).To(Succeed())
+		Expect(applyManifest(kubeconfigSecretManifest(liveSecret, validKubeconfig))).To(Succeed())
+		Expect(applyManifest(externalTargetManifest(deadTarget, deadSecret, extKubeconfigKey))).To(Succeed())
+		Expect(applyManifest(externalTargetManifest(liveTarget, liveSecret, extKubeconfigKey))).To(Succeed())
+
+		By("creating the config behind the silent server first, then the config behind the working server")
+		Expect(applyManifest(vrouterConfigManifest(deadConfig, extLocalNS, deadTarget, "vre2esilent"))).To(Succeed())
+		Expect(applyManifest(vrouterConfigManifest(liveConfig, extLocalNS, liveTarget, "vre2elive"))).To(Succeed())
+		created := time.Now()
+
+		By("waiting for the config behind the silent server to report EndpointUnreachable")
+		Eventually(func(g Gomega) {
+			g.Expect(getJSONPathTolerant(g, deadConfig, `{.status.conditions[?(@.type=="Applied")].reason}`)).
+				To(Equal("EndpointUnreachable"))
+			g.Expect(getJSONPathTolerant(g, deadConfig, `{.status.phase}`)).To(Equal("Pending"))
+		}, reportWithin, statusPoll).Should(Succeed())
+		_, _ = fmt.Fprintf(GinkgoWriter, "silent server reported as EndpointUnreachable %s after the configs were created\n",
+			time.Since(created).Round(time.Second))
+
+		By("waiting for the config behind the working server to be Applied")
+		Eventually(func(g Gomega) {
+			g.Expect(getJSONPath(g, liveConfig, `{.status.conditions[?(@.type=="Applied")].status}`)).To(Equal("True"))
+		}, 2*time.Minute, statusPoll).Should(Succeed())
+		_, _ = fmt.Fprintf(GinkgoWriter, "config behind the working server Applied %s after the configs were created\n",
+			time.Since(created).Round(time.Second))
+		Expect(getJSONPathTolerant(Default, deadConfig, `{.status.phase}`)).NotTo(Equal("Failed"))
+
+		By("pointing the Secret of the silent target at the working server")
+		Expect(applyManifest(kubeconfigSecretManifest(deadSecret, validKubeconfig))).To(Succeed())
+		switched := time.Now()
+		Eventually(func(g Gomega) {
+			g.Expect(getJSONPath(g, deadConfig, `{.status.conditions[?(@.type=="Applied")].status}`)).To(Equal("True"))
+		}, 3*time.Minute, statusPoll).Should(Succeed())
+		_, _ = fmt.Fprintf(GinkgoWriter, "config of the former silent target Applied %s after the Secret change\n",
+			time.Since(switched).Round(time.Second))
+	})
+
 	It("rejects a target with an empty kubeconfig Secret key at admission", func() {
 		const targetName = "ext-empty-key"
 		DeferCleanup(func() { deleteLocal("vroutertarget", targetName) })
@@ -385,6 +455,53 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 		expectGuestHostnameOnRemote(hostname)
 	})
 })
+
+// silentServerManifest renders a pod and a Service in extLocalNS. The pod
+// accepts TCP connections on port 6443, keeps them open and never sends a
+// byte, like an API server whose host hangs.
+func silentServerManifest(name string) string {
+	return fmt.Sprintf(`apiVersion: v1
+kind: Pod
+metadata:
+  name: %[1]s
+  namespace: %[2]s
+  labels:
+    app: %[1]s
+spec:
+  containers:
+    - name: silent
+      image: python:3.13-alpine
+      command: ["python3", "-u", "-c"]
+      args:
+        - |
+          import socket
+          s = socket.socket()
+          s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+          s.bind(("", 6443))
+          s.listen(128)
+          held = []
+          while True:
+              held.append(s.accept()[0])
+      ports:
+        - containerPort: 6443
+      readinessProbe:
+        tcpSocket:
+          port: 6443
+        periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: %[1]s
+  namespace: %[2]s
+spec:
+  selector:
+    app: %[1]s
+  ports:
+    - port: 6443
+      targetPort: 6443
+`, name, extLocalNS)
+}
 
 // unsavedConfigManifest renders a VRouterConfig in extLocalNS with save:
 // false that sets the host-name.
