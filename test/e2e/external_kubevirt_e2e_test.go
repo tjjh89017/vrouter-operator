@@ -46,7 +46,8 @@ const (
 	// operator cluster.
 	extLocalNS = "default"
 	// extRemoteNS holds the VM and the remote identity on the remote cluster.
-	// It does not exist on the operator cluster.
+	// On the operator cluster only the spec for a target without kubeconfig
+	// creates it, so that its target names the coordinates of the remote VM.
 	extRemoteNS      = "vrouter-remote"
 	extVMName        = "vrouter-e2e-ext"
 	extRemoteSA      = "vrouter-remote"
@@ -190,7 +191,7 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 
 		Expect(applyManifest(kubeconfigSecretManifest(secretName, validKubeconfig))).
 			To(Succeed(), "Failed to create the kubeconfig Secret")
-		Expect(applyManifest(externalTargetManifest(targetName, extRemoteNS, secretName, extKubeconfigKey))).
+		Expect(applyManifest(externalTargetManifest(targetName, extLocalNS, secretName, extKubeconfigKey))).
 			To(Succeed(), "Failed to create the VRouterTarget")
 		Expect(applyManifest(vrouterConfigManifest(configName, extLocalNS, targetName, hostname))).
 			To(Succeed(), "Failed to create the VRouterConfig")
@@ -212,25 +213,40 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 			targetName = "ext-local"
 			configName = "ext-local-config"
 		)
+		inRemoteNS := func(args ...string) *exec.Cmd {
+			return exec.Command("kubectl", append([]string{"-n", extRemoteNS}, args...)...)
+		}
 		DeferCleanup(func() {
-			deleteLocal("vrouterconfig", configName)
 			deleteLocal("vroutertarget", targetName)
+			_, _ = utils.Run(inRemoteNS("delete", "vrouterconfig", configName, "--ignore-not-found", "--timeout=2m"))
+			_, _ = utils.Run(inRemoteNS("delete", "vroutertarget", targetName, "--ignore-not-found", "--timeout=2m"))
+			_, _ = utils.Run(exec.Command("kubectl", "delete", "namespace", extRemoteNS, "--ignore-not-found",
+				"--timeout=2m"))
 		})
 
 		By("checking that the webhook rejects an in-cluster target for the namespace of the remote VM")
-		err := applyManifest(externalTargetManifest(targetName, extRemoteNS, "", ""))
+		err := applyManifest(externalTargetManifest(targetName, extLocalNS, "", ""))
 		Expect(err).To(HaveOccurred(), "the webhook accepted an in-cluster target in another namespace")
 		Expect(err.Error()).To(ContainSubstring("provider.kubevirt.namespace"))
 
-		Expect(applyManifest(externalTargetManifest(targetName, extLocalNS, "", ""))).
+		By("creating the target in a local namespace named like the namespace of the remote VM")
+		_, err = utils.Run(exec.Command("kubectl", "create", "namespace", extRemoteNS))
+		Expect(err).NotTo(HaveOccurred(), "Failed to create the local namespace")
+		Expect(applyManifest(externalTargetManifest(targetName, extRemoteNS, "", ""))).
 			To(Succeed(), "Failed to create the VRouterTarget")
-		Expect(applyManifest(vrouterConfigManifest(configName, extLocalNS, targetName, "vre2elocal"))).
+		Expect(applyManifest(vrouterConfigManifest(configName, extRemoteNS, targetName, "vre2elocal"))).
 			To(Succeed(), "Failed to create the VRouterConfig")
 
 		By("checking that neither the target nor the config sees the remote VM")
+		field := func(g Gomega, kind, name, jsonpath string) string {
+			out, err := utils.Run(inRemoteNS("get", kind, name, "--ignore-not-found",
+				"-o", fmt.Sprintf("jsonpath=%s", jsonpath)))
+			g.Expect(err).NotTo(HaveOccurred())
+			return strings.TrimSpace(out)
+		}
 		Consistently(func(g Gomega) {
-			g.Expect(getTargetField(g, targetName, "{.status.vmRunning}")).NotTo(Equal("true"))
-			g.Expect(getJSONPathTolerant(g, configName, `{.status.conditions[?(@.type=="Applied")].status}`)).
+			g.Expect(field(g, "vroutertarget", targetName, "{.status.vmRunning}")).NotTo(Equal("true"))
+			g.Expect(field(g, "vrouterconfig", configName, `{.status.conditions[?(@.type=="Applied")].status}`)).
 				NotTo(Equal("True"))
 		}, isolationWindow, 5*time.Second).Should(Succeed())
 	})
@@ -255,7 +271,7 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 
 		Expect(applyManifest(kubeconfigSecretManifest(secretName, rejected))).
 			To(Succeed(), "Failed to create the kubeconfig Secret")
-		Expect(applyManifest(externalTargetManifest(targetName, extRemoteNS, secretName, extKubeconfigKey))).
+		Expect(applyManifest(externalTargetManifest(targetName, extLocalNS, secretName, extKubeconfigKey))).
 			To(Succeed(), "Failed to create the VRouterTarget")
 		Expect(applyManifest(vrouterConfigManifest(configName, extLocalNS, targetName, hostname))).
 			To(Succeed(), "Failed to create the VRouterConfig")
@@ -290,7 +306,7 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 		const targetName = "ext-empty-key"
 		DeferCleanup(func() { deleteLocal("vroutertarget", targetName) })
 
-		err := applyManifest(externalTargetManifest(targetName, extRemoteNS, "ext-kubeconfig", ""))
+		err := applyManifest(externalTargetManifest(targetName, extLocalNS, "ext-kubeconfig", ""))
 		Expect(err).To(HaveOccurred(), "the webhook accepted an empty secretRef.key")
 		Expect(err.Error()).To(ContainSubstring("provider.kubevirt.kubeconfig.secretRef.key must be set"))
 	})
@@ -315,7 +331,7 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 
 		Expect(applyManifest(kubeconfigSecretManifest(secretName, validKubeconfig))).
 			To(Succeed(), "Failed to create the kubeconfig Secret")
-		Expect(applyManifest(externalTargetManifest(targetName, extRemoteNS, secretName, extKubeconfigKey))).
+		Expect(applyManifest(externalTargetManifest(targetName, extLocalNS, secretName, extKubeconfigKey))).
 			To(Succeed(), "Failed to create the VRouterTarget")
 		Expect(applyManifest(unsavedConfigManifest(configName, targetName, hostname))).
 			To(Succeed(), "Failed to create the VRouterConfig")
@@ -486,10 +502,10 @@ data:
 `, name, extLocalNS, extKubeconfigKey, base64.StdEncoding.EncodeToString(kubeconfig))
 }
 
-// externalTargetManifest renders a KubeVirt VRouterTarget in extLocalNS for VM
-// extVMName in vmNamespace. A non-empty secretName adds kubeconfig.secretRef
-// with key.
-func externalTargetManifest(name, vmNamespace, secretName, key string) string {
+// externalTargetManifest renders a KubeVirt VRouterTarget in namespace for
+// VM extVMName in extRemoteNS. A non-empty secretName adds
+// kubeconfig.secretRef with key.
+func externalTargetManifest(name, namespace, secretName, key string) string {
 	kubeconfig := ""
 	if secretName != "" {
 		kubeconfig = fmt.Sprintf(`
@@ -509,7 +525,7 @@ spec:
     kubevirt:
       name: %[3]s
       namespace: %[4]s%[5]s
-`, name, extLocalNS, extVMName, vmNamespace, kubeconfig)
+`, name, namespace, extVMName, extRemoteNS, kubeconfig)
 }
 
 // getTargetField reads a jsonpath expression off the named VRouterTarget in
