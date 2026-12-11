@@ -325,7 +325,7 @@ kubectl get vrb                  # or: kubectl get vrouterbinding
 kubectl wait vrc/hostname-binding.router-kubevirt --for=condition=Applied
 ```
 
-A config whose Proxmox API, remote API server (experimental) or vrouter-daemon address does not answer stays `Pending` with reason `EndpointUnreachable` in its `Applied` and `ApplyDeferred` conditions; it is not marked Failed and is applied when the endpoint answers again. Calls to such an endpoint fail at once for 15 s to 2 min between probes, so configs on other endpoints are not held up. The operator log has one line when an endpoint stops answering and one when it answers again.
+A config whose Proxmox API, remote API server (experimental) or vrouter-daemon address does not answer stays `Pending` with reason `EndpointUnreachable` in its `Applied` and `ApplyDeferred` conditions; it is not marked Failed and is applied when the endpoint answers again. The message names the endpoint, since when it has not answered, and why (for example `connection refused` or `no answer within 30s`). Calls to such an endpoint fail at once; the poll of the VRouterTarget probes it every 15 s to 2 min, so configs on other endpoints are not held up, and a config continues within 15 s after a probe got an answer. The operator log has one line when an endpoint stops answering and one when it answers again.
 
 ---
 
