@@ -64,6 +64,10 @@ make build-installer IMG=<image>
 #     into the pod spec via `with` (helmify does not generate it)
 #   - values.yaml + deployment.yaml: `image.tag` defaults to `""` and falls
 #     back to `.Chart.AppVersion` in the template, not a hardcoded `latest`
+#   - metrics-certs.yaml removed: the metrics-certs Certificate is out of the
+#     default kustomize build (config/certmanager/kustomization.yaml), because
+#     nothing mounts its metrics-server-cert Secret and its DNS names were the
+#     SERVICE_NAME.SERVICE_NAMESPACE placeholders
 bin/kustomize build config/default | helmify charts/vrouter-operator
 helm package charts/vrouter-operator  # → vrouter-operator-<version>.tgz
 ```
