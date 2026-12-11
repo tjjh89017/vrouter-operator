@@ -22,12 +22,15 @@ import (
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
 )
 
-// A reference may only name an object of the referencing object's own
-// namespace: an object of another namespace can hold credentials, or reach
-// a router, that this namespace may not use, and the guest agent runs the
-// apply script as root. The validating webhook rejects such a reference, but
-// it can be off, and it does not check again an object that was admitted
-// before the rule existed. So the controllers refuse it too.
+// The checks below cover two references: VRouterConfig.spec.targetRef and
+// VRouterTarget.spec.provider.proxmox.clusterRef. Each may only name an
+// object of the referencing object's own namespace: a VRouterTarget of
+// another namespace reaches a router that this namespace may not use, a
+// ProxmoxCluster of another namespace holds credentials that it may not use,
+// and the guest agent runs the apply script as root. The validating webhook
+// rejects such a reference, but it can be off, and it does not check again
+// an object that was admitted before the rule existed. So the controllers
+// refuse these two references too.
 
 // crossNamespaceTargetRef reports whether cfg names a VRouterTarget of
 // another namespace.
