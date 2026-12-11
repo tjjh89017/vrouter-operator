@@ -69,6 +69,22 @@ func (r *VRouterBindingReconciler) now() time.Time {
 	return time.Now()
 }
 
+// defaultPollInterval is the CRD default of spec.rollout.pollInterval.
+const defaultPollInterval = 10 * time.Second
+
+// pollInterval returns spec.rollout.pollInterval, or defaultPollInterval
+// when it is not positive. A pollInterval of 0s would make the wait for an
+// Applied frontier zero, so the walk would write the next target at once,
+// and a requeue after 0s is no requeue at all. The CRD default applies only
+// when the field is absent, and the webhook that refuses a negative value
+// can be off.
+func pollInterval(rollout *vrouterv1.RolloutSpec) time.Duration {
+	if rollout == nil || rollout.PollInterval.Duration <= 0 {
+		return defaultPollInterval
+	}
+	return rollout.PollInterval.Duration
+}
+
 // +kubebuilder:rbac:groups=vrouter.kojuro.date,resources=vrouterbindings,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=vrouter.kojuro.date,resources=vrouterbindings/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=vrouter.kojuro.date,resources=vrouterbindings/finalizers,verbs=update
@@ -422,7 +438,7 @@ func frontierRemaining(mode string, rollout *vrouterv1.RolloutSpec, cfg *vrouter
 		if cond == nil {
 			// Not yet Applied for the current generation (or config missing):
 			// time-based poll, no health signal to react to yet.
-			return rollout.PollInterval.Duration
+			return pollInterval(rollout)
 		}
 		// Applied: soak for waitAfterApplied, measured from the Applied
 		// condition's own lastTransitionTime (not the frontier stamp), so a
@@ -485,7 +501,7 @@ func rolloutWaitDuration(mode string, rollout *vrouterv1.RolloutSpec) time.Durat
 // time-based Applied polling.
 func postWriteRequeueInterval(mode string, rollout *vrouterv1.RolloutSpec) time.Duration {
 	if mode == vrouterv1.RolloutModeWaitForApplied {
-		return rollout.PollInterval.Duration
+		return pollInterval(rollout)
 	}
 	return rollout.WaitInterval.Duration
 }
@@ -644,6 +660,16 @@ func (r *VRouterBindingReconciler) runRollout(ctx context.Context, binding *vrou
 	now := r.now()
 	frontier := binding.Status.Rollout
 
+	// FixedInterval has no other gate than waitInterval: without a positive
+	// one every reconcile would write the next target. The walk writes
+	// nothing; a change of the binding queues it again, so no requeue is
+	// scheduled and the Ready write error is returned.
+	if wait := binding.Spec.Rollout.WaitInterval.Duration; mode == vrouterv1.RolloutModeFixedInterval && wait <= 0 {
+		return ctrl.Result{}, r.setReadyCondition(ctx, binding, metav1.ConditionFalse, ReasonRolloutHalted,
+			fmt.Sprintf("spec.rollout.waitInterval is %s; mode FixedInterval needs a waitInterval greater than 0s, "+
+				"so no VRouterConfig is written", wait))
+	}
+
 	// Any-Failed halt (WaitForApplied only, per issue #35 "Error handling
 	// (WaitForApplied)"): checked before the walk writes anything. FixedInterval
 	// ignores Failed by definition -- a failed target does not stop that mode's
@@ -661,7 +687,7 @@ func (r *VRouterBindingReconciler) runRollout(ctx context.Context, binding *vrou
 			// Write error ignored: the scheduled RequeueAfter below re-attempts
 			// this same Ready write on the next poll regardless.
 			_ = r.setReadyCondition(ctx, binding, metav1.ConditionFalse, ReasonRolloutHalted, message)
-			return ctrl.Result{RequeueAfter: binding.Spec.Rollout.PollInterval.Duration}, nil
+			return ctrl.Result{RequeueAfter: pollInterval(binding.Spec.Rollout)}, nil
 		}
 	}
 
@@ -722,7 +748,7 @@ func (r *VRouterBindingReconciler) runRollout(ctx context.Context, binding *vrou
 			// Write error ignored: the scheduled RequeueAfter below re-attempts
 			// this same Ready write on the next poll regardless.
 			_ = r.setReadyCondition(ctx, binding, metav1.ConditionFalse, ReasonRolloutInProgress, "waiting for all configs Applied")
-			return ctrl.Result{RequeueAfter: binding.Spec.Rollout.PollInterval.Duration}, nil
+			return ctrl.Result{RequeueAfter: pollInterval(binding.Spec.Rollout)}, nil
 		}
 		// Terminal path with no other scheduled requeue: propagate a failed
 		// write so controller-runtime retries with backoff, instead of
