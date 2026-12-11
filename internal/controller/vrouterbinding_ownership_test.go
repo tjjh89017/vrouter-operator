@@ -307,10 +307,17 @@ func TestBindingWrite_FixedInterval_StopsAtConfigNotControlled(t *testing.T) {
 				}
 				assertControlledByBinding(t, cl, "b.t0")
 
-				for range 2 {
+				for i := range 2 {
 					backdateFrontier(t, cl, binding, 2*time.Minute)
+					rv := binding.ResourceVersion
 					res, err := r.onChange(t.Context(), reconcile.Request{}, binding)
 					assertNoRequeue(t, res, err)
+					// Once reported, a blocked walk writes nothing, not even a
+					// stamp that it takes back: each binding write is an event
+					// that would start the walk again.
+					if i == 1 && binding.ResourceVersion != rv {
+						t.Errorf("blocked reconcile wrote the binding: resourceVersion %q, want %q", binding.ResourceVersion, rv)
+					}
 					if f := binding.Status.Rollout; f == nil || f.LastUpdatedTarget != "t0" {
 						t.Errorf("frontier = %+v, want t0", f)
 					}
