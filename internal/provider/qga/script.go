@@ -33,6 +33,10 @@ import (
 // cannot be predicted and embedded in the config to break out of the heredoc.
 const heredocDelimiterPrefix = "VROUTER_CONFIG_EOF_"
 
+// delimiterRandom fills the random part of a heredoc delimiter. Tests
+// replace it to force a collision with a config line.
+var delimiterRandom = rand.Read
+
 // heredocDelimiterAttempts bounds how many times we grow the random suffix
 // while trying to find a delimiter that does not collide with the config.
 const heredocDelimiterAttempts = 8
@@ -160,7 +164,7 @@ func heredocDelimiter(config string) (string, error) {
 	size := 16
 	for attempt := 0; attempt < heredocDelimiterAttempts; attempt++ {
 		buf := make([]byte, size)
-		if _, err := rand.Read(buf); err != nil {
+		if _, err := delimiterRandom(buf); err != nil {
 			return "", fmt.Errorf("generating heredoc delimiter: %w", err)
 		}
 		candidate := heredocDelimiterPrefix + hex.EncodeToString(buf)

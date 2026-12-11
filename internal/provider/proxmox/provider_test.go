@@ -94,6 +94,39 @@ func TestIsVMRunning_TransportErrorIsNotSwallowed(t *testing.T) {
 	}
 }
 
+// should report a VM status answer that is not 2xx, other than 404, as an
+// error, never as a stopped VM: a 500 or a 401 says nothing about the VM.
+func TestIsVMRunning_ErrorAnswerIsAnError(t *testing.T) {
+	for _, status := range []int{http.StatusInternalServerError, http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/status/current", testNode, testVMID),
+				func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(status)
+					_, _ = w.Write([]byte(`{"data":null}`))
+				})
+			p, srv := newCachedNodeProvider(mux)
+			defer srv.Close()
+			running, err := p.IsVMRunning(context.Background())
+			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("HTTP %d", status)) {
+				t.Fatalf("IsVMRunning() = %v, %v; want the HTTP %d answer as an error", running, err, status)
+			}
+		})
+	}
+}
+
+// should report a VM that Proxmox answers with 404 as stopped.
+func TestIsVMRunning_NotFoundIsStopped(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/status/current", testNode, testVMID),
+		func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) })
+	p, srv := newCachedNodeProvider(mux)
+	defer srv.Close()
+	if running, err := p.IsVMRunning(context.Background()); err != nil || running {
+		t.Fatalf("IsVMRunning() = %v, %v; want false, nil", running, err)
+	}
+}
+
 const (
 	testNode = "nodeA"
 	testVMID = 100
