@@ -60,7 +60,7 @@ func TestRender_KeyAndHashFuncsRemoved(t *testing.T) {
 }
 
 func TestRender_OutputLimit(t *testing.T) {
-	// 64 MiB of output without the limit; the render stops at 4 MiB.
+	// 64 MiB of output without the limit; the render stops at 1 MiB.
 	out, err := Render(`{{ range until 65536 }}{{ repeat 1024 "x" }}{{ end }}`, map[string]any{})
 	if !errors.Is(err, errOutputTooLarge) {
 		t.Fatalf("Render error = %v, want %v", err, errOutputTooLarge)
@@ -68,13 +68,13 @@ func TestRender_OutputLimit(t *testing.T) {
 	if out != "" {
 		t.Fatalf("Render returned %d bytes with the error, want none", len(out))
 	}
-	if !strings.Contains(err.Error(), "rendered output passes the limit of 4194304 bytes") {
+	if !strings.Contains(err.Error(), "rendered output passes the limit of 1048576 bytes") {
 		t.Fatalf("Render error = %q, want it to give the limit", err.Error())
 	}
 }
 
 func TestRender_OutputAtLimitAccepted(t *testing.T) {
-	out, err := Render(`{{ repeat 4194304 "x" }}`, map[string]any{})
+	out, err := Render(fmt.Sprintf(`{{ repeat %d "x" }}`, MaxRenderedBytes), map[string]any{})
 	if err != nil {
 		t.Fatalf("Render of exactly MaxRenderedBytes failed: %v", err)
 	}
@@ -83,27 +83,62 @@ func TestRender_OutputAtLimitAccepted(t *testing.T) {
 	}
 }
 
+func TestBudget_BoundsTheSumOfRenders(t *testing.T) {
+	var b Budget
+	full := fmt.Sprintf(`{{ repeat %d "x" }}`, MaxRenderedBytes)
+	for i := range MaxBindingRenderBytes / MaxRenderedBytes {
+		if _, err := b.Render(full, map[string]any{}); err != nil {
+			t.Fatalf("render %d within the budget failed: %v", i, err)
+		}
+	}
+	// The next byte passes the budget; the render stops at its first write.
+	out, err := b.Render(`x{{ range until 65536 }}{{ repeat 1024 "x" }}{{ end }}`, map[string]any{})
+	if !errors.Is(err, errBindingOutputTooLarge) {
+		t.Fatalf("render past the budget: output of %d bytes, error %v; want %v", len(out), err, errBindingOutputTooLarge)
+	}
+	if !strings.Contains(err.Error(), "16777216 bytes in total") {
+		t.Fatalf("error = %q, want it to give the limit", err.Error())
+	}
+	// An empty render still fits.
+	if _, err := b.Render(`{{ if false }}x{{ end }}`, map[string]any{}); err != nil {
+		t.Fatalf("empty render after a full budget failed: %v", err)
+	}
+}
+
+func TestBudget_KeepsTheSingleRenderLimit(t *testing.T) {
+	var b Budget
+	_, err := b.Render(fmt.Sprintf(`{{ repeat %d "x" }}x`, MaxRenderedBytes), map[string]any{})
+	if !errors.Is(err, errOutputTooLarge) {
+		t.Fatalf("error = %v, want %v", err, errOutputTooLarge)
+	}
+	// A failed render does not use the budget.
+	if b.used != 0 {
+		t.Fatalf("used = %d after a failed render, want 0", b.used)
+	}
+}
+
 func TestRender_BoundedFuncs(t *testing.T) {
 	// Each template builds a value past the limit without writing it, so
 	// only the bound of the function can fail the render. Without the bound
 	// none of them allocates more than a few MiB.
+	over := MaxRenderedBytes + 1
 	tests := []struct {
 		name, tmpl string
 	}{
-		{"repeat", `{{ $x := repeat 4194305 "x" }}ok`},
+		{"repeat", fmt.Sprintf(`{{ $x := repeat %d "x" }}ok`, over)},
 		{"repeat", `{{ $x := repeat 9223372036854775807 "xx" }}ok`},
-		{"indent", `{{ $x := indent 4194305 "x" }}ok`},
-		{"nindent", `{{ $x := nindent 2097152 "a\nb" }}ok`},
+		{"indent", fmt.Sprintf(`{{ $x := indent %d "x" }}ok`, over)},
+		{"nindent", fmt.Sprintf(`{{ $x := nindent %d "a\nb" }}ok`, MaxRenderedBytes/2)},
 		{"until", `{{ $x := until 65537 }}ok`},
 		{"until", `{{ $x := until -65537 }}ok`},
 		{"untilStep", `{{ $x := untilStep 0 131074 2 }}ok`},
 		{"seq", `{{ $x := seq 65537 }}ok`},
 		{"seq", `{{ $x := seq 0 65536 }}ok`},
-		{"randAlphaNum", `{{ $x := randAlphaNum 4194305 }}ok`},
-		{"randAlpha", `{{ $x := randAlpha 4194305 }}ok`},
-		{"randAscii", `{{ $x := randAscii 4194305 }}ok`},
-		{"randNumeric", `{{ $x := randNumeric 4194305 }}ok`},
-		{"randBytes", `{{ $x := randBytes 4194305 }}ok`},
+		{"randAlphaNum", fmt.Sprintf(`{{ $x := randAlphaNum %d }}ok`, over)},
+		{"randAlpha", fmt.Sprintf(`{{ $x := randAlpha %d }}ok`, over)},
+		{"randAscii", fmt.Sprintf(`{{ $x := randAscii %d }}ok`, over)},
+		{"randNumeric", fmt.Sprintf(`{{ $x := randNumeric %d }}ok`, over)},
+		{"randBytes", fmt.Sprintf(`{{ $x := randBytes %d }}ok`, MaxRenderedBytes/4*3+1)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.tmpl, func(t *testing.T) {
@@ -126,9 +161,10 @@ func TestRender_BoundedFuncsAtLimit(t *testing.T) {
 		{`{{ len (until 65536) }}`, 65536},
 		{`{{ len (untilStep 0 131072 2) }}`, 65536},
 		{`{{ len (splitList " " (seq 65536)) }}`, 65536},
-		{`{{ len (repeat 1048576 "abcd") }}`, MaxRenderedBytes},
-		{`{{ len (indent 4194303 "x") }}`, MaxRenderedBytes},
+		{fmt.Sprintf(`{{ len (repeat %d "abcd") }}`, MaxRenderedBytes/4), MaxRenderedBytes},
+		{fmt.Sprintf(`{{ len (indent %d "x") }}`, MaxRenderedBytes-1), MaxRenderedBytes},
 		{`{{ len (randAlpha 4096) }}`, 4096},
+		{fmt.Sprintf(`{{ len (randBytes %d) }}`, MaxRenderedBytes/4*3), MaxRenderedBytes},
 	}
 	for _, tt := range tests {
 		t.Run(tt.tmpl, func(t *testing.T) {
