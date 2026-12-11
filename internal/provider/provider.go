@@ -138,6 +138,17 @@ func New(ctx context.Context, target *vrouterv1.VRouterTarget, cl client.Client,
 		if ns == "" {
 			ns = target.Namespace
 		}
+		// Without a kubeconfig the operator reaches the VM with its own
+		// cluster-wide permission, so a VM in another namespace would let a
+		// user of one namespace run the apply script as root in a VM of
+		// another. The webhook rejects such a target; this also stops one
+		// that was admitted before that rule or with the webhooks off.
+		if cfg.KubeVirt.Kubeconfig == nil && ns != target.Namespace {
+			return nil, fmt.Errorf("%w: provider.kubevirt.namespace %q differs from the namespace %q of the VRouterTarget; "+
+				"without kubeconfig the VM must be in the namespace of the VRouterTarget: "+
+				"move the VRouterTarget into the namespace of the VM, or remove provider.kubevirt.namespace",
+				types.ErrInvalidTarget, ns, target.Namespace)
+		}
 		clients, err := kubeVirtClients(ctx, target, cl, opts.RestConfig, opts.KubeVirtClients)
 		if err != nil {
 			return nil, err
