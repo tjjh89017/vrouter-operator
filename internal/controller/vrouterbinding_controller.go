@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -139,6 +140,61 @@ func effectiveTemplateRefs(binding *vrouterv1.VRouterBinding) []vrouterv1.NameRe
 	return refs
 }
 
+// bindingRef is one reference of a binding, with the spec field that holds
+// it and the kind it names.
+type bindingRef struct {
+	field string
+	kind  string
+	ref   vrouterv1.NameRef
+}
+
+// bindingReferences returns every template, params and target reference of
+// binding, in the order renderAll reads them.
+func bindingReferences(binding *vrouterv1.VRouterBinding) []bindingRef {
+	var refs []bindingRef
+	if binding.Spec.TemplateRef != nil { //nolint:staticcheck // backward compat
+		refs = append(refs, bindingRef{"templateRef", "VRouterTemplate", *binding.Spec.TemplateRef}) //nolint:staticcheck // backward compat
+	}
+	for i, ref := range binding.Spec.TemplateRefs {
+		refs = append(refs, bindingRef{fmt.Sprintf("templateRefs[%d]", i), "VRouterTemplate", ref})
+	}
+	for i, ref := range binding.Spec.ParamsRefs {
+		refs = append(refs, bindingRef{fmt.Sprintf("paramsRefs[%d]", i), "VRouterParams", ref})
+	}
+	for i, ref := range binding.Spec.TargetRefs {
+		refs = append(refs, bindingRef{fmt.Sprintf("targetRefs[%d]", i), "VRouterTarget", ref})
+	}
+	return refs
+}
+
+// referenceError is a reference of the binding that the controller cannot
+// use. The binding reports it as Ready=False, reason UnresolvedReference,
+// and writes no VRouterConfig.
+type referenceError struct {
+	message string
+}
+
+func (e *referenceError) Error() string { return e.message }
+
+// checkSameNamespace refuses a reference that names another namespace than
+// the binding's own. The generated VRouterConfig lives in the binding's
+// namespace and its targetRef carries the target name only, so a config
+// rendered for a target of another namespace would apply to the target of
+// the same name in the binding's namespace. A tenant could also read the
+// templates and params of another namespace. The admission webhook refuses
+// such a reference too, but it can be off, and an object can be older than
+// that rule.
+func checkSameNamespace(binding *vrouterv1.VRouterBinding) error {
+	for _, r := range bindingReferences(binding) {
+		if r.ref.Namespace != "" && r.ref.Namespace != binding.Namespace {
+			return &referenceError{message: fmt.Sprintf(
+				"%s names %s %q in namespace %q; a VRouterBinding can reference objects only in its own namespace %q",
+				r.field, r.kind, r.ref.Name, r.ref.Namespace, binding.Namespace)}
+		}
+	}
+	return nil
+}
+
 // desiredConfig is the fully-rendered VRouterConfig for one target, produced
 // by renderAll before any writes happen.
 type desiredConfig struct {
@@ -154,12 +210,17 @@ type desiredConfig struct {
 // desired VRouterConfig per targetRef, in targetRefs order. It performs no
 // writes; callers create/update VRouterConfigs from the returned slice.
 func (r *VRouterBindingReconciler) renderAll(ctx context.Context, binding *vrouterv1.VRouterBinding) ([]desiredConfig, error) {
+	if err := checkSameNamespace(binding); err != nil {
+		return nil, err
+	}
+	// Every reference is now in the binding's namespace.
+	ns := binding.Namespace
+
 	// Step 1: fetch all templates in order.
 	templateRefs := effectiveTemplateRefs(binding)
 	templates := make([]vrouterv1.VRouterTemplate, 0, len(templateRefs))
 	for _, ref := range templateRefs {
 		var tmpl vrouterv1.VRouterTemplate
-		ns := vrouterv1.ResolveNamespace(ref, binding.Namespace)
 		if err := r.Get(ctx, client.ObjectKey{Name: ref.Name, Namespace: ns}, &tmpl); err != nil {
 			return nil, fmt.Errorf("get template %q (namespace %q): %w", ref.Name, ns, err)
 		}
@@ -171,7 +232,6 @@ func (r *VRouterBindingReconciler) renderAll(ctx context.Context, binding *vrout
 	paramsRefsJSON := make([]apiextensionsv1.JSON, 0, len(binding.Spec.ParamsRefs))
 	for _, ref := range binding.Spec.ParamsRefs {
 		var params vrouterv1.VRouterParams
-		ns := vrouterv1.ResolveNamespace(ref, binding.Namespace)
 		if err := r.Get(ctx, client.ObjectKey{Name: ref.Name, Namespace: ns}, &params); err != nil {
 			return nil, fmt.Errorf("get params %q (namespace %q): %w", ref.Name, ns, err)
 		}
@@ -182,7 +242,6 @@ func (r *VRouterBindingReconciler) renderAll(ctx context.Context, binding *vrout
 	desired := make([]desiredConfig, 0, len(binding.Spec.TargetRefs))
 	for _, ref := range binding.Spec.TargetRefs {
 		var target vrouterv1.VRouterTarget
-		ns := vrouterv1.ResolveNamespace(ref, binding.Namespace)
 		if err := r.Get(ctx, client.ObjectKey{Name: ref.Name, Namespace: ns}, &target); err != nil {
 			return nil, fmt.Errorf("get target %q: %w", ref.Name, err)
 		}
@@ -686,6 +745,14 @@ func (r *VRouterBindingReconciler) onChange(ctx context.Context, _ ctrl.Request,
 	// is what lets a mid-rollout spec change "restart" the walk implicitly
 	// (the universal write gate then preserves the stagger across renders).
 	desired, err := r.renderAll(ctx, binding)
+	var refErr *referenceError
+	if errors.As(err, &refErr) {
+		// Nothing is written and no orphan is deleted. A change of the
+		// binding queues it again; the Ready write error is returned because
+		// no requeue is scheduled.
+		return ctrl.Result{}, r.setReadyCondition(ctx, binding, metav1.ConditionFalse,
+			vrouterv1.ReasonUnresolvedReference, refErr.message)
+	}
 	if err != nil {
 		// The render error, not a status write failure, is the real cause:
 		// return it unmasked even if the Ready-condition write also fails.
