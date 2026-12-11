@@ -281,7 +281,9 @@ func setConfigStatus(t *testing.T, api client.Client, name, phase, reason string
 // A Failed run can have changed the router: a marker failure after a commit
 // that exited 0, or a run that timed out and still runs in the guest. A
 // younger config that failed that way makes the active config apply again.
-// A config that failed before any script reached the guest does not.
+// A failed transfer counts the same: its start command ran in the guest, and
+// the rule does not depend on what that command reports. A config that
+// failed before any script reached the guest does not.
 func TestTargetConflict_FailedYoungerConfig(t *testing.T) {
 	for _, tc := range []struct {
 		reason    string
@@ -289,6 +291,7 @@ func TestTargetConflict_FailedYoungerConfig(t *testing.T) {
 	}{
 		{"ConfigFailed", 1},
 		{"ApplyTimeout", 1},
+		{reasonTransferFailed, 1},
 		{reasonConfigTooLarge, 0},
 	} {
 		t.Run(tc.reason, func(t *testing.T) {

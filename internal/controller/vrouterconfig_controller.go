@@ -453,8 +453,9 @@ func (r *VRouterConfigReconciler) stopOnTargetConflict(ctx context.Context, cfg 
 // status still records: a script in flight, one that ran to success, or one
 // that failed after it reached the guest. A failed run can still have
 // changed the router: a failure marker after a commit that exited 0, or a
-// run that timed out and still runs in the guest. Only ConfigTooLarge fails
-// before any script reaches the guest.
+// run that timed out and still runs in the guest. A failed transfer
+// (TransferFailed) counts as a run too: its start command ran in the guest.
+// Only ConfigTooLarge fails before any script reaches the guest.
 func ranOnRouter(cfg *vrouterv1.VRouterConfig) bool {
 	switch cfg.Status.Phase {
 	case vrouterv1.PhaseApplying, vrouterv1.PhaseApplied:
