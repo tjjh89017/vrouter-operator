@@ -205,14 +205,15 @@ func (r *VRouterConfigReconciler) reconcile(ctx context.Context, req ctrl.Reques
 }
 
 // waitsForNoRetry reports whether cfg has no apply to retry: it is Applied
-// or Failed, or another config of its target is the active one, so cfg is
-// not dispatched until that changes.
+// or Failed, or its target cannot be used (another config of the target is
+// the active one, or the target does not exist), so cfg is not dispatched
+// until that changes.
 func waitsForNoRetry(cfg *vrouterv1.VRouterConfig) bool {
 	if cfg.Status.Phase == vrouterv1.PhaseApplied || cfg.Status.Phase == vrouterv1.PhaseFailed {
 		return true
 	}
 	cond := meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionApplied)
-	return cond != nil && cond.Reason == vrouterv1.ReasonTargetConflict
+	return cond != nil && isTargetReport(cond.Reason)
 }
 
 func (r *VRouterConfigReconciler) now() time.Time {
@@ -270,11 +271,19 @@ func (r *VRouterConfigReconciler) onChange(ctx context.Context, _ ctrl.Request, 
 	}
 
 	var target vrouterv1.VRouterTarget
-	if err := r.Get(ctx, k8stypes.NamespacedName{Name: cfg.Spec.TargetRef.Name, Namespace: vrouterv1.ResolveNamespace(cfg.Spec.TargetRef, cfg.Namespace)}, &target); err != nil {
+	if err := r.Get(ctx, configTarget(cfg), &target); err != nil {
+		if apierrors.IsNotFound(err) {
+			// The create event of the target queues the config again (see
+			// configsForTarget), so no requeue and no error: an error would
+			// retry with backoff and log each retry.
+			return ctrl.Result{}, r.markNotApplicable(ctx, cfg, reasonTargetNotFound,
+				fmt.Sprintf("VRouterTarget %s does not exist; the configuration is applied when it is created",
+					configTarget(cfg)), "mark Pending while the target does not exist")
+		}
 		return ctrl.Result{}, fmt.Errorf("get target %q: %w", cfg.Spec.TargetRef.Name, err)
 	}
 
-	if err := r.clearTargetConflict(ctx, cfg); err != nil {
+	if err := r.clearTargetReport(ctx, cfg); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -582,18 +591,59 @@ func (r *VRouterConfigReconciler) requestReapply(ctx context.Context, active *vr
 	return r.updateStatus(ctx, reapply, "ask the active VRouterConfig to apply again")
 }
 
-// clearTargetConflict removes the conflict report from a config that has
-// become the active one of its target, so that its status no longer names a
-// config that may be gone. Phase stays Pending, so the generation check
-// dispatches the apply.
-func (r *VRouterConfigReconciler) clearTargetConflict(ctx context.Context, cfg *vrouterv1.VRouterConfig) error {
+// clearTargetReport removes a report that the target could not be used from
+// a config whose target can be used now: the conflict report of a config
+// that has become the active one of its target, so that its status no longer
+// names a config that may be gone, and the report of a missing target. Phase
+// stays Pending, so the generation check dispatches the apply.
+func (r *VRouterConfigReconciler) clearTargetReport(ctx context.Context, cfg *vrouterv1.VRouterConfig) error {
 	cond := meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionApplied)
-	if cond == nil || cond.Reason != vrouterv1.ReasonTargetConflict {
+	if cond == nil || !isTargetReport(cond.Reason) {
 		return nil
 	}
 	cfg.Status.Message = ""
 	meta.RemoveStatusCondition(&cfg.Status.Conditions, vrouterv1.ConditionApplied)
-	return r.updateStatus(ctx, cfg, "remove target conflict report")
+	return r.updateStatus(ctx, cfg, "remove target report")
+}
+
+// isTargetReport reports whether reason is the Applied=False reason of a
+// config whose target cannot be used: such a config is not dispatched until
+// the cause changes, and an event of the target or of another config queues
+// it then.
+func isTargetReport(reason string) bool {
+	return reason == vrouterv1.ReasonTargetConflict || reason == reasonTargetNotFound
+}
+
+// markNotApplicable records that cfg is not applied, for reason, and
+// returns: phase Pending, the exec handle dropped, Applied=False with msg,
+// and no ApplyDeferred condition, which belongs to dispatches that are
+// repeated. No provider can reach the exec of such a config, so its handle
+// and its count of unconfirmed dispatches end. The status is written only
+// when it changes, so a repeated reconcile writes nothing.
+func (r *VRouterConfigReconciler) markNotApplicable(ctx context.Context, cfg *vrouterv1.VRouterConfig,
+	reason, msg, write string) error {
+	before := cfg.Status.DeepCopy()
+	cfg.Status.Phase = vrouterv1.PhasePending
+	cfg.Status.ExecPID = 0
+	cfg.Status.ExecStartedTime = nil
+	cfg.Status.Message = statusMessage(msg)
+	meta.RemoveStatusCondition(&cfg.Status.Conditions, vrouterv1.ConditionApplyDeferred)
+	meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
+		Type:               vrouterv1.ConditionApplied,
+		Status:             metav1.ConditionFalse,
+		Reason:             reason,
+		Message:            cfg.Status.Message,
+		ObservedGeneration: cfg.Generation,
+	})
+	if equality.Semantic.DeepEqual(before, &cfg.Status) {
+		return nil
+	}
+	logf.FromContext(ctx).Info("not applying", "reason", reason, "message", cfg.Status.Message)
+	if err := r.updateStatus(ctx, cfg, write); err != nil {
+		return err
+	}
+	r.unconfirmed.forget(client.ObjectKeyFromObject(cfg))
+	return nil
 }
 
 // shouldForceReapplyForReboot decides whether a target reboot should force a
@@ -1310,3 +1360,7 @@ const reasonVMNotRunning = "VMNotRunning"
 // reasonReapplyRequested is the Applied=False reason of an active config that
 // must apply again because a younger config of its target ran on the router.
 const reasonReapplyRequested = "ReapplyRequested"
+
+// reasonTargetNotFound is the Applied=False reason of a config whose
+// VRouterTarget does not exist.
+const reasonTargetNotFound = "TargetNotFound"

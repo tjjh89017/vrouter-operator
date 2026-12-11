@@ -790,8 +790,17 @@ onChange():
      Then, if execPID == 0 and a retry hold for this generation has not
      passed (see "Retry interval" below) → requeue(rest of the hold), no
      provider call and no write
-  1. Fetch VRouterTarget, remove a TargetConflict report left from an
-     earlier conflict, create provider
+  1. Fetch VRouterTarget
+     → not found → phase=Pending, execPID and execStartedTime cleared,
+       ApplyDeferred removed (an EndpointUnreachable report too: the outage
+       no longer concerns this config), Applied=False (reason=TargetNotFound,
+       message names the target), written only when the status changes;
+       return nil without requeue and without error, so the manager logs no
+       "Reconciler error" and does not back off. The create event of the
+       target queues the config (VRouterTarget watch), and its Pending phase
+       dispatches the apply
+     Remove a TargetConflict or TargetNotFound report left from an earlier
+     reconcile, create provider
   2. IsVMRunning()
      → false → skip (VM stopped). For a local KubeVirt target, a config
        whose phase is Applied is reset to phase=Pending with Applied=False
@@ -976,7 +985,7 @@ onDelete():
 - The hold is for the generation that the last dispatch sent; after `requestReapply` reset `observedGeneration` to 0, that is the current generation. A second hold of the same generation that ends sooner does not shorten the first: the 3-second hold after a lost result does not cut a 30-second daemon hold short.
 - The time is kept in memory, not in the status: a reconcile that starts right after the write that set it sees it even when the cache does not show that write yet, and no CRD field is needed. An operator restart loses it, which costs at most one early dispatch per config.
 - A new generation is not held: the spec change is dispatched at once. If the router is still busy, that dispatch sets a new hold for the new generation, so spec changes add at most one dispatch each.
-- A config that is Applied or Failed, or that is in a target conflict (another config of its target is the active one), is not held, and its hold is removed. The hold is also removed when the config is being deleted or is gone, and when a reconcile finds that it has passed or is for an older generation. The requeue at the end of every wait finds that, so a hold does not outlive its wait also when the config leaves the retry in another way (router not ready, VM stopped, target deleted).
+- A config that is Applied or Failed, that is in a target conflict (another config of its target is the active one), or whose target does not exist, is not held, and its hold is removed. The hold is also removed when the config is being deleted or is gone, and when a reconcile finds that it has passed or is for an older generation. The requeue at the end of every wait finds that, so a hold does not outlive its wait also when the config leaves the retry in another way (router not ready, VM stopped, target deleted).
 - A predicate that drops status-only update events was not used: the controller depends on update events of the config that are not generation changes (the finalizer write and the deletion timestamp, the status write of the dispatch record, which starts the first poll at once, and a reset of `observedGeneration` by another writer to make the config apply again), and events of other objects would still start early reconciles.
 - The other requeues of this controller have no such hold: the poll of a running script (3s) and the not-ready requeue (10s) write the status at most once per state change, so a write starts at most one early poll or readiness check, not a loop.
 
@@ -985,7 +994,7 @@ onDelete():
 | Condition type | Status=True | Status=False |
 |----------------|-------------|--------------|
 | `ApplyDeferred` | the dispatches cannot apply now and are repeated: another apply run holds the guest lock on the router (reason ApplyBusy), the vrouter-daemon or its connection is not available (reason DaemonUnavailable), or the outcome of the last vrouter-daemon apply is unconfirmed (reason ApplyUnconfirmed); the message holds the last error, lastTransitionTime is since when. Reason EndpointUnreachable: the Proxmox API, the remote API server or the vrouter-daemon address of the target does not answer (§2.5); the message names the endpoint, the start of the outage and its cause | (the condition is removed once a result is recorded, the config is marked Failed, or a target conflict is recorded; the EndpointUnreachable report is removed when the provider answers again, with any answer, an error too) |
-| `Applied` | phase=Applied (for the generation the exec was dispatched for) | phase=Failed (reasons ConfigFailed, ApplyTimeout, ConfigTooLarge, TransferFailed, ApplyRejected, ApplyUnconfirmed), phase=Pending for a repeated dispatch (reasons ApplyBusy, DaemonUnavailable, ApplyUnconfirmed), phase=Pending while the endpoint of the target does not answer (reason EndpointUnreachable), an apply for a new generation/reboot has just been dispatched (phase=Applying), CheckReady failed on a config that was previously Applied (phase resets to Pending, reason=RouterNotReady), the VM of a local KubeVirt target stopped while the config was Applied (phase resets to Pending, reason=VMNotRunning), a younger VRouterConfig of the target ran on the router and this active config must apply again (phase=Pending, reason=ReapplyRequested, set with the reset of `observedGeneration` when no script is in flight), or an older VRouterConfig uses the same target (phase=Pending, reason=TargetConflict) |
+| `Applied` | phase=Applied (for the generation the exec was dispatched for) | phase=Failed (reasons ConfigFailed, ApplyTimeout, ConfigTooLarge, TransferFailed, ApplyRejected, ApplyUnconfirmed), phase=Pending for a repeated dispatch (reasons ApplyBusy, DaemonUnavailable, ApplyUnconfirmed), phase=Pending while the endpoint of the target does not answer (reason EndpointUnreachable), an apply for a new generation/reboot has just been dispatched (phase=Applying), CheckReady failed on a config that was previously Applied (phase resets to Pending, reason=RouterNotReady), the VM of a local KubeVirt target stopped while the config was Applied (phase resets to Pending, reason=VMNotRunning), a younger VRouterConfig of the target ran on the router and this active config must apply again (phase=Pending, reason=ReapplyRequested, set with the reset of `observedGeneration` when no script is in flight), an older VRouterConfig uses the same target (phase=Pending, reason=TargetConflict), or the VRouterTarget does not exist (phase=Pending, reason=TargetNotFound, removed when the target exists again) |
 
 #### One VRouterConfig per target
 
