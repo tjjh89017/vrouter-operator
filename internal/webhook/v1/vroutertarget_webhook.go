@@ -83,6 +83,9 @@ func (v *VRouterTargetCustomValidator) ValidateCreate(_ context.Context, obj *vr
 	vroutertarget := obj
 	vroutertargetlog.Info("Validation for VRouterTarget upon creation", "name", vroutertarget.GetName())
 
+	if err := checkLabelValueName("metadata.name", vroutertarget.Name); err != nil {
+		return nil, err
+	}
 	return nil, validateProviderConfig(vroutertarget.Spec.Provider, vroutertarget.Namespace)
 }
 

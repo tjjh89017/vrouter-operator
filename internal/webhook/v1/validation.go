@@ -19,6 +19,8 @@ package v1
 import (
 	"fmt"
 
+	"k8s.io/apimachinery/pkg/api/validate/content"
+
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
 )
 
@@ -35,8 +37,10 @@ func validateRollout(rollout *vrouterv1.RolloutSpec) error {
 			return fmt.Errorf("spec.rollout.waitInterval must be greater than zero when spec.rollout.mode is FixedInterval")
 		}
 	case vrouterv1.RolloutModeWaitForApplied:
-		if rollout.PollInterval.Duration < 0 {
-			return fmt.Errorf("spec.rollout.pollInterval must not be negative")
+		// The controller requeues after pollInterval while it waits for a
+		// config to reach Applied, so zero would end the wait for good.
+		if rollout.PollInterval.Duration <= 0 {
+			return fmt.Errorf("spec.rollout.pollInterval must be greater than zero when spec.rollout.mode is WaitForApplied")
 		}
 		if rollout.WaitAfterApplied.Duration < 0 {
 			return fmt.Errorf("spec.rollout.waitAfterApplied must not be negative")
@@ -97,6 +101,19 @@ func validateProviderConfig(provider vrouterv1.ProviderConfig, namespace string)
 		}
 	default:
 		return fmt.Errorf("unknown provider type: %s", provider.Type)
+	}
+	return nil
+}
+
+// checkLabelValueName rejects a name that cannot be a label value. The
+// binding controller writes the binding name and the target name as label
+// values of each VRouterConfig it generates, and a label value is at most 63
+// characters; an object name can be up to 253. The generated name
+// "<binding>.<target>" then stays far below 253 characters.
+func checkLabelValueName(field, name string) error {
+	if len(name) > content.LabelValueMaxLength {
+		return fmt.Errorf("%s %q is %d characters long; it must be at most %d characters, "+
+			"because the generated VRouterConfig carries it as a label value", field, name, len(name), content.LabelValueMaxLength)
 	}
 	return nil
 }
