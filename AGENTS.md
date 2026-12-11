@@ -68,6 +68,9 @@ make build-installer IMG=<image>
 #     default kustomize build (config/certmanager/kustomization.yaml), because
 #     nothing mounts its metrics-server-cert Secret and its DNS names were the
 #     SERVICE_NAME.SERVICE_NAMESPACE placeholders
+#   - the six *-crd.yaml templates: annotation `helm.sh/resource-policy: keep`,
+#     so `helm uninstall` keeps the CRDs and with them every custom resource
+#     (config/crd does not carry it)
 bin/kustomize build config/default | helmify charts/vrouter-operator
 helm package charts/vrouter-operator  # → vrouter-operator-<version>.tgz
 ```
