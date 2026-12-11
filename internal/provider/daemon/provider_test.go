@@ -19,6 +19,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -257,5 +258,36 @@ func TestExecScript_SizeLimit(t *testing.T) {
 	}
 	if n := calls.Load(); n != 1 {
 		t.Errorf("ApplyConfig calls = %d, want no call for the large payload", n)
+	}
+}
+
+// should give the ApplyConfig call a deadline timeoutSeconds plus 10 s ahead
+// also for the largest timeoutSeconds, which the CRD does not bound.
+func TestExecScript_DeadlineOfLargestTimeout(t *testing.T) {
+	start := time.Now()
+	var deadline time.Time
+	var timeoutSeconds int32
+	client := &fakeControlServiceClient{
+		applyConfigFn: func(ctx context.Context, in *controlpb.ApplyConfigRequest) (*controlpb.ApplyConfigResponse, error) {
+			deadline, _ = ctx.Deadline()
+			timeoutSeconds = in.TimeoutSeconds
+			return &controlpb.ApplyConfigResponse{Success: true}, nil
+		},
+	}
+	p := &Provider{client: client, agentID: "agent-1", timeoutSeconds: math.MaxInt32}
+
+	pid, err := p.ExecScript(context.Background(), "set system host-name test", "", true)
+	if err != nil {
+		t.Fatalf("ExecScript: %v", err)
+	}
+	if _, err := waitForExecDone(t, p, pid, 2*time.Second); err != nil {
+		t.Fatalf("GetExecStatus: %v", err)
+	}
+	want := start.Add(time.Duration(math.MaxInt32)*time.Second + 10*time.Second)
+	if deadline.Before(want) || deadline.After(want.Add(time.Minute)) {
+		t.Errorf("deadline %s, want about %s", deadline, want)
+	}
+	if timeoutSeconds != math.MaxInt32 {
+		t.Errorf("request timeoutSeconds %d, want %d", timeoutSeconds, int32(math.MaxInt32))
 	}
 }
