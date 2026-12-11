@@ -266,6 +266,7 @@ func TestHTTPOutcome(t *testing.T) {
 		{"canceled at the full timeout", canceled, RequestResult{Err: context.Canceled, Connected: true, Elapsed: 30 * time.Second, Timeout: 30 * time.Second}, Unknown},
 		{"reset on a connection", bg, RequestResult{Err: fmt.Errorf("read: %w", syscall.ECONNRESET), Connected: true}, Unknown},
 		{"closed on a connection", bg, RequestResult{Err: fmt.Errorf("post: %w", io.EOF), Connected: true}, Unknown},
+		{"server closed an idle kept-alive connection", bg, RequestResult{Err: fmt.Errorf("Post \"http://pve1:8006/x\": %w", errors.New("http: server closed idle connection")), Connected: true}, Unknown},
 		{"reset before a connection", bg, RequestResult{Err: fmt.Errorf("dial: %w", syscall.ECONNRESET)}, Failed},
 		{"other error on a connection", bg, RequestResult{Err: errors.New("malformed HTTP response"), Connected: true}, Failed},
 	}

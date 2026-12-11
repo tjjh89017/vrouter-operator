@@ -114,7 +114,15 @@ func callerDeadlinePassed(ctx context.Context) bool {
 func closedByPeer(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
-		errors.Is(err, syscall.ECONNABORTED)
+		errors.Is(err, syscall.ECONNABORTED) || serverClosedIdle(err)
+}
+
+// serverClosedIdle reports whether err is the error of the Go transport for
+// a request sent on a kept-alive connection that the server closed while
+// it was idle. net/http has no exported form of this error, so only its
+// text identifies it.
+func serverClosedIdle(err error) bool {
+	return strings.Contains(err.Error(), "http: server closed idle connection")
 }
 
 // WrapTransport returns rt behind the gate of r: a request to an endpoint
