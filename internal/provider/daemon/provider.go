@@ -24,6 +24,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -232,9 +233,41 @@ type configPayload struct {
 // fields of the request and of the message to the agent. See issue #70.
 const maxPayloadBytes = 4<<20 - 1<<10
 
+// agentConfigDelimiter is the fixed here-document delimiter of the apply
+// script of the vrouter-daemon agent v0.1.0, which writes the config as
+//
+//	load /dev/stdin <<'VYOS_CONFIG_EOF'
+//	<config>
+//	VYOS_CONFIG_EOF
+//
+// and its commands as plain lines of the script after it.
+const agentConfigDelimiter = "VYOS_CONFIG_EOF"
+
+// agentHeredocEnd returns the number, from 1, of the first line of config
+// that ends the agent's here-document early, or 0. bash ends it at a line
+// that equals the delimiter once its NUL bytes are dropped, as bash drops
+// every NUL byte of a script it reads. The delimiter is quoted and has no
+// "<<-", so a leading tab, a space or a carriage return keeps a line from
+// matching. The agent writes a newline after the config, so a last line
+// without a newline counts as well.
+func agentHeredocEnd(config string) int {
+	n := 0
+	for line := range strings.SplitSeq(config, "\n") {
+		n++
+		if strings.ReplaceAll(line, "\x00", "") == agentConfigDelimiter {
+			return n
+		}
+	}
+	return 0
+}
+
 // ExecScript submits the raw VyOS config to the daemon via ApplyConfig in a
 // background goroutine and returns a fake handle for polling via GetExecStatus.
 // The daemon agent renders and executes the vbash script internally.
+//
+// A config with a line that ends the agent's here-document is not sent: the
+// agent would run the lines after it as shell commands, as root on the
+// router. Its handle gives ErrApplyRejected, a final failure.
 func (p *Provider) ExecScript(_ context.Context, config, commands string, _ bool) (int64, error) {
 	payload, err := json.Marshal(configPayload{Config: config, Commands: commands})
 	if err != nil {
@@ -255,6 +288,15 @@ func (p *Provider) ExecScript(_ context.Context, config, commands string, _ bool
 	handle := atomic.AddInt64(&pidSeq, 1)
 	entry := &execEntry{agentID: p.agentID, address: p.address, done: make(chan struct{})}
 	execMap.Store(handle, entry)
+
+	if line := agentHeredocEnd(config); line > 0 {
+		entry.err = fmt.Errorf("%w: line %d of the config is the delimiter %s that ends the here-document of the "+
+			"vrouter-daemon agent's apply script, so the agent would run the lines after it as shell commands; "+
+			"the config was not sent", types.ErrApplyRejected, line, agentConfigDelimiter)
+		entry.doneAt = p.clock()
+		close(entry.done)
+		return handle, nil
+	}
 
 	client := p.client
 	agentID := p.agentID
