@@ -161,7 +161,7 @@ func (p *Provider) tryDo(ctx context.Context, method, path string, payload []byt
 		resp, err := p.httpClient.Do(req)
 		if err == nil {
 			var respBody []byte
-			respBody, err = io.ReadAll(resp.Body)
+			respBody, err = io.ReadAll(answerBody(resp))
 			_ = resp.Body.Close()
 			if err == nil {
 				return respBody, resp.StatusCode, nil
@@ -173,6 +173,29 @@ func (p *Provider) tryDo(ctx context.Context, method, path string, payload []byt
 		}
 	}
 	return nil, 0, fmt.Errorf("all endpoints failed: %w", endpoint.Combine(errs))
+}
+
+// maxErrorBody bounds the bytes read from the body of an answer that is not
+// 2xx. A PVE error answer is a JSON object with one message line and at most
+// one text per invalid parameter, far below this bound, so such an answer is
+// read whole and its JSON stays valid. A proxy in front of PVE can send any
+// body, even one that never ends; an error keeps only
+// providertypes.MaxEmbeddedText of it.
+const maxErrorBody = 64 << 10
+
+// answerBody returns the body of resp to read: the whole body of a 2xx
+// answer, and at most maxErrorBody bytes of any other answer.
+func answerBody(resp *http.Response) io.Reader {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return io.LimitReader(resp.Body, maxErrorBody)
+	}
+	return resp.Body
+}
+
+// errorAnswer returns the error for an answer with a status that is not 2xx.
+func errorAnswer(status int, body []byte) error {
+	return fmt.Errorf("HTTP %d: %s", status,
+		providertypes.Truncate(string(bytes.TrimSpace(body)), providertypes.MaxEmbeddedText))
 }
 
 // MarkRepeatable lets the Go transport send req again on a new connection
@@ -200,7 +223,7 @@ func (p *Provider) get(ctx context.Context, path string) ([]byte, error) {
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, fmt.Errorf("HTTP %d: %s", status, bytes.TrimSpace(body))
+		return nil, errorAnswer(status, body)
 	}
 	return body, nil
 }
@@ -213,7 +236,7 @@ func (p *Provider) post(ctx context.Context, path string, payload []byte, rule s
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, fmt.Errorf("HTTP %d: %s", status, bytes.TrimSpace(body))
+		return nil, errorAnswer(status, body)
 	}
 	return body, nil
 }
@@ -271,7 +294,7 @@ func (p *Provider) IsVMRunning(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	if status < 200 || status >= 300 {
-		return false, fmt.Errorf("VM status: HTTP %d: %s", status, bytes.TrimSpace(body))
+		return false, fmt.Errorf("VM status: %w", errorAnswer(status, body))
 	}
 
 	var result struct {
