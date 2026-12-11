@@ -73,9 +73,10 @@ func ApplyManifestTo(kubeconfig, manifest string) error {
 	return err
 }
 
-// KubectlCmd builds a kubectl command for the cluster in kubeconfig. Run
-// replaces cmd.Env, so the cluster is passed as a flag, not as KUBECONFIG. An
-// empty kubeconfig means the default cluster.
+// KubectlCmd builds a kubectl command for the cluster in kubeconfig. Run sets
+// cmd.Env to the environment of the test process and drops an environment
+// set on cmd, so the cluster is passed as the --kubeconfig flag, not as
+// KUBECONFIG. An empty kubeconfig means the cluster of the environment.
 func KubectlCmd(kubeconfig string, args ...string) *exec.Cmd {
 	if kubeconfig != "" {
 		args = append([]string{"--kubeconfig", kubeconfig}, args...)
