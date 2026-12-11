@@ -14,8 +14,10 @@ make generate        # regenerates zz_generated.deepcopy.go
 make manifests       # regenerates CRDs, RBAC, webhook manifests in config/
 
 # Tests
-make test            # unit tests via envtest (downloads K8s binaries on first run)
+make test            # unit tests via envtest (downloads K8s binaries on first run); leaves out the e2e packages
 go test ./internal/controller/... -run TestFoo  # run a single test
+# e2e suites need real clusters (CI provisions them): make test-e2e runs
+# test/e2e, make test-e2e-external runs test/e2e-external
 
 # Lint / format
 make fmt             # go fmt
@@ -105,6 +107,9 @@ This is a **kubebuilder/operator-sdk** operator (Go module: `github.com/tjjh8901
 | `internal/provider/` | Provider interface (`types/`), factory (`provider.go`), KubeVirt impl (`kubevirt/`), Proxmox impl (`proxmox/`), vrouter-daemon gRPC impl (`daemon/`), shared QGA constants (`qga/`), endpoint state shared by the providers (`endpoint/`) |
 | `config/` | Kustomize manifests (CRDs, RBAC, webhook config) |
 | `cmd/main.go` | Manager entrypoint; registers all controllers and webhooks |
+| `test/e2e/` | e2e suites for one cluster (manager, KubeVirt provider, rollout); CI job "E2E KubeVirt" |
+| `test/e2e-external/` | external KubeVirt e2e suite (operator cluster + remote KubeVirt cluster); CI job "E2E External KubeVirt" |
+| `test/utils/` | helpers shared by both e2e packages (suite setup, kubectl wrappers, VM boot, QGA) |
 
 ### API types
 
