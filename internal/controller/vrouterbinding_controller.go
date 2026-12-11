@@ -510,12 +510,21 @@ func notControlledMessage(binding *vrouterv1.VRouterBinding, cfg *vrouterv1.VRou
 	}
 }
 
+// alreadyCreatedMessage reports a create that failed because another writer
+// created the config after the cache was read.
+func alreadyCreatedMessage(name string) string {
+	return fmt.Sprintf("VRouterConfig %q was created by another writer while this VRouterBinding created it. "+
+		"The binding checks its controller again when the create event of that config arrives", name)
+}
+
 // createOrUpdateOne writes a single desired VRouterConfig. Shared by the
 // one-pass write (createOrUpdateAll) and the rollout walk, which writes at
 // most one config per reconcile. It returns a configNotControlledError, and
 // writes nothing, when the config exists and this binding may not write it;
 // the check uses the copy that the update would carry, so the update fails on
-// a conflict if the config changed since.
+// a conflict if the config changed since. A create that fails because the
+// config exists is the same refusal: the cache had not seen the config yet,
+// and its create event queues the binding, whose next reconcile checks it.
 func (r *VRouterBindingReconciler) createOrUpdateOne(ctx context.Context, binding *vrouterv1.VRouterBinding, d desiredConfig) error {
 	log := logf.FromContext(ctx)
 
@@ -539,6 +548,9 @@ func (r *VRouterBindingReconciler) createOrUpdateOne(ctx context.Context, bindin
 		cfg.Spec = d.Spec
 		return controllerutil.SetControllerReference(binding, cfg, r.Scheme)
 	})
+	if apierrors.IsAlreadyExists(err) {
+		return &configNotControlledError{message: alreadyCreatedMessage(d.Name)}
+	}
 	if err != nil {
 		return fmt.Errorf("sync VRouterConfig %q: %w", d.Name, err)
 	}
