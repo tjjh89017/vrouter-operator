@@ -98,14 +98,6 @@ helm install vrouter-operator ./charts/vrouter-operator \
   --namespace vrouter-system --create-namespace \
   --set controllerManager.manager.image.tag=v0.1.0
 
-# Disable webhooks (dev/testing only — no validation)
-# Webhooks are controlled by the ENABLE_WEBHOOKS env var read in cmd/main.go,
-# not a CLI flag, so set it via controllerManager.manager.env.
-helm install vrouter-operator ./charts/vrouter-operator \
-  --namespace vrouter-system --create-namespace \
-  --set controllerManager.manager.env[0].name=ENABLE_WEBHOOKS \
-  --set-string controllerManager.manager.env[0].value=false
-
 # Pull from a private registry
 helm install vrouter-operator ./charts/vrouter-operator \
   --namespace vrouter-system --create-namespace \
@@ -542,7 +534,7 @@ The validating webhook enforces rules that the CRD schema alone can't express �
 - A `VRouterTarget` cannot be deleted while any `VRouterBinding` or `VRouterConfig` in the same namespace still references it; a `VRouterParams` cannot be deleted while any `VRouterBinding` in the same namespace still references it via `paramsRefs`.
 - `VRouterTemplate.spec.config`/`commands` must parse as valid `text/template` syntax at admission time, not just at render time.
 
-Webhooks require cert-manager for TLS (see [Installation](#installation)) and can be disabled with the `ENABLE_WEBHOOKS=false` environment variable (dev/testing only — disables all of the above validation). For Helm installs, set it via `--set controllerManager.manager.env[0].name=ENABLE_WEBHOOKS --set-string controllerManager.manager.env[0].value=false` (see [Common values overrides](#common-values-overrides)); for local development, run `ENABLE_WEBHOOKS=false go run ./cmd/main.go`.
+Webhooks require cert-manager for TLS (see [Installation](#installation)). The `ENABLE_WEBHOOKS=false` environment variable is only for a local run of the manager outside a cluster (`ENABLE_WEBHOOKS=false go run ./cmd/main.go`, see [Development](#development)); it turns off all of the above validation. Do not set it in a cluster install: the Helm chart and the manifests always install the webhook configurations with `failurePolicy: Fail`, so with the webhook server off the API server rejects every create and update of the six custom resources, the writes of the operator itself included.
 
 ---
 

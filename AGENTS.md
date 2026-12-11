@@ -49,8 +49,15 @@ make build-installer IMG=<image>
 #     trunc 63/trimSuffix to respect the 63-char Service name limit
 #   - webhook-service.yaml (and every template referencing it): name via the
 #     vrouter-operator.webhookServiceName helper in _helpers.tpl (trunc-63 guard)
-#   - values.yaml + deployment.yaml: manager `env` list so operators can set
-#     e.g. ENABLE_WEBHOOKS=false (helmify does not generate it)
+#   - values.yaml + deployment.yaml: manager `env` list for extra environment
+#     variables of the manager container (helmify does not generate it). Do
+#     not give ENABLE_WEBHOOKS=false as an example: the chart always installs
+#     the webhook configurations with failurePolicy Fail, so every write of
+#     the six CRDs would then fail
+#   - deployment.yaml: each `env` entry is rendered field by field (name,
+#     value, valueFrom), and `value` goes through toString and quote, so an
+#     unquoted boolean or number in a values file renders as a string
+#     (toYaml would render `value: false`, which the API server rejects)
 #   - values.yaml + deployment.yaml: manager `imagePullPolicy` field wired to
 #     the container spec (helmify does not generate it)
 #   - values.yaml + deployment.yaml: top-level `imagePullSecrets: []` rendered
