@@ -69,7 +69,7 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 	)
 
 	remoteKubectl := func(args ...string) *exec.Cmd {
-		return KubectlCmd(remoteKubeconfig, args...)
+		return utils.KubectlCmd(remoteKubeconfig, args...)
 	}
 
 	BeforeAll(func() {
@@ -78,7 +78,7 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 		if remoteKubeconfig == "" || remoteServer == "" {
 			// The k3d job exists only to run this suite, so a missing remote
 			// cluster there is a failure, not a skip that leaves CI green.
-			if E2ECluster == "k3d" {
+			if utils.E2ECluster == "k3d" {
 				Fail("E2E_CLUSTER=k3d requires E2E_REMOTE_KUBECONFIG and E2E_REMOTE_API_SERVER")
 			}
 			Skip("external KubeVirt e2e requires E2E_REMOTE_KUBECONFIG and E2E_REMOTE_API_SERVER")
@@ -95,10 +95,10 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 		remoteCAData, err = remoteClusterCA(remoteKubeconfig)
 		Expect(err).NotTo(HaveOccurred())
 
-		DeployOperator()
+		utils.DeployOperator()
 
 		By("creating the limited remote identity")
-		Expect(ApplyManifestTo(remoteKubeconfig, remoteIdentityManifest())).
+		Expect(utils.ApplyManifestTo(remoteKubeconfig, remoteIdentityManifest())).
 			To(Succeed(), "Failed to create the remote namespace, ServiceAccount and RBAC")
 
 		By("requesting a token for the remote ServiceAccount")
@@ -109,7 +109,7 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 		})
 		Expect(err).NotTo(HaveOccurred())
 
-		launcherPod = BootRouterVMOn(remoteKubeconfig, extRemoteNS, extVMName, routerContainerDisk)
+		launcherPod = utils.BootRouterVMOn(remoteKubeconfig, extRemoteNS, extVMName, routerContainerDisk)
 	})
 
 	JustAfterEach(func() {
@@ -134,21 +134,21 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 
 	expectGuestHostnameOnRemote := func(hostname string) {
 		Eventually(func(g Gomega) {
-			out, err := QGAGuestExecOn(remoteKubeconfig, extRemoteNS, launcherPod, qgaDomain, "/bin/hostname")
+			out, err := utils.QGAGuestExecOn(remoteKubeconfig, extRemoteNS, launcherPod, qgaDomain, "/bin/hostname")
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(strings.TrimSpace(out)).To(Equal(hostname),
 				"guest hostname does not reflect the applied config yet")
-		}, ApplyTimeout, ApplyPoll).Should(Succeed())
+		}, utils.ApplyTimeout, utils.ApplyPoll).Should(Succeed())
 	}
 
 	expectApplied := func(configName string) {
 		Eventually(func(g Gomega) {
-			generation := GetJSONPath(g, configName, "{.metadata.generation}")
-			observedGeneration := GetJSONPath(g, configName, "{.status.observedGeneration}")
-			applied := GetJSONPath(g, configName, `{.status.conditions[?(@.type=="Applied")].status}`)
+			generation := utils.GetJSONPath(g, configName, "{.metadata.generation}")
+			observedGeneration := utils.GetJSONPath(g, configName, "{.status.observedGeneration}")
+			applied := utils.GetJSONPath(g, configName, `{.status.conditions[?(@.type=="Applied")].status}`)
 			g.Expect(observedGeneration).To(Equal(generation), "observedGeneration has not caught up")
 			g.Expect(applied).To(Equal("True"), "Applied condition is not True yet")
-		}, ApplyTimeout, ApplyPoll).Should(Succeed())
+		}, utils.ApplyTimeout, utils.ApplyPoll).Should(Succeed())
 	}
 
 	It("runs the manager without KubeVirt CRDs on the operator cluster", func() {
@@ -159,7 +159,7 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 		Expect(strings.TrimSpace(out)).To(BeEmpty(), "the operator cluster must not have KubeVirt CRDs")
 
 		By("checking that the controller-manager pod is Ready with zero restarts")
-		out, err = utils.Run(exec.Command("kubectl", "-n", OperatorNamespace, "get", "pods",
+		out, err = utils.Run(exec.Command("kubectl", "-n", utils.OperatorNamespace, "get", "pods",
 			"-l", "control-plane=controller-manager",
 			"-o", `jsonpath={range .items[*]}{.status.conditions[?(@.type=="Ready")].status}`+
 				`{" "}{.status.containerStatuses[*].restartCount}{"\n"}{end}`))
@@ -169,7 +169,7 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 
 		By("checking the manager log for the local VMI watch notice")
 		Eventually(func(g Gomega) {
-			logs, err := utils.Run(exec.Command("kubectl", "-n", OperatorNamespace, "logs",
+			logs, err := utils.Run(exec.Command("kubectl", "-n", utils.OperatorNamespace, "logs",
 				"deployment/vrouter-operator-controller-manager", "-c", "manager"))
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(logs).To(ContainSubstring("the local VMI watch is off"))
@@ -189,11 +189,11 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 			deleteLocal("secret", secretName)
 		})
 
-		Expect(ApplyManifest(kubeconfigSecretManifest(secretName, validKubeconfig))).
+		Expect(utils.ApplyManifest(kubeconfigSecretManifest(secretName, validKubeconfig))).
 			To(Succeed(), "Failed to create the kubeconfig Secret")
-		Expect(ApplyManifest(externalTargetManifest(targetName, extLocalNS, secretName, extKubeconfigKey))).
+		Expect(utils.ApplyManifest(externalTargetManifest(targetName, extLocalNS, secretName, extKubeconfigKey))).
 			To(Succeed(), "Failed to create the VRouterTarget")
-		Expect(ApplyManifest(VRouterConfigManifest(configName, extLocalNS, targetName, hostname))).
+		Expect(utils.ApplyManifest(utils.VRouterConfigManifest(configName, extLocalNS, targetName, hostname))).
 			To(Succeed(), "Failed to create the VRouterConfig")
 
 		By("waiting for the VRouterTarget to report vmRunning=true")
@@ -225,16 +225,16 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 		})
 
 		By("checking that the webhook rejects an in-cluster target for the namespace of the remote VM")
-		err := ApplyManifest(externalTargetManifest(targetName, extLocalNS, "", ""))
+		err := utils.ApplyManifest(externalTargetManifest(targetName, extLocalNS, "", ""))
 		Expect(err).To(HaveOccurred(), "the webhook accepted an in-cluster target in another namespace")
 		Expect(err.Error()).To(ContainSubstring("provider.kubevirt.namespace"))
 
 		By("creating the target in a local namespace named like the namespace of the remote VM")
 		_, err = utils.Run(exec.Command("kubectl", "create", "namespace", extRemoteNS))
 		Expect(err).NotTo(HaveOccurred(), "Failed to create the local namespace")
-		Expect(ApplyManifest(externalTargetManifest(targetName, extRemoteNS, "", ""))).
+		Expect(utils.ApplyManifest(externalTargetManifest(targetName, extRemoteNS, "", ""))).
 			To(Succeed(), "Failed to create the VRouterTarget")
-		Expect(ApplyManifest(VRouterConfigManifest(configName, extRemoteNS, targetName, "vre2elocal"))).
+		Expect(utils.ApplyManifest(utils.VRouterConfigManifest(configName, extRemoteNS, targetName, "vre2elocal"))).
 			To(Succeed(), "Failed to create the VRouterConfig")
 
 		By("checking that neither the target nor the config sees the remote VM")
@@ -269,16 +269,16 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 		})
 		Expect(err).NotTo(HaveOccurred())
 
-		Expect(ApplyManifest(kubeconfigSecretManifest(secretName, rejected))).
+		Expect(utils.ApplyManifest(kubeconfigSecretManifest(secretName, rejected))).
 			To(Succeed(), "Failed to create the kubeconfig Secret")
-		Expect(ApplyManifest(externalTargetManifest(targetName, extLocalNS, secretName, extKubeconfigKey))).
+		Expect(utils.ApplyManifest(externalTargetManifest(targetName, extLocalNS, secretName, extKubeconfigKey))).
 			To(Succeed(), "Failed to create the VRouterTarget")
-		Expect(ApplyManifest(VRouterConfigManifest(configName, extLocalNS, targetName, hostname))).
+		Expect(utils.ApplyManifest(utils.VRouterConfigManifest(configName, extLocalNS, targetName, hostname))).
 			To(Succeed(), "Failed to create the VRouterConfig")
 
 		By("waiting for the manager to log the tokenFile rejection")
 		Eventually(func(g Gomega) {
-			logs, err := utils.Run(exec.Command("kubectl", "-n", OperatorNamespace, "logs",
+			logs, err := utils.Run(exec.Command("kubectl", "-n", utils.OperatorNamespace, "logs",
 				"deployment/vrouter-operator-controller-manager", "-c", "manager"))
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(logs).To(ContainSubstring("tokenFile is not allowed: only inline credentials are accepted"))
@@ -287,12 +287,12 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 		By("checking that the rejected kubeconfig never applies the config")
 		Consistently(func(g Gomega) {
 			g.Expect(getTargetField(g, targetName, "{.status.vmRunning}")).NotTo(Equal("true"))
-			g.Expect(GetJSONPathTolerant(g, configName, `{.status.conditions[?(@.type=="Applied")].status}`)).
+			g.Expect(utils.GetJSONPathTolerant(g, configName, `{.status.conditions[?(@.type=="Applied")].status}`)).
 				NotTo(Equal("True"))
 		}, 30*time.Second, 5*time.Second).Should(Succeed())
 
 		By("replacing the Secret data with the valid kubeconfig")
-		Expect(ApplyManifest(kubeconfigSecretManifest(secretName, validKubeconfig))).
+		Expect(utils.ApplyManifest(kubeconfigSecretManifest(secretName, validKubeconfig))).
 			To(Succeed(), "Failed to update the kubeconfig Secret")
 
 		By("waiting for the VRouterConfig to be Applied")
@@ -326,7 +326,7 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 		})
 
 		By("starting a server in the operator cluster that accepts connections and never answers")
-		Expect(ApplyManifest(silentServerManifest(silentName))).To(Succeed(), "Failed to create the silent server")
+		Expect(utils.ApplyManifest(silentServerManifest(silentName))).To(Succeed(), "Failed to create the silent server")
 		_, err := utils.Run(exec.Command("kubectl", "-n", extLocalNS, "wait", "--for=condition=Ready",
 			"pod/"+silentName, "--timeout=3m"))
 		Expect(err).NotTo(HaveOccurred(), "the silent server pod is not Ready")
@@ -335,40 +335,44 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 			fmt.Sprintf("https://%s.%s.svc:6443", silentName, extLocalNS), remoteCAData,
 			&clientcmdapi.AuthInfo{Token: "never-sent"})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(ApplyManifest(kubeconfigSecretManifest(deadSecret, silentKubeconfig))).To(Succeed())
-		Expect(ApplyManifest(kubeconfigSecretManifest(liveSecret, validKubeconfig))).To(Succeed())
-		Expect(ApplyManifest(externalTargetManifest(deadTarget, extLocalNS, deadSecret, extKubeconfigKey))).To(Succeed())
-		Expect(ApplyManifest(externalTargetManifest(liveTarget, extLocalNS, liveSecret, extKubeconfigKey))).To(Succeed())
+		Expect(utils.ApplyManifest(kubeconfigSecretManifest(deadSecret, silentKubeconfig))).To(Succeed())
+		Expect(utils.ApplyManifest(kubeconfigSecretManifest(liveSecret, validKubeconfig))).To(Succeed())
+		Expect(utils.ApplyManifest(externalTargetManifest(deadTarget, extLocalNS, deadSecret, extKubeconfigKey))).
+			To(Succeed())
+		Expect(utils.ApplyManifest(externalTargetManifest(liveTarget, extLocalNS, liveSecret, extKubeconfigKey))).
+			To(Succeed())
 
 		By("creating the config behind the silent server first, then the config behind the working server")
-		Expect(ApplyManifest(VRouterConfigManifest(deadConfig, extLocalNS, deadTarget, "vre2esilent"))).To(Succeed())
-		Expect(ApplyManifest(VRouterConfigManifest(liveConfig, extLocalNS, liveTarget, "vre2elive"))).To(Succeed())
+		Expect(utils.ApplyManifest(utils.VRouterConfigManifest(deadConfig, extLocalNS, deadTarget, "vre2esilent"))).
+			To(Succeed())
+		Expect(utils.ApplyManifest(utils.VRouterConfigManifest(liveConfig, extLocalNS, liveTarget, "vre2elive"))).
+			To(Succeed())
 		created := time.Now()
 
 		By("waiting for the config behind the silent server to report EndpointUnreachable")
 		Eventually(func(g Gomega) {
-			g.Expect(GetJSONPathTolerant(g, deadConfig, `{.status.conditions[?(@.type=="Applied")].reason}`)).
+			g.Expect(utils.GetJSONPathTolerant(g, deadConfig, `{.status.conditions[?(@.type=="Applied")].reason}`)).
 				To(Equal("EndpointUnreachable"))
-			g.Expect(GetJSONPathTolerant(g, deadConfig, `{.status.phase}`)).To(Equal("Pending"))
+			g.Expect(utils.GetJSONPathTolerant(g, deadConfig, `{.status.phase}`)).To(Equal("Pending"))
 		}, reportWithin, statusPoll).Should(Succeed())
 		_, _ = fmt.Fprintf(GinkgoWriter, "silent server reported as EndpointUnreachable %s after the configs were created\n",
 			time.Since(created).Round(time.Second))
-		_, _ = fmt.Fprintf(GinkgoWriter, "report: %s\n", GetJSONPathTolerant(Default, deadConfig, `{.status.message}`))
+		_, _ = fmt.Fprintf(GinkgoWriter, "report: %s\n", utils.GetJSONPathTolerant(Default, deadConfig, `{.status.message}`))
 		printOperatorLines(silentName)
 
 		By("waiting for the config behind the working server to be Applied")
 		Eventually(func(g Gomega) {
-			g.Expect(GetJSONPath(g, liveConfig, `{.status.conditions[?(@.type=="Applied")].status}`)).To(Equal("True"))
+			g.Expect(utils.GetJSONPath(g, liveConfig, `{.status.conditions[?(@.type=="Applied")].status}`)).To(Equal("True"))
 		}, 2*time.Minute, statusPoll).Should(Succeed())
 		_, _ = fmt.Fprintf(GinkgoWriter, "config behind the working server Applied %s after the configs were created\n",
 			time.Since(created).Round(time.Second))
-		Expect(GetJSONPathTolerant(Default, deadConfig, `{.status.phase}`)).NotTo(Equal("Failed"))
+		Expect(utils.GetJSONPathTolerant(Default, deadConfig, `{.status.phase}`)).NotTo(Equal("Failed"))
 
 		By("pointing the Secret of the silent target at the working server")
-		Expect(ApplyManifest(kubeconfigSecretManifest(deadSecret, validKubeconfig))).To(Succeed())
+		Expect(utils.ApplyManifest(kubeconfigSecretManifest(deadSecret, validKubeconfig))).To(Succeed())
 		switched := time.Now()
 		Eventually(func(g Gomega) {
-			g.Expect(GetJSONPath(g, deadConfig, `{.status.conditions[?(@.type=="Applied")].status}`)).To(Equal("True"))
+			g.Expect(utils.GetJSONPath(g, deadConfig, `{.status.conditions[?(@.type=="Applied")].status}`)).To(Equal("True"))
 		}, 3*time.Minute, statusPoll).Should(Succeed())
 		_, _ = fmt.Fprintf(GinkgoWriter, "config of the former silent target Applied %s after the Secret change\n",
 			time.Since(switched).Round(time.Second))
@@ -379,7 +383,7 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 		const targetName = "ext-empty-key"
 		DeferCleanup(func() { deleteLocal("vroutertarget", targetName) })
 
-		err := ApplyManifest(externalTargetManifest(targetName, extLocalNS, "ext-kubeconfig", ""))
+		err := utils.ApplyManifest(externalTargetManifest(targetName, extLocalNS, "ext-kubeconfig", ""))
 		Expect(err).To(HaveOccurred(), "the webhook accepted an empty secretRef.key")
 		Expect(err.Error()).To(ContainSubstring("provider.kubevirt.kubeconfig.secretRef.key must be set"))
 	})
@@ -402,11 +406,11 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 			deleteLocal("secret", secretName)
 		})
 
-		Expect(ApplyManifest(kubeconfigSecretManifest(secretName, validKubeconfig))).
+		Expect(utils.ApplyManifest(kubeconfigSecretManifest(secretName, validKubeconfig))).
 			To(Succeed(), "Failed to create the kubeconfig Secret")
-		Expect(ApplyManifest(externalTargetManifest(targetName, extLocalNS, secretName, extKubeconfigKey))).
+		Expect(utils.ApplyManifest(externalTargetManifest(targetName, extLocalNS, secretName, extKubeconfigKey))).
 			To(Succeed(), "Failed to create the VRouterTarget")
-		Expect(ApplyManifest(unsavedConfigManifest(configName, targetName, hostname))).
+		Expect(utils.ApplyManifest(unsavedConfigManifest(configName, targetName, hostname))).
 			To(Succeed(), "Failed to create the VRouterConfig")
 
 		By("waiting for the VRouterConfig to be Applied")
@@ -427,7 +431,7 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 		Expect(err).NotTo(HaveOccurred())
 
 		By("rebooting the guest from inside through the guest agent")
-		_, err = VirshQGAOn(remoteKubeconfig, extRemoteNS, launcherPod, qgaDomain,
+		_, err = utils.VirshQGAOn(remoteKubeconfig, extRemoteNS, launcherPod, qgaDomain,
 			`{"execute":"guest-exec","arguments":{"path":"/usr/bin/systemctl","arg":["reboot"]}}`)
 		Expect(err).NotTo(HaveOccurred(), "Failed to start the guest reboot")
 
@@ -436,15 +440,15 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 			g.Expect(getTargetField(g, targetName, "{.status.bootID}")).NotTo(Equal(bootBefore),
 				"the target has not seen the new boot yet")
 			g.Expect(getTargetField(g, targetName, "{.status.lastRebootTime}")).NotTo(BeEmpty())
-		}, ApplyTimeout, 5*time.Second).Should(Succeed())
+		}, utils.ApplyTimeout, 5*time.Second).Should(Succeed())
 
 		By("waiting for the VRouterConfig to be applied again")
 		Eventually(func(g Gomega) {
-			g.Expect(GetJSONPath(g, configName, `{.status.conditions[?(@.type=="Applied")].status}`)).
+			g.Expect(utils.GetJSONPath(g, configName, `{.status.conditions[?(@.type=="Applied")].status}`)).
 				To(Equal("True"))
 			g.Expect(appliedTransitionTime(g, configName).After(appliedBefore)).To(BeTrue(),
 				"the Applied condition did not change after the reboot")
-		}, ApplyTimeout, 5*time.Second).Should(Succeed())
+		}, utils.ApplyTimeout, 5*time.Second).Should(Succeed())
 
 		vmiUIDAfter, err := utils.Run(remoteKubectl("-n", extRemoteNS, "get", "vmi", extVMName,
 			"-o", "jsonpath={.metadata.uid}"))
@@ -463,7 +467,7 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 // the GinkgoWriter, at most 40, so the timing of an endpoint outage can be
 // read from a passing run.
 func printOperatorLines(match string) {
-	out, err := utils.Run(exec.Command("kubectl", "-n", OperatorNamespace, "logs",
+	out, err := utils.Run(exec.Command("kubectl", "-n", utils.OperatorNamespace, "logs",
 		"deployment/vrouter-operator-controller-manager", "--since=10m"))
 	if err != nil {
 		_, _ = fmt.Fprintf(GinkgoWriter, "operator logs: %v\n", err)
@@ -546,7 +550,7 @@ spec:
 // appliedTransitionTime returns the lastTransitionTime of the Applied
 // condition of the named VRouterConfig.
 func appliedTransitionTime(g Gomega, configName string) time.Time {
-	ts := GetJSONPath(g, configName, `{.status.conditions[?(@.type=="Applied")].lastTransitionTime}`)
+	ts := utils.GetJSONPath(g, configName, `{.status.conditions[?(@.type=="Applied")].lastTransitionTime}`)
 	parsed, err := time.Parse(time.RFC3339, ts)
 	g.Expect(err).NotTo(HaveOccurred(), "Applied condition has no lastTransitionTime")
 	return parsed
@@ -685,16 +689,16 @@ func dumpExternalDiagnosticsOnFailure(remoteKubeconfig string) {
 	}
 	By("collecting external KubeVirt diagnostics for the failed spec")
 	_, _ = fmt.Fprintf(GinkgoWriter, "===== operator cluster =====\n")
-	DumpKubectl("get", "vroutertargets,vrouterconfigs", "-A", "-o", "yaml")
-	DumpKubectl("get", "secrets", "-n", "default")
-	DumpKubectl("get", "pods", "-A", "-o", "wide")
-	DumpKubectl("-n", OperatorNamespace, "logs", "deployment/vrouter-operator-controller-manager",
+	utils.DumpKubectl("get", "vroutertargets,vrouterconfigs", "-A", "-o", "yaml")
+	utils.DumpKubectl("get", "secrets", "-n", "default")
+	utils.DumpKubectl("get", "pods", "-A", "-o", "wide")
+	utils.DumpKubectl("-n", utils.OperatorNamespace, "logs", "deployment/vrouter-operator-controller-manager",
 		"--all-containers", "--tail=300")
-	DumpKubectl("get", "events", "-A", "--sort-by=.lastTimestamp")
+	utils.DumpKubectl("get", "events", "-A", "--sort-by=.lastTimestamp")
 
 	_, _ = fmt.Fprintf(GinkgoWriter, "===== remote cluster =====\n")
 	r := func(args ...string) {
-		DumpKubectl(append([]string{"--kubeconfig", remoteKubeconfig}, args...)...)
+		utils.DumpKubectl(append([]string{"--kubeconfig", remoteKubeconfig}, args...)...)
 	}
 	r("get", "vm,vmi", "-A", "-o", "wide")
 	r("-n", extRemoteNS, "describe", "vmi")

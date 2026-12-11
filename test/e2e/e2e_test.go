@@ -30,9 +30,6 @@ import (
 	"github.com/tjjh89017/vrouter-operator/test/utils"
 )
 
-// OperatorNamespace where the project is deployed in
-const OperatorNamespace = "vrouter-operator-system"
-
 // serviceAccountName created for the project
 const serviceAccountName = "vrouter-operator-controller-manager"
 
@@ -54,12 +51,12 @@ var _ = Describe("Manager", Ordered, Label("manager-e2e"), func() {
 		// randomizes top-level suite order.
 		By("creating manager namespace")
 		cmd := exec.Command("sh", "-c",
-			"kubectl create ns "+OperatorNamespace+" --dry-run=client -o yaml | kubectl apply -f -")
+			"kubectl create ns "+utils.OperatorNamespace+" --dry-run=client -o yaml | kubectl apply -f -")
 		_, err := utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred(), "Failed to create namespace")
 
 		By("labeling the namespace to enforce the restricted security policy")
-		cmd = exec.Command("kubectl", "label", "--overwrite", "ns", OperatorNamespace,
+		cmd = exec.Command("kubectl", "label", "--overwrite", "ns", utils.OperatorNamespace,
 			"pod-security.kubernetes.io/enforce=restricted")
 		_, err = utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred(), "Failed to label namespace with restricted policy")
@@ -70,7 +67,7 @@ var _ = Describe("Manager", Ordered, Label("manager-e2e"), func() {
 		Expect(err).NotTo(HaveOccurred(), "Failed to install CRDs")
 
 		By("deploying the controller-manager")
-		cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", ProjectImage))
+		cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", utils.ProjectImage))
 		_, err = utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred(), "Failed to deploy the controller-manager")
 	})
@@ -79,7 +76,7 @@ var _ = Describe("Manager", Ordered, Label("manager-e2e"), func() {
 	// and deleting the namespace.
 	AfterAll(func() {
 		By("cleaning up the curl pod for metrics")
-		cmd := exec.Command("kubectl", "delete", "pod", "curl-metrics", "-n", OperatorNamespace)
+		cmd := exec.Command("kubectl", "delete", "pod", "curl-metrics", "-n", utils.OperatorNamespace)
 		_, _ = utils.Run(cmd)
 
 		By("undeploying the controller-manager")
@@ -91,7 +88,7 @@ var _ = Describe("Manager", Ordered, Label("manager-e2e"), func() {
 		_, _ = utils.Run(cmd)
 
 		By("removing manager namespace")
-		cmd = exec.Command("kubectl", "delete", "ns", OperatorNamespace)
+		cmd = exec.Command("kubectl", "delete", "ns", utils.OperatorNamespace)
 		_, _ = utils.Run(cmd)
 	})
 
@@ -101,7 +98,7 @@ var _ = Describe("Manager", Ordered, Label("manager-e2e"), func() {
 		specReport := CurrentSpecReport()
 		if specReport.Failed() {
 			By("Fetching controller manager pod logs")
-			cmd := exec.Command("kubectl", "logs", controllerPodName, "-n", OperatorNamespace)
+			cmd := exec.Command("kubectl", "logs", controllerPodName, "-n", utils.OperatorNamespace)
 			controllerLogs, err := utils.Run(cmd)
 			if err == nil {
 				_, _ = fmt.Fprintf(GinkgoWriter, "Controller logs:\n %s", controllerLogs)
@@ -110,7 +107,7 @@ var _ = Describe("Manager", Ordered, Label("manager-e2e"), func() {
 			}
 
 			By("Fetching Kubernetes events")
-			cmd = exec.Command("kubectl", "get", "events", "-n", OperatorNamespace, "--sort-by=.lastTimestamp")
+			cmd = exec.Command("kubectl", "get", "events", "-n", utils.OperatorNamespace, "--sort-by=.lastTimestamp")
 			eventsOutput, err := utils.Run(cmd)
 			if err == nil {
 				_, _ = fmt.Fprintf(GinkgoWriter, "Kubernetes events:\n%s", eventsOutput)
@@ -119,7 +116,7 @@ var _ = Describe("Manager", Ordered, Label("manager-e2e"), func() {
 			}
 
 			By("Fetching curl-metrics logs")
-			cmd = exec.Command("kubectl", "logs", "curl-metrics", "-n", OperatorNamespace)
+			cmd = exec.Command("kubectl", "logs", "curl-metrics", "-n", utils.OperatorNamespace)
 			metricsOutput, err := utils.Run(cmd)
 			if err == nil {
 				_, _ = fmt.Fprintf(GinkgoWriter, "Metrics logs:\n %s", metricsOutput)
@@ -128,7 +125,7 @@ var _ = Describe("Manager", Ordered, Label("manager-e2e"), func() {
 			}
 
 			By("Fetching controller manager pod description")
-			cmd = exec.Command("kubectl", "describe", "pod", controllerPodName, "-n", OperatorNamespace)
+			cmd = exec.Command("kubectl", "describe", "pod", controllerPodName, "-n", utils.OperatorNamespace)
 			podDescription, err := utils.Run(cmd)
 			if err == nil {
 				fmt.Println("Pod description:\n", podDescription)
@@ -152,7 +149,7 @@ var _ = Describe("Manager", Ordered, Label("manager-e2e"), func() {
 						"{{ if not .metadata.deletionTimestamp }}"+
 						"{{ .metadata.name }}"+
 						"{{ \"\\n\" }}{{ end }}{{ end }}",
-					"-n", OperatorNamespace,
+					"-n", utils.OperatorNamespace,
 				)
 
 				podOutput, err := utils.Run(cmd)
@@ -165,7 +162,7 @@ var _ = Describe("Manager", Ordered, Label("manager-e2e"), func() {
 				// Validate the pod's status
 				cmd = exec.Command("kubectl", "get",
 					"pods", controllerPodName, "-o", "jsonpath={.status.phase}",
-					"-n", OperatorNamespace,
+					"-n", utils.OperatorNamespace,
 				)
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
@@ -178,13 +175,13 @@ var _ = Describe("Manager", Ordered, Label("manager-e2e"), func() {
 			By("creating a ClusterRoleBinding for the service account to allow access to metrics")
 			cmd := exec.Command("kubectl", "create", "clusterrolebinding", metricsRoleBindingName,
 				"--clusterrole=vrouter-operator-metrics-reader",
-				fmt.Sprintf("--serviceaccount=%s:%s", OperatorNamespace, serviceAccountName),
+				fmt.Sprintf("--serviceaccount=%s:%s", utils.OperatorNamespace, serviceAccountName),
 			)
 			_, err := utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred(), "Failed to create ClusterRoleBinding")
 
 			By("validating that the metrics service is available")
-			cmd = exec.Command("kubectl", "get", "service", metricsServiceName, "-n", OperatorNamespace)
+			cmd = exec.Command("kubectl", "get", "service", metricsServiceName, "-n", utils.OperatorNamespace)
 			_, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred(), "Metrics service should exist")
 
@@ -195,7 +192,7 @@ var _ = Describe("Manager", Ordered, Label("manager-e2e"), func() {
 
 			By("waiting for the metrics endpoint to be ready")
 			verifyMetricsEndpointReady := func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "endpoints", metricsServiceName, "-n", OperatorNamespace)
+				cmd := exec.Command("kubectl", "get", "endpoints", metricsServiceName, "-n", utils.OperatorNamespace)
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(output).To(ContainSubstring("8443"), "Metrics endpoint is not ready")
@@ -204,7 +201,7 @@ var _ = Describe("Manager", Ordered, Label("manager-e2e"), func() {
 
 			By("verifying that the controller manager is serving the metrics server")
 			verifyMetricsServerStarted := func(g Gomega) {
-				cmd := exec.Command("kubectl", "logs", controllerPodName, "-n", OperatorNamespace)
+				cmd := exec.Command("kubectl", "logs", controllerPodName, "-n", utils.OperatorNamespace)
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(output).To(ContainSubstring("controller-runtime.metrics\tServing metrics server"),
@@ -214,7 +211,7 @@ var _ = Describe("Manager", Ordered, Label("manager-e2e"), func() {
 
 			By("creating the curl-metrics pod to access the metrics endpoint")
 			cmd = exec.Command("kubectl", "run", "curl-metrics", "--restart=Never",
-				"--namespace", OperatorNamespace,
+				"--namespace", utils.OperatorNamespace,
 				"--image=curlimages/curl:latest",
 				"--overrides",
 				fmt.Sprintf(`{
@@ -238,7 +235,7 @@ var _ = Describe("Manager", Ordered, Label("manager-e2e"), func() {
 						}],
 						"serviceAccount": "%s"
 					}
-				}`, token, metricsServiceName, OperatorNamespace, serviceAccountName))
+				}`, token, metricsServiceName, utils.OperatorNamespace, serviceAccountName))
 			_, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred(), "Failed to create curl-metrics pod")
 
@@ -246,7 +243,7 @@ var _ = Describe("Manager", Ordered, Label("manager-e2e"), func() {
 			verifyCurlUp := func(g Gomega) {
 				cmd := exec.Command("kubectl", "get", "pods", "curl-metrics",
 					"-o", "jsonpath={.status.phase}",
-					"-n", OperatorNamespace)
+					"-n", utils.OperatorNamespace)
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(output).To(Equal("Succeeded"), "curl pod in wrong status")
@@ -263,7 +260,7 @@ var _ = Describe("Manager", Ordered, Label("manager-e2e"), func() {
 		It("should provisioned cert-manager", func() {
 			By("validating that cert-manager has the certificate Secret")
 			verifyCertManager := func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "secrets", "webhook-server-cert", "-n", OperatorNamespace)
+				cmd := exec.Command("kubectl", "get", "secrets", "webhook-server-cert", "-n", utils.OperatorNamespace)
 				_, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
 			}
@@ -333,7 +330,7 @@ func serviceAccountToken() (string, error) {
 		// Execute kubectl command to create the token
 		cmd := exec.Command("kubectl", "create", "--raw", fmt.Sprintf(
 			"/api/v1/namespaces/%s/serviceaccounts/%s/token",
-			OperatorNamespace,
+			utils.OperatorNamespace,
 			serviceAccountName,
 		), "-f", tokenRequestFile)
 
@@ -355,7 +352,7 @@ func serviceAccountToken() (string, error) {
 // getMetricsOutput retrieves and returns the logs from the curl pod used to access the metrics endpoint.
 func getMetricsOutput() string {
 	By("getting the curl-metrics logs")
-	cmd := exec.Command("kubectl", "logs", "curl-metrics", "-n", OperatorNamespace)
+	cmd := exec.Command("kubectl", "logs", "curl-metrics", "-n", utils.OperatorNamespace)
 	metricsOutput, err := utils.Run(cmd)
 	Expect(err).NotTo(HaveOccurred(), "Failed to retrieve logs from curl pod")
 	Expect(metricsOutput).To(ContainSubstring("< HTTP/1.1 200 OK"))

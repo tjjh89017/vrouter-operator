@@ -33,7 +33,7 @@ import (
 // before AfterAll and before DeferCleanup, so the VMs still exist. A failed
 // BeforeAll also counts as a failure of the first spec.
 func dumpKubeVirtDiagnosticsOnFailure() {
-	if E2ECluster != "k3s" || !CurrentSpecReport().Failed() {
+	if utils.E2ECluster != "k3s" || !CurrentSpecReport().Failed() {
 		return
 	}
 
@@ -42,8 +42,8 @@ func dumpKubeVirtDiagnosticsOnFailure() {
 	_, _ = fmt.Fprintf(GinkgoWriter, "guest containerDisk: %q, guest version: %q\n",
 		os.Getenv("E2E_ROUTER_CONTAINERDISK"), os.Getenv("E2E_ROUTER_VERSION"))
 
-	DumpKubectl("get", "vm,vmi", "-A", "-o", "wide")
-	DumpKubectl("describe", "vmi", "-A")
+	utils.DumpKubectl("get", "vm,vmi", "-A", "-o", "wide")
+	utils.DumpKubectl("describe", "vmi", "-A")
 
 	out, err := utils.Run(exec.Command("kubectl", "get", "pod", "-A",
 		"-l", "kubevirt.io=virt-launcher",
@@ -56,25 +56,13 @@ func dumpKubeVirtDiagnosticsOnFailure() {
 		if len(fields) != 2 {
 			continue
 		}
-		DumpKubectl("-n", fields[0], "describe", "pod", fields[1])
-		DumpKubectl("-n", fields[0], "logs", fields[1], "--all-containers", "--tail=200")
+		utils.DumpKubectl("-n", fields[0], "describe", "pod", fields[1])
+		utils.DumpKubectl("-n", fields[0], "logs", fields[1], "--all-containers", "--tail=200")
 	}
 
-	DumpKubectl("-n", "kubevirt", "logs", "-l", "kubevirt.io=virt-handler",
+	utils.DumpKubectl("-n", "kubevirt", "logs", "-l", "kubevirt.io=virt-handler",
 		"--all-containers", "--tail=100")
-	DumpKubectl("-n", OperatorNamespace, "logs", "deployment/vrouter-operator-controller-manager",
+	utils.DumpKubectl("-n", utils.OperatorNamespace, "logs", "deployment/vrouter-operator-controller-manager",
 		"--all-containers", "--tail=300")
-	DumpKubectl("get", "events", "-A", "--sort-by=.lastTimestamp")
-}
-
-// DumpKubectl runs kubectl with args and writes its output, or its error, to the
-// GinkgoWriter.
-func DumpKubectl(args ...string) {
-	out, err := utils.Run(exec.Command("kubectl", args...))
-	_, _ = fmt.Fprintf(GinkgoWriter, "----- kubectl %s -----\n", strings.Join(args, " "))
-	if err != nil {
-		_, _ = fmt.Fprintf(GinkgoWriter, "command failed: %v\n", err)
-		return
-	}
-	_, _ = fmt.Fprintf(GinkgoWriter, "%s\n", out)
+	utils.DumpKubectl("get", "events", "-A", "--sort-by=.lastTimestamp")
 }
