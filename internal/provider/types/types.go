@@ -40,6 +40,14 @@ import (
 // matches.
 var ErrExecResultLost = errors.New("exec result lost (handle unknown to provider)")
 
+// ErrInvalidTarget is the error that provider.New wraps when the
+// VRouterTarget names something that the operator must not reach, such as a
+// VM in another namespace of the operator's own cluster. The error text says
+// what the user can change. The target stays unusable until its spec
+// changes, so a caller shows the error in a status and does not retry the
+// same spec.
+var ErrInvalidTarget = errors.New("invalid VRouterTarget")
+
 // ErrApplyRejected is the error that GetExecStatus wraps when the remote
 // service refused the apply for a cause that a new dispatch of the same
 // configuration does not change, for example a request it rejects as

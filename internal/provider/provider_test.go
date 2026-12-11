@@ -35,6 +35,7 @@ import (
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
 	"github.com/tjjh89017/vrouter-operator/internal/provider/endpoint"
+	"github.com/tjjh89017/vrouter-operator/internal/provider/types"
 )
 
 func newTestScheme(t *testing.T) *runtime.Scheme {
@@ -94,23 +95,15 @@ func TestNew_KubeVirtNamespaceDefaultsToTargetNamespace(t *testing.T) {
 	}
 }
 
-// should respect an explicitly set provider.kubevirt.namespace instead of
-// overriding it with the VRouterTarget's own namespace.
-func TestNew_KubeVirtExplicitNamespaceIsRespected(t *testing.T) {
+// should refuse an in-cluster KubeVirt target whose provider.kubevirt.namespace
+// names another namespace than the target's own, before any call reaches a
+// VM: the operator would run the apply script as root in a VM of a namespace
+// that the author of the target may not control. The webhook rejects such a
+// target, but one admitted before that rule, or with the webhooks off, still
+// reaches here.
+func TestNew_KubeVirtInClusterOtherNamespaceIsRefused(t *testing.T) {
 	ctx := context.Background()
-	scheme := newTestScheme(t)
-
-	// A VMI named "vm1" exists in both namespaces so a namespace mix-up would
-	// still return a (wrong) result instead of an obvious NotFound: the one in
-	// "foo" (the target's own namespace) is stopped, while the one in the
-	// explicitly configured "bar" namespace is running.
-	stoppedVMI := &kubevirtv1.VirtualMachineInstance{
-		ObjectMeta: metav1.ObjectMeta{Name: "vm1", Namespace: "foo"},
-		Status:     kubevirtv1.VirtualMachineInstanceStatus{Phase: kubevirtv1.Succeeded},
-	}
-	runningInBar := runningVMI("vm1", "bar")
-	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(stoppedVMI, runningInBar).Build()
-
+	cl := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(runningVMI("vm1", "bar")).Build()
 	target := &vrouterv1.VRouterTarget{
 		ObjectMeta: metav1.ObjectMeta{Name: "target1", Namespace: "foo"},
 		Spec: vrouterv1.VRouterTargetSpec{
@@ -122,16 +115,36 @@ func TestNew_KubeVirtExplicitNamespaceIsRespected(t *testing.T) {
 	}
 
 	p, err := New(ctx, target, cl, Options{RestConfig: &rest.Config{}})
+	if err == nil {
+		t.Fatalf("New() = %T, nil; want an error for the namespace %q", p, "bar")
+	}
+	if !errors.Is(err, types.ErrInvalidTarget) || !strings.Contains(err.Error(), `"bar"`) || !strings.Contains(err.Error(), `"foo"`) ||
+		!strings.Contains(err.Error(), "move the VRouterTarget into the namespace of the VM, or remove provider.kubevirt.namespace") {
+		t.Fatalf("New() error = %v; want ErrInvalidTarget that names both namespaces and the remedy", err)
+	}
+}
+
+// should accept an in-cluster KubeVirt target whose provider.kubevirt.namespace
+// is set to the target's own namespace.
+func TestNew_KubeVirtInClusterOwnNamespaceIsAccepted(t *testing.T) {
+	ctx := context.Background()
+	cl := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(runningVMI("vm1", "foo")).Build()
+	target := &vrouterv1.VRouterTarget{
+		ObjectMeta: metav1.ObjectMeta{Name: "target1", Namespace: "foo"},
+		Spec: vrouterv1.VRouterTargetSpec{
+			Provider: vrouterv1.ProviderConfig{
+				Type:     vrouterv1.ProviderType("kubevirt"),
+				KubeVirt: &vrouterv1.KubeVirtConfig{Name: "vm1", Namespace: "foo"},
+			},
+		},
+	}
+
+	p, err := New(ctx, target, cl, Options{RestConfig: &rest.Config{}})
 	if err != nil {
 		t.Fatalf("New() returned error: %v", err)
 	}
-
-	running, err := p.IsVMRunning(ctx)
-	if err != nil {
-		t.Fatalf("IsVMRunning() returned error: %v", err)
-	}
-	if !running {
-		t.Fatalf("IsVMRunning() = false, want true (explicit namespace %q should be used, not target namespace %q)", "bar", target.Namespace)
+	if running, err := p.IsVMRunning(ctx); err != nil || !running {
+		t.Fatalf("IsVMRunning() = %v, %v; want true, nil", running, err)
 	}
 }
 
@@ -315,6 +328,9 @@ func TestKubeVirtClients_KubeconfigTargetsRemoteServer(t *testing.T) {
 	}
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret, runningVMI("router", "foo")).Build()
 	target := remoteKubeVirtTarget()
+	// A namespace of the remote cluster, which the kubeconfig's identity
+	// limits, so it may differ from the target's own.
+	target.Spec.Provider.KubeVirt.Namespace = "vms"
 	local := &rest.Config{Host: "https://local.example.com"}
 
 	clients, err := kubeVirtClients(context.Background(), target, cl, local, NewKubeVirtClientCache(scheme, nil))
