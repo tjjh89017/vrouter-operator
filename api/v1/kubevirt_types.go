@@ -26,8 +26,9 @@ type KubeVirtConfig struct {
 	// to the VRouterTarget's own namespace when omitted. Without Kubeconfig
 	// the VM runs in the operator's cluster, and a value set here must equal
 	// the VRouterTarget's own namespace: the admission webhook rejects any
-	// other namespace. With Kubeconfig it names a namespace in the remote
-	// cluster and can be any namespace there.
+	// other namespace, and the controllers do not use such a target. With
+	// Kubeconfig it names a namespace in the remote cluster and can be any
+	// namespace there.
 	// +optional
 	Namespace string `json:"namespace,omitempty"`
 	// Kubeconfig selects a remote KubeVirt cluster that runs the VM. When
@@ -43,10 +44,11 @@ type KubeVirtConfig struct {
 
 // KubeconfigRef references a kubeconfig stored in a Secret.
 type KubeconfigRef struct {
-	// SecretRef names the Secret and the data key that hold the kubeconfig.
-	// The Secret must be in the VRouterTarget's own namespace. Only the
-	// current-context is used, and it must carry inline credentials: exec,
-	// auth-provider, tokenFile, client-certificate, client-key and
-	// certificate-authority are rejected.
+	// SecretRef names the Secret and the data key that hold the kubeconfig
+	// of a remote KubeVirt cluster, an experimental feature that can change
+	// in a later release. The Secret must be in the VRouterTarget's own
+	// namespace. Only the current-context is used, and it must carry inline
+	// credentials: exec, auth-provider, tokenFile, client-certificate,
+	// client-key and certificate-authority are rejected.
 	SecretRef SecretKeyRef `json:"secretRef"`
 }

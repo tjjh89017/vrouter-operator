@@ -16,8 +16,10 @@ limitations under the License.
 
 package v1
 
-// NameRef is a reference to a resource by name, optionally in another namespace.
-// When Namespace is empty, the namespace of the referencing resource is used.
+// NameRef is a reference to a resource by name. When Namespace is empty, the
+// namespace of the referencing resource is used. A Namespace that names
+// another namespace is rejected by the admission webhook, and the controllers
+// do not use such a reference.
 type NameRef struct {
 	// +optional
 	Namespace string `json:"namespace,omitempty"`

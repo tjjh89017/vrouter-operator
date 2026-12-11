@@ -51,8 +51,10 @@ spec:
                   (i.e. is overridden by) this binding's own Params.
                 items:
                   description: |-
-                    NameRef is a reference to a resource by name, optionally in another namespace.
-                    When Namespace is empty, the namespace of the referencing resource is used.
+                    NameRef is a reference to a resource by name. When Namespace is empty, the
+                    namespace of the referencing resource is used. A Namespace that names
+                    another namespace is rejected by the admission webhook, and the controllers
+                    do not use such a reference.
                   properties:
                     name:
                       type: string
@@ -111,8 +113,10 @@ spec:
               targetRefs:
                 items:
                   description: |-
-                    NameRef is a reference to a resource by name, optionally in another namespace.
-                    When Namespace is empty, the namespace of the referencing resource is used.
+                    NameRef is a reference to a resource by name. When Namespace is empty, the
+                    namespace of the referencing resource is used. A Namespace that names
+                    another namespace is rejected by the admission webhook, and the controllers
+                    do not use such a reference.
                   properties:
                     name:
                       type: string
@@ -139,8 +143,10 @@ spec:
                   later templates' config and commands are appended after earlier ones.
                 items:
                   description: |-
-                    NameRef is a reference to a resource by name, optionally in another namespace.
-                    When Namespace is empty, the namespace of the referencing resource is used.
+                    NameRef is a reference to a resource by name. When Namespace is empty, the
+                    namespace of the referencing resource is used. A Namespace that names
+                    another namespace is rejected by the admission webhook, and the controllers
+                    do not use such a reference.
                   properties:
                     name:
                       type: string

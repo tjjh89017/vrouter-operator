@@ -94,11 +94,12 @@ spec:
                         properties:
                           secretRef:
                             description: |-
-                              SecretRef names the Secret and the data key that hold the kubeconfig.
-                              The Secret must be in the VRouterTarget's own namespace. Only the
-                              current-context is used, and it must carry inline credentials: exec,
-                              auth-provider, tokenFile, client-certificate, client-key and
-                              certificate-authority are rejected.
+                              SecretRef names the Secret and the data key that hold the kubeconfig
+                              of a remote KubeVirt cluster, an experimental feature that can change
+                              in a later release. The Secret must be in the VRouterTarget's own
+                              namespace. Only the current-context is used, and it must carry inline
+                              credentials: exec, auth-provider, tokenFile, client-certificate,
+                              client-key and certificate-authority are rejected.
                             properties:
                               key:
                                 type: string
@@ -120,8 +121,9 @@ spec:
                           to the VRouterTarget's own namespace when omitted. Without Kubeconfig
                           the VM runs in the operator's cluster, and a value set here must equal
                           the VRouterTarget's own namespace: the admission webhook rejects any
-                          other namespace. With Kubeconfig it names a namespace in the remote
-                          cluster and can be any namespace there.
+                          other namespace, and the controllers do not use such a target. With
+                          Kubeconfig it names a namespace in the remote cluster and can be any
+                          namespace there.
                         type: string
                     required:
                     - name
@@ -133,7 +135,8 @@ spec:
                       clusterRef:
                         description: |-
                           ClusterRef references a ProxmoxCluster resource that holds endpoint and credentials.
-                          Namespace may be omitted to use the same namespace as the VRouterTarget.
+                          Namespace may be omitted to use the same namespace as the VRouterTarget;
+                          if set, it must be that namespace.
                         properties:
                           name:
                             type: string
@@ -179,10 +182,12 @@ spec:
                 description: |-
                   Conditions report why the controllers do not use this VRouterTarget.
                   Ready=False with reason UnresolvedReference: provider.proxmox.clusterRef
-                  names a ProxmoxCluster of another namespace. The VRouterTarget
+                  names a ProxmoxCluster of another namespace, or the target is refused
+                  as invalid, for example a KubeVirt target without kubeconfig whose
+                  kubevirt.namespace names another namespace. The VRouterTarget
                   controller does not poll such a target, and its VRouterConfigs are not
-                  applied. The condition is removed when the reference is fixed; a
-                  target that is used has no Ready condition.
+                  applied. The condition is removed when the spec is fixed; a target that
+                  is used has no Ready condition.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -246,9 +251,9 @@ spec:
                   LastRebootTime is the start of the latest guest boot that was detected
                   as a reboot, on the operator clock. The ProxmoxCluster controller sets
                   it when the VM uptime is within 1.5× syncInterval. For a VM in a remote
-                  KubeVirt cluster, the VRouterTarget controller sets it when BootID
-                  changes. The VRouterConfig controller uses it to force one re-apply
-                  after a reboot.
+                  KubeVirt cluster (experimental), the VRouterTarget controller sets it
+                  when BootID changes. The VRouterConfig controller uses it to force one
+                  re-apply after a reboot.
                 format: date-time
                 type: string
               proxmoxNode:
