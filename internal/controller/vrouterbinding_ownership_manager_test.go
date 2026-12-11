@@ -36,10 +36,10 @@ import (
 )
 
 // envtest runs no garbage collector; the test deletes the config in the way
-// as the garbage collector or the user would.
+// as the user would.
 var _ = Describe("A VRouterConfig in the way of a binding under a running manager", func() {
-	DescribeTable("the binding writes its own config after the config in the way is deleted",
-		func(owners []metav1.OwnerReference) {
+	DescribeTable("the binding writes its own config once the config in the way is resolved",
+		func(owners []metav1.OwnerReference, resolve string) {
 			s := runtime.NewScheme()
 			Expect(corev1.AddToScheme(s)).To(Succeed())
 			Expect(vrouterv1.AddToScheme(s)).To(Succeed())
@@ -97,14 +97,35 @@ var _ = Describe("A VRouterConfig in the way of a binding under a running manage
 				return &c
 			}
 
+			uid := getBinding().UID
+			if resolve == "taken over" {
+				Eventually(func() bool {
+					return metav1.IsControlledBy(getConfig(), &vrouterv1.VRouterBinding{ObjectMeta: metav1.ObjectMeta{UID: uid}})
+				}, 20*time.Second).Should(BeTrue())
+				Eventually(readyReason, 20*time.Second).Should(Equal("ReconcileSucceeded"))
+				Expect(getConfig().Spec.Config).To(Equal("cfg"))
+				return
+			}
+
 			Eventually(readyReason, 20*time.Second).Should(Equal(vrouterv1.ReasonConfigNotControlled))
 			// Blocked: no write of the binding or of the config, no loop.
 			rv, cfgRV := getBinding().ResourceVersion, getConfig().ResourceVersion
 			Consistently(func() string { return getBinding().ResourceVersion }, 2*time.Second).Should(Equal(rv))
 			Expect(getConfig().ResourceVersion).To(Equal(cfgRV))
 
-			Expect(k8sClient.Delete(ctx, getConfig())).To(Succeed())
-			uid := getBinding().UID
+			switch resolve {
+			case "deleted":
+				Expect(k8sClient.Delete(ctx, getConfig())).To(Succeed())
+			case "owner reference set":
+				// No other event follows: only the update of the owner
+				// reference can queue the binding.
+				c := getConfig()
+				c.OwnerReferences = []metav1.OwnerReference{{
+					APIVersion: vrouterv1.GroupVersion.String(), Kind: "VRouterBinding", Name: "b",
+					UID: uid, Controller: new(true), BlockOwnerDeletion: new(true),
+				}}
+				Expect(k8sClient.Update(ctx, c)).To(Succeed())
+			}
 			Eventually(func() bool {
 				var c vrouterv1.VRouterConfig
 				if k8sClient.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: "b.t0"}, &c) != nil {
@@ -114,10 +135,14 @@ var _ = Describe("A VRouterConfig in the way of a binding under a running manage
 			}, 20*time.Second).Should(BeTrue())
 			Eventually(readyReason, 20*time.Second).Should(Equal("ReconcileSucceeded"))
 		},
-		Entry("a: no controller owner reference", nil),
+		Entry("a: no controller owner reference, deleted", nil, "deleted"),
+		Entry("a: no controller owner reference, owner reference set by hand", nil, "owner reference set"),
+		Entry("b: controlled by another kind, deleted", []metav1.OwnerReference{{
+			APIVersion: "v1", Kind: "ConfigMap", Name: "keeper", UID: "uid-keeper", Controller: new(true),
+		}}, "deleted"),
 		Entry("c: controlled by an earlier binding of the same name", []metav1.OwnerReference{{
 			APIVersion: vrouterv1.GroupVersion.String(), Kind: "VRouterBinding", Name: "b",
 			UID: "uid-b-earlier", Controller: new(true), BlockOwnerDeletion: new(true),
-		}}),
+		}}, "taken over"),
 	)
 })
