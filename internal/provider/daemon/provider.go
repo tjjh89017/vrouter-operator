@@ -309,10 +309,12 @@ func (p *Provider) ExecScript(_ context.Context, config, commands string, _ bool
 		}()
 
 		// Use a fresh context with a generous deadline so the background call
-		// outlives the reconcile loop that started it.
+		// outlives the reconcile loop that started it. The sum is taken in
+		// time.Duration: in int32 a timeoutSeconds near its maximum wraps to
+		// a deadline in the past.
 		ctx, cancel := context.WithTimeout(
 			context.Background(),
-			time.Duration(timeoutSec+10)*time.Second,
+			time.Duration(timeoutSec)*time.Second+10*time.Second,
 		)
 		defer cancel()
 
