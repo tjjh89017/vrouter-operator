@@ -577,6 +577,9 @@ func (p *Provider) agentExec(ctx context.Context, node string, rule sendRule, co
 	if err := json.Unmarshal(body, &result); err != nil {
 		return 0, fmt.Errorf("agent exec decode: %w", err)
 	}
+	if err := qga.CheckPID(result.Data.PID); err != nil {
+		return 0, err
+	}
 	return result.Data.PID, nil
 }
 
