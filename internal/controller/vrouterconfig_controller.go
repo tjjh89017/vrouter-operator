@@ -58,6 +58,9 @@ type VRouterConfigReconciler struct {
 	unconfirmed dispatchCounts
 	// lost bounds the retries of applies whose result was lost.
 	lost dispatchCounts
+	// recent holds the last recorded dispatch of each config, so a stale
+	// cached copy does not dispatch the same generation again.
+	recent recentDispatches
 	// kubeconfigs holds the versions of the kubeconfig Secret events.
 	kubeconfigs kubeconfigEvents
 	// KubeVirtClients caches clients for remote KubeVirt clusters.
@@ -292,6 +295,15 @@ func (r *VRouterConfigReconciler) onChange(ctx context.Context, _ ctrl.Request, 
 					configTarget(cfg)), "mark Pending while the target does not exist")
 		}
 		return ctrl.Result{}, fmt.Errorf("get target %q: %w", cfg.Spec.TargetRef.Name, err)
+	}
+	// A copy from before a dispatch that this process has just recorded:
+	// the cache has not caught up yet, and the copy with the record queues
+	// a reconcile. This one makes no provider call and no write, because a
+	// write on the stale copy would only be rejected.
+	if pid := r.recent.holdsBack(cfg, &target, r.now()); pid != 0 {
+		log.V(1).Info("dispatch recorded, waiting for the cache to show it",
+			"pid", pid, "generation", cfg.Generation, "requeueAfter", execPollInterval)
+		return ctrl.Result{RequeueAfter: execPollInterval}, nil
 	}
 	// A spec change of the target queues the config again.
 	if msg := clusterRefRefusal(&target); msg != "" {
@@ -679,6 +691,7 @@ func ranOnRouter(cfg *vrouterv1.VRouterConfig) bool {
 func (r *VRouterConfigReconciler) requestReapply(ctx context.Context, active *vrouterv1.VRouterConfig) error {
 	logf.FromContext(ctx).Info("asking the active VRouterConfig to apply again",
 		"active", client.ObjectKeyFromObject(active).String())
+	r.recent.forget(client.ObjectKeyFromObject(active))
 	reapply := active.DeepCopy()
 	reapply.Status.ObservedGeneration = 0
 	if reapply.Status.ExecPID == 0 {
@@ -1251,6 +1264,7 @@ func (r *VRouterConfigReconciler) failExecError(ctx context.Context, cfg *vroute
 func (r *VRouterConfigReconciler) forgetCounts(key k8stypes.NamespacedName) {
 	r.unconfirmed.forget(key)
 	r.lost.forget(key)
+	r.recent.forget(key)
 }
 
 // forgetAfter removes the counts of unknown outcomes of cfg when writeErr reports
@@ -1360,6 +1374,7 @@ func (r *VRouterConfigReconciler) applyConfig(ctx context.Context, cfg *vrouterv
 	// copy; they are removed there too before the comparison, and the record
 	// removes them.
 	before := cfg.Status.DeepCopy()
+	readVersion := cfg.ResourceVersion
 	dispatched := cfg.Generation
 	now := metav1.NewTime(r.now())
 	var recordedPID int64
@@ -1397,6 +1412,7 @@ func (r *VRouterConfigReconciler) applyConfig(ctx context.Context, cfg *vrouterv
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	r.recent.remember(cfg, dispatched, readVersion, pid, now.Time)
 	return ctrl.Result{RequeueAfter: execPollInterval}, nil
 }
 
