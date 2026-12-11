@@ -17,7 +17,9 @@ limitations under the License.
 package kubevirt
 
 import (
+	"bytes"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -66,10 +68,7 @@ func countingHangingServer(t *testing.T) (*httptest.Server, *atomic.Int32) {
 	release := make(chan struct{})
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		n.Add(1)
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
+		waitUntilGone(r, release)
 	}))
 	t.Cleanup(func() {
 		close(release)
@@ -212,10 +211,11 @@ func TestRemoteClients_WithoutProbesWaitsForAProbe(t *testing.T) {
 	var requests atomic.Int32
 	var silent atomic.Bool
 	silent.Store(true)
+	stop := make(chan struct{})
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		if silent.Load() {
-			<-r.Context().Done()
+			waitUntilGone(r, stop)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -223,6 +223,7 @@ func TestRemoteClients_WithoutProbesWaitsForAProbe(t *testing.T) {
 		_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`))
 	}))
 	t.Cleanup(ts.Close)
+	t.Cleanup(func() { close(stop) })
 	now := time.Now()
 	var mu sync.Mutex
 	clock := func() time.Time {
@@ -257,5 +258,19 @@ func TestRemoteClients_WithoutProbesWaitsForAProbe(t *testing.T) {
 	}
 	if _, err := config.IsVMRunning(t.Context()); errors.Is(err, endpoint.ErrUnreachable) {
 		t.Fatalf("IsVMRunning() without probes after the probe answered: %v", err)
+	}
+}
+
+// waitUntilGone waits until the client ends r or stop is closed. It reads
+// the body first and puts a copy back for a later handler: the server
+// cancels the context of a request only once its body was read, so a
+// handler that waits on an unread POST body would never end, and the
+// server's Close would wait for it for ever.
+func waitUntilGone(r *http.Request, stop <-chan struct{}) {
+	body, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	select {
+	case <-r.Context().Done():
+	case <-stop:
 	}
 }

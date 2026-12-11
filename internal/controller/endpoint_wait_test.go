@@ -17,7 +17,9 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -56,6 +58,27 @@ type outage struct {
 	sender atomic.Value
 	mu     sync.Mutex
 	hits   map[string]int
+	// stop ends the wait of the requests held by the outage; release
+	// closes it.
+	stop     chan struct{}
+	stopOnce sync.Once
+}
+
+// stopped returns the channel that release closes.
+func (o *outage) stopped() chan struct{} {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.stop == nil {
+		o.stop = make(chan struct{})
+	}
+	return o.stop
+}
+
+// release ends the wait of every request that the outage holds, so the
+// server can close.
+func (o *outage) release() {
+	stop := o.stopped()
+	o.stopOnce.Do(func() { close(stop) })
 }
 
 func (o *outage) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -70,7 +93,7 @@ func (o *outage) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	o.hits[sender]++
 	o.mu.Unlock()
-	<-r.Context().Done()
+	waitUntilGone(r, o.stopped())
 }
 
 // requests returns the count of requests that reached the API while down.
@@ -101,6 +124,7 @@ func gatedSim(t *testing.T, cfg *vrouterv1.VRouterConfig) (*simManager, *metered
 	pve := &meteredProxmox{scriptCountingProxmox: &scriptCountingProxmox{}, clock: clock}
 	api := &outage{next: pve}
 	m := newSimManager(t, cfg, api, clock)
+	t.Cleanup(api.release)
 	registry := endpoint.NewRegistry(endpoint.Options{Now: clock.Now})
 	m.r.Endpoints = registry
 	m.r.ProxmoxRequestTimeout = simRequestTimeout
@@ -262,10 +286,7 @@ func TestCheckReadyTimeout_IsRouterNotReady(t *testing.T) {
 	defer close(release)
 	hang := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/agent/ping") {
-			select {
-			case <-release:
-			case <-r.Context().Done():
-			}
+			waitUntilGone(r, release)
 			return
 		}
 		pve.ServeHTTP(w, r)
@@ -302,6 +323,7 @@ func TestProxmoxClusterSync_HeldEndpointWritesOncePerSync(t *testing.T) {
 	api.down.Store(true)
 	srv := httptest.NewServer(api)
 	t.Cleanup(srv.Close)
+	t.Cleanup(api.release)
 	cl, scheme := syncFixture(t, srv.URL)
 	clock := newTestClock()
 	q := &ownWriteQueue{api: cl, cluster: pveKey}
@@ -426,5 +448,19 @@ func TestEndpointDown_ReportRemovedWhenEndpointAnswers(t *testing.T) {
 	}
 	if got.Status.Phase != vrouterv1.PhasePending {
 		t.Fatalf("phase %q, want Pending: the router is not ready", got.Status.Phase)
+	}
+}
+
+// waitUntilGone waits until the client ends r or stop is closed. It reads
+// the body first and puts a copy back for a later handler: the server
+// cancels the context of a request only once its body was read, so a
+// handler that waits on an unread POST body would never end, and the
+// server's Close would wait for it for ever.
+func waitUntilGone(r *http.Request, stop <-chan struct{}) {
+	body, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	select {
+	case <-r.Context().Done():
+	case <-stop:
 	}
 }

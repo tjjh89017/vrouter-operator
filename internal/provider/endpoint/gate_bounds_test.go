@@ -100,10 +100,9 @@ func TestCallerDeadlineBeforeAConnectionIsNotHeld(t *testing.T) {
 // answer learns nothing about the endpoint.
 func TestCallerDeadlineDuringAnUpgradeIsNotHeld(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-time.After(time.Second):
-		case <-r.Context().Done():
-		}
+		late := make(chan struct{})
+		time.AfterFunc(time.Second, func() { close(late) })
+		waitUntilGone(r, late)
 		w.WriteHeader(http.StatusBadRequest)
 	}))
 	t.Cleanup(srv.Close)
@@ -159,10 +158,12 @@ func TestConnectIsBounded(t *testing.T) {
 // request on a connection gives "no answer".
 func TestTimeoutCauseTellsConnectionFromAnswer(t *testing.T) {
 	silent := newSilentListener(t)
+	stop := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		<-r.Context().Done()
+		waitUntilGone(r, stop)
 	}))
 	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(stop) })
 	for _, tc := range []struct{ url, cause string }{
 		{silent.url(), "no connection within 400ms"},
 		{srv.URL, "no answer within 400ms"},
@@ -318,12 +319,14 @@ func TestBodyIsReadWithinTheTimeout(t *testing.T) {
 // answered with its headers, so the outcome is Reached and the endpoint is
 // not held.
 func TestBodyThatNeverEndsFailsAtTheTimeout(t *testing.T) {
+	stop := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("partial"))
 		w.(http.Flusher).Flush()
-		<-r.Context().Done()
+		waitUntilGone(r, stop)
 	}))
 	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(stop) })
 	r := NewRegistry(Options{})
 	body, took, err := readAll(t, r, 500*time.Millisecond, srv.URL)
 	if err == nil {

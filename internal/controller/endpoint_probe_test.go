@@ -79,6 +79,7 @@ func TestProxmoxClusterSync_ErrorAnswerReplacesReport(t *testing.T) {
 	api.down.Store(true)
 	srv := httptest.NewServer(api)
 	t.Cleanup(srv.Close)
+	t.Cleanup(api.release)
 	cl, scheme := syncFixture(t, srv.URL)
 	clock := newTestClock()
 	q := &ownWriteQueue{api: cl, cluster: pveKey}
@@ -126,6 +127,7 @@ func TestProxmoxClusterSync_SkipKeepsTargetState(t *testing.T) {
 	api.down.Store(true)
 	srv := httptest.NewServer(api)
 	t.Cleanup(srv.Close)
+	t.Cleanup(api.release)
 	cl, scheme := syncFixture(t, srv.URL)
 	clock := newTestClock()
 	registry := endpoint.NewRegistry(endpoint.Options{Now: clock.Now})
@@ -170,6 +172,7 @@ func TestTargetPoll_SkipKeepsVMRunning(t *testing.T) {
 	api.down.Store(true)
 	srv := httptest.NewServer(api)
 	t.Cleanup(srv.Close)
+	t.Cleanup(api.release)
 	cl, scheme := syncFixture(t, srv.URL)
 	clock := newTestClock()
 	registry := endpoint.NewRegistry(endpoint.Options{Now: clock.Now})
@@ -241,6 +244,7 @@ func newProbeSim(t *testing.T, sites int) *probeSim {
 		api := &outage{next: pve}
 		srv := httptest.NewServer(api)
 		t.Cleanup(srv.Close)
+		t.Cleanup(api.release)
 		u, _ := url.Parse(srv.URL)
 		name := fmt.Sprintf("r%d", i)
 		cluster := fmt.Sprintf("pve%d", i)
