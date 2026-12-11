@@ -67,7 +67,7 @@ func TestGetExecStatus_ApplyConfigFailureMapping(t *testing.T) {
 		{"Unauthenticated", nil, status.Error(codes.Unauthenticated, "x"), types.ErrApplyRejected},
 		{"Unimplemented", nil, status.Error(codes.Unimplemented, "method ApplyConfig not implemented"), types.ErrApplyRejected},
 		{"ResourceExhausted", nil, status.Error(codes.ResourceExhausted, "message larger than max"), types.ErrApplyUnconfirmed},
-		{"DeadlineExceeded", nil, status.Error(codes.DeadlineExceeded, "apply_config timed out"), types.ErrApplyTimedOut},
+		{"DeadlineExceeded", nil, status.Error(codes.DeadlineExceeded, "apply_config timed out"), types.ErrApplyUnconfirmed},
 		{"Unavailable", nil, status.Error(codes.Unavailable, "connection refused"), types.ErrApplyUnavailable},
 		{"NotFound", nil, status.Error(codes.NotFound, `agent "agent-1" not connected`), types.ErrApplyUnavailable},
 		{"Internal", nil, status.Error(codes.Internal, "apply_config failed: redis"), types.ErrApplyUnavailable},
@@ -79,7 +79,7 @@ func TestGetExecStatus_ApplyConfigFailureMapping(t *testing.T) {
 		{"not a gRPC status", nil, errors.New("connection reset by peer"), types.ErrApplyUnavailable},
 		{"success false, exit code 0", notDelivered, nil, types.ErrApplyUnconfirmed},
 	}
-	finals := []error{types.ErrApplyRejected, types.ErrApplyTimedOut, types.ErrApplyUnavailable, types.ErrApplyUnconfirmed}
+	finals := []error{types.ErrApplyRejected, types.ErrApplyUnavailable, types.ErrApplyUnconfirmed}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			err := applyOnce(t, tt.resp, tt.err)
@@ -104,7 +104,7 @@ func TestGetExecStatus_ApplyConfigFailureMapping(t *testing.T) {
 
 // should treat a DeadlineExceeded from the operator's own expired context as
 // unconfirmed: the daemon did not answer at all, so the agent may have run
-// the apply. A DeadlineExceeded that the server returns stays ApplyTimeout.
+// the apply.
 func TestGetExecStatus_OwnDeadlineIsUnconfirmed(t *testing.T) {
 	client := &fakeControlServiceClient{
 		applyConfigFn: func(ctx context.Context, _ *controlpb.ApplyConfigRequest) (*controlpb.ApplyConfigResponse, error) {
@@ -119,8 +119,8 @@ func TestGetExecStatus_OwnDeadlineIsUnconfirmed(t *testing.T) {
 		t.Fatalf("ExecScript: %v", err)
 	}
 	_, err = waitForExecDone(t, p, pid, 2*time.Second)
-	if !errors.Is(err, types.ErrApplyUnconfirmed) || errors.Is(err, types.ErrApplyTimedOut) {
-		t.Fatalf("error = %v, want only ErrApplyUnconfirmed", err)
+	if !errors.Is(err, types.ErrApplyUnconfirmed) {
+		t.Fatalf("error = %v, want ErrApplyUnconfirmed", err)
 	}
 	if !strings.Contains(err.Error(), "DeadlineExceeded") {
 		t.Errorf("error = %q, want the gRPC code", err.Error())
