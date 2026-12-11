@@ -507,7 +507,7 @@ If multiple namespaces need to target VMs on the same Proxmox cluster, co-locate
 
 #### Upgrade from v1.3.2
 
-These admission rules reject objects that v1.3.2 accepted. An existing object keeps working until its next create or update, which the webhook then rejects. Check and fix these objects before or right after the upgrade:
+These rules reject objects that v1.3.2 accepted. The webhook does not check an existing object again until its next update, which it then rejects; a removed template function and a template bound fail at the next render already. Check and fix these objects before the upgrade:
 
 - **KubeVirt target in another namespace.** A VRouterTarget without `provider.kubevirt.kubeconfig` whose `provider.kubevirt.namespace` is set and differs from the VRouterTarget's own namespace is rejected. Move the VRouterTarget (and its VRouterConfigs and VRouterBindings) into the namespace of the VM, or remove `kubevirt.namespace`. A remote target (with `kubeconfig`) is not affected.
 - **Removed template functions.** A VRouterTemplate that calls `genPrivateKey`, `genCA`, `genCAWithKey`, `genSelfSignedCert`, `genSelfSignedCertWithKey`, `genSignedCert`, `genSignedCertWithKey`, `buildCustomCert`, `bcrypt`, `htpasswd`, `derivePassword`, `encryptAES` or `decryptAES` is rejected at its next create or update, and an existing one fails to render: the binding reports the render error and keeps the VRouterConfigs it wrote before. Remove the call; put a key, certificate or password hash that the router needs into `params`.
