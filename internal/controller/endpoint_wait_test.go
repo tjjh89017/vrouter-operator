@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,12 +41,15 @@ import (
 type outage struct {
 	next http.Handler
 	down atomic.Bool
+	// only limits the outage to the requests it matches; nil means every
+	// request.
+	only func(*http.Request) bool
 	mu   sync.Mutex
 	hits int
 }
 
 func (o *outage) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !o.down.Load() {
+	if !o.down.Load() || (o.only != nil && !o.only(r)) {
 		o.next.ServeHTTP(w, r)
 		return
 	}
@@ -315,4 +319,72 @@ func proxmoxEndpointOf(t *testing.T, m *simManager) string {
 		t.Fatal(err)
 	}
 	return endpoint.Key(u)
+}
+
+// The poll of an exec in flight gets no answer while every other call of the
+// reconcile, the readiness check too, does: the gate holds the endpoint, and
+// each probe that passes the running and readiness checks fails again at the
+// poll. Past the apply timeout this is
+// still no news of the exec: it keeps its pid and is not failed. When the
+// poll answers, the result is read.
+func TestEndpointDown_UnansweredPollIsNotJudged(t *testing.T) {
+	m, pve, api := gatedSim(t, pendingConfig())
+	pve.scriptRunning = true
+	m.runUntil(m.clock.Now().Add(time.Minute), func() bool { return readC1(t, m.api).Status.ExecPID > 0 })
+	inFlight := readC1(t, m.api)
+
+	pid := strconv.FormatInt(inFlight.Status.ExecPID, 10)
+	api.only = func(r *http.Request) bool {
+		return strings.HasSuffix(r.URL.Path, "/agent/exec-status") && r.URL.Query().Get("pid") == pid
+	}
+	api.down.Store(true)
+	m.event()
+	m.runUntil(inFlight.Status.ExecStartedTime.Add(execApplyTimeout+3*time.Minute), nil)
+
+	got := readC1(t, m.api)
+	if got.Status.ExecPID != inFlight.Status.ExecPID || got.Status.Phase != vrouterv1.PhaseApplying {
+		t.Fatalf("after the outage: pid %d phase %q, want pid %d and Applying",
+			got.Status.ExecPID, got.Status.Phase, inFlight.Status.ExecPID)
+	}
+	if api.requests() < 2 {
+		t.Fatalf("%d polls reached the dead path, want the probes to reach it past the apply timeout", api.requests())
+	}
+	if m.errs != 0 {
+		t.Fatalf("%d reconcile errors, want 0", m.errs)
+	}
+
+	api.down.Store(false)
+	pve.mu.Lock()
+	pve.scriptRunning = false
+	pve.mu.Unlock()
+	m.runUntil(m.clock.Now().Add(endpoint.HoldMax+time.Minute), func() bool {
+		return readC1(t, m.api).Status.Phase == vrouterv1.PhaseApplied
+	})
+	if got := readC1(t, m.api); got.Status.Phase != vrouterv1.PhaseApplied {
+		t.Fatalf("after recovery: phase %q, want Applied", got.Status.Phase)
+	}
+}
+
+// When the endpoint answers again but the router is not ready, the config
+// does not dispatch, so no dispatch replaces the outage report. The report
+// must still go: the endpoint answers, and the config no longer waits for it.
+func TestEndpointDown_ReportRemovedWhenEndpointAnswers(t *testing.T) {
+	m, _, api := gatedSim(t, pendingConfig())
+	api.next = notReadyProxmox{}
+	api.down.Store(true)
+	m.runUntil(m.clock.Now().Add(time.Minute), nil)
+	if got := readC1(t, m.api); reasonOf(got, vrouterv1.ConditionApplyDeferred) != reasonEndpointUnreachable {
+		t.Fatalf("conditions %+v, want the outage report", got.Status.Conditions)
+	}
+
+	api.down.Store(false)
+	m.runUntil(m.clock.Now().Add(endpoint.HoldMax+time.Minute), nil)
+	got := readC1(t, m.api)
+	if reasonOf(got, vrouterv1.ConditionApplyDeferred) == reasonEndpointUnreachable ||
+		reasonOf(got, vrouterv1.ConditionApplied) == reasonEndpointUnreachable {
+		t.Fatalf("conditions %+v keep the outage report after the endpoint answered", got.Status.Conditions)
+	}
+	if got.Status.Phase != vrouterv1.PhasePending {
+		t.Fatalf("phase %q, want Pending: the router is not ready", got.Status.Phase)
+	}
 }
