@@ -189,6 +189,34 @@ func TestIsVMRunning_CallerDeadlineIsNotHeld(t *testing.T) {
 	}
 }
 
+// should not hold the address when the server ends the call at the caller's
+// shorter deadline before the caller's context reports it. The server stands
+// in for that race: it answers DeadlineExceeded at once to a call that
+// carries a deadline.
+func TestIsVMRunning_ServerEndsAtTheCallerDeadlineIsNotHeld(t *testing.T) {
+	var sawDeadline atomic.Bool
+	s := &isConnectedServer{}
+	s.answer = func() (*controlpb.IsConnectedResponse, error) {
+		sawDeadline.Store(true)
+		return nil, status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+	}
+	r := endpoint.NewRegistry(endpoint.Options{})
+	p := gatedDaemon(t, serveControl(t, s), r)
+	p.connectedTimeout = 5 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := p.IsVMRunning(ctx)
+	if !sawDeadline.Load() || status.Code(errors.Unwrap(err)) != codes.DeadlineExceeded {
+		t.Fatalf("IsVMRunning() error = %v, want the DeadlineExceeded status of the server", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the caller's context ended; the test needs the server to end the call first")
+	}
+	if _, err := r.Begin(context.Background(), p.endpointKey); err != nil {
+		t.Fatalf("the caller's deadline held the address: %v", err)
+	}
+}
+
 // should name the cause of the outage in the error: a stable text without
 // the address.
 func TestIsVMRunning_CauseOfTheOutage(t *testing.T) {
