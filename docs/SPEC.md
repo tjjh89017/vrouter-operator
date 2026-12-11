@@ -129,7 +129,7 @@ The provider keeps the VMI that `IsVMRunning` read and the pod it selected for t
 
 Uses Proxmox REST API to execute QGA commands on remote Proxmox nodes. API credentials and endpoints are managed by a `ProxmoxCluster` CRD; `VRouterTarget` references the cluster via `spec.provider.proxmox.clusterRef`. Supports endpoint failover (tries endpoints in order).
 
-HTTP client: the operator keeps two shared Proxmox API clients for the life of the process, one that verifies TLS certificates and one for `insecureSkipTLSVerify: true` (`proxmox.HTTPClient` in `internal/provider/proxmox/httpclient.go`). The Proxmox provider and the ProxmoxClusterController pick one of the two from the cluster's current `insecureSkipTLSVerify` on every reconcile, so a change to that field or to `endpoints` takes effect at the next reconcile. Both clients use a 30s per-request timeout and the proxy settings from the environment. The controllers wrap the shared transport with the endpoint gate (§2.5, `proxmox.GatedHTTPClient`), which then applies the 30s timeout itself. An endpoint that does not answer is skipped at once, and the next endpoint is tried; when every endpoint is held, the error is an `*endpoint.UnreachableError` with the earliest retry time. An answer of an endpoint (an HTTP error status, an authentication error, a TLS failure) keeps its own error, also when another endpoint is held. Reusing them lets every reconcile reuse pooled keep-alive connections instead of opening a new TLS connection per reconcile. The clients hold no credentials and no cookie jar: every request carries its own cluster's API token in the `Authorization` header, so clusters that share an endpoint can share a pooled connection but never each other's token. The two clients never share a connection pool, so a connection set up without certificate verification is never reused for a cluster that requires it. The pool is bounded: at most 16 idle connections per endpoint and 100 in total per client, and an idle connection closes after 90s, so endpoints of deleted clusters do not accumulate.
+HTTP client: the operator keeps two shared Proxmox API clients for the life of the process, one that verifies TLS certificates and one for `insecureSkipTLSVerify: true` (`proxmox.HTTPClient` in `internal/provider/proxmox/httpclient.go`). The Proxmox provider and the ProxmoxClusterController pick one of the two from the cluster's current `insecureSkipTLSVerify` on every reconcile, so a change to that field or to `endpoints` takes effect at the next reconcile. Both clients use a 30s per-request timeout and the proxy settings from the environment. The controllers wrap the shared transport with the endpoint gate (§2.5, `proxmox.GatedHTTPClient`), which then applies the 30s timeout itself. An endpoint that does not answer is skipped at once, and the next endpoint is tried; when every endpoint is held, the error is an `*endpoint.UnreachableError` with the earliest retry time. A GET goes to the next endpoint after any network error. A request with an effect on the guest (every other method, such as the POST of an agent exec or a file write) goes to the next endpoint only when it got no connection to the current one (the dial failed, or the gate held the endpoint): once it reached an endpoint, the guest command may have started, and every endpoint reaches the same guest, so sending it again would run the command twice. Such a request returns its error instead. For an exec the controller handles it as any failed dispatch (§7.2): the reconcile returns the error and the next reconcile dispatches again; the guest lock of the apply script makes that run wait for, or find busy (ApplyBusy, retried), a run still in progress, so the config is not marked Failed for a command that ran, and the first run's result is never read. An answer of an endpoint (an HTTP error status, an authentication error, a TLS failure) keeps its own error, also when another endpoint is held. Reusing them lets every reconcile reuse pooled keep-alive connections instead of opening a new TLS connection per reconcile. The clients hold no credentials and no cookie jar: every request carries its own cluster's API token in the `Authorization` header, so clusters that share an endpoint can share a pooled connection but never each other's token. The two clients never share a connection pool, so a connection set up without certificate verification is never reused for a cluster that requires it. The pool is bounded: at most 16 idle connections per endpoint and 100 in total per client, and an idle connection closes after 90s, so endpoints of deleted clusters do not accumulate.
 
 ### 2.5 Endpoint State
 
@@ -146,17 +146,21 @@ Each controller has one reconcile worker. An endpoint that accepts connections a
 
 **Outcome of a call.**
 
-- No answer (Failed): no connection (refused, DNS failure, TLS handshake timeout), a connection reset, a protocol upgrade without an answer, a request that waited at least nine tenths of its request timeout, and for the daemon gRPC `Unavailable` or `DeadlineExceeded` of `IsConnected` (bounded at 5s).
-- Answer (Reached): any HTTP response, also 4xx and 5xx; a TLS failure that the server caused (a certificate that is not trusted, a TLS alert, a record that is not TLS); a refused exec upgrade; any other gRPC status. The error of an answer is returned unchanged, with its present message and handling.
-- Unknown: a call that the caller canceled, and a request on an open connection that a shorter deadline of the caller ended (for example the 10s guest uptime read of a sync on a slow guest agent). It changes nothing.
+- No answer (Failed): no connection (refused, DNS failure, no route, TLS handshake timeout, or for a probe no connection within `endpoint.ProbeConnectTimeout`), a protocol upgrade without an answer, a request that waited at least nine tenths of its request timeout (also when a deadline of the caller ended it: the deadline of a pod exec bounds its upgrade), and for the daemon gRPC `DeadlineExceeded` of `IsConnected` (bounded at 5s) or `Unavailable` of a failed dial.
+- Answer (Reached): any HTTP response, also 4xx and 5xx; a TLS failure that the server caused (a certificate that is not trusted, a TLS alert, a record that is not TLS); a refused exec upgrade; any other gRPC status. The error of an answer is returned unchanged, with its present message and handling. The headers of a response are the answer: a body that does not come in time fails its read at the request timeout, and the endpoint is not held.
+- Unknown: a call whose caller canceled it or whose caller's deadline ended it before nine tenths of its timeout, at any stage (dial, TLS handshake, upgrade, or an open connection, such as the 10s guest uptime read of a sync on a slow guest agent); and a connection that the endpoint closed or reset without an answer (EOF, reset, broken pipe; for the daemon an `Unavailable` of a closed stream), as the endpoint is alive at the TCP level and the call cost no wait. It changes nothing.
 
-**Hold.** The first Failed call holds the endpoint for `endpoint.HoldInitial` (15s, half the longest call timeout). While it is held, every call to it fails at once with an `*endpoint.UnreachableError` and sends nothing. After the hold, one call is the probe; the other calls still fail at once until the probe ends, for at most `endpoint.ProbeLease` (45s, longer than the longest gated call, so a probe that never reports its end does not block the endpoint for ever). A failed probe doubles the hold, up to `endpoint.HoldMax` (2 min, two VRouterTarget polls). A probe canceled by its caller lets the next call probe at once. Any Reached outcome, probe or not, ends the outage. A call that started before the hold and fails late does not move the hold.
+**Hold.** The first Failed call holds the endpoint for `endpoint.HoldInitial` (15s, half the longest call timeout). While it is held, every call to it fails at once with an `*endpoint.UnreachableError` and sends nothing. After the hold, one call is the probe; the other calls still fail at once until the probe ends, for at most `endpoint.ProbeLease` (45s, longer than the longest gated call, so a probe that never reports its end does not block the endpoint for ever). A probe must connect, dial and TLS handshake, within `endpoint.ProbeConnectTimeout` (10s; a normal request may spend its whole timeout on it), so a probe of an address that drops packets costs the prober at most 10s. A failed probe doubles the hold, up to `endpoint.HoldMax` (2 min, two VRouterTarget polls). A probe canceled by its caller lets the next call probe at once. Any Reached outcome, probe or not, ends the outage. A call that started before the hold and fails late does not move the hold.
 
-The error names the endpoint, the start of the outage (`Since`, fixed for the outage) and the retry time (`RetryAt`), and wraps the error of the call that did not reach it. `errors.Is(err, endpoint.ErrUnreachable)` is true for it.
+**Who probes.** Only the pollers probe: the VRouterTarget controller (each poll of a target calls `IsVMRunning` on the same endpoint as its configs: the Proxmox endpoints of the cluster, the remote API server of the kubeconfig, the daemon address) and the ProxmoxCluster controller (its sync). They set `provider.Options.EndpointProbes`, or call the API directly. The VRouterConfig controller does not: its providers are built without probes, and its calls to a held endpoint fail at once also after the hold, until a poller's probe gets an answer. The remote KubeVirt clients are shared by the controllers, so the choice travels in the context of each request (`endpoint.WithoutProbes`); the API discovery of a remote client sends requests with a context of its own, so a provider without probes checks the endpoint state (`Registry.Check`) before each call. The first call that finds an endpoint dead may come from any controller, the VRouterConfig controller too: it costs that worker one timeout, once per outage. After that, the probes of a dead endpoint cost the VRouterTarget (or ProxmoxCluster) worker at most one request timeout, or 10s to connect, once per hold of each dead endpoint: with N dead endpoints, the target worker spends up to N such waits per hold, and the targets behind working endpoints wait for them. The VRouterConfig worker, which dispatches the configurations, never waits for a dead endpoint after the first call.
 
-**Logs.** One info line when an endpoint is held ("endpoint unreachable; calls to it fail at once until the next probe"), one per failed probe ("endpoint probe failed; ..."), and one when it answers again ("endpoint reachable again", with `downFor`). A held call logs per object only at debug level (`-v=1`).
+**Record lifetime.** An endpoint that answers has no record. The record of an endpoint that no call asked for in `endpoint.RecordIdleTTL` (1h, far longer than `HoldMax`) is dropped at a later `Begin` (at most once per 10 min), as the keys come from user input (cluster endpoints, kubeconfig servers, daemon addresses). A dropped record costs one timeout if the endpoint is used again and is still dead.
 
-**Controllers.** VRouterConfigController (§7.2) waits without an error and without a judgment of an apply in flight; VRouterTargetController (§7.6) keeps `vmRunning` and polls again at the retry time; ProxmoxClusterController (§7.3) reports reason `EndpointUnreachable`. No controller returns the error to the manager, so the rate limiter does not back off: a config is reconciled again at most `HoldMax` plus one requeue after its endpoint answers.
+The error names the endpoint, the start of the outage (`Since`, fixed for the outage), its cause (`Cause`) and the retry time (`RetryAt`), and wraps the error of the call that did not reach it; for a call that the gate did not send, `Skipped()` is true. The cause is the one of the first failed call of the outage, from a fixed set of short texts without addresses: "connection refused", "no such host", "name lookup failed", "no route to host", "network is unreachable", "TLS handshake timeout", "connection timed out", "no answer within 30s" (the request timeout), "no connection within 10s" (the probe bound), "no answer within 5s" (daemon `IsConnected`), or "no answer". It does not change during the outage, so a status message that carries it is written once. `errors.Is(err, endpoint.ErrUnreachable)` is true for it.
+
+**Logs.** One info line when an endpoint is held ("endpoint unreachable; calls to it fail at once until it answers a probe", with `cause`), one per failed probe ("endpoint probe failed; ...", with the cause of the outage and the `probeCause` of the probe), and one when it answers again ("endpoint reachable again", with `downFor`). A held call logs per object only at debug level (`-v=1`).
+
+**Controllers.** VRouterConfigController (§7.2) waits without an error and without a judgment of an apply in flight, and checks again every `endpointRecheckInterval` (15s: a skipped reconcile sends nothing, so a short fixed interval bounds how late a config continues after a probe got an answer); VRouterTargetController (§7.6) keeps `vmRunning` and polls again at the retry time, at most 60s later; ProxmoxClusterController (§7.3) reports reason `EndpointUnreachable`, and marks the targets stopped only after a request that it sent failed, not after a sync that the gate skipped. No controller returns the error to the manager, so the rate limiter does not back off: a config is reconciled again at most `HoldMax`, one probe and one recheck after its endpoint answers. Any outcome that is not an `*endpoint.UnreachableError`, an error answer too (HTTP 401 or 5xx, a 403 of a remote API server, a gRPC error status of the daemon), removes the EndpointUnreachable report of a config, and a sync with such an answer replaces the reason of the ProxmoxCluster.
 
 ---
 
@@ -776,15 +780,18 @@ onChange():
 
   Endpoint not reachable (steps 2, 3, 4 and 7): a provider call that
   returns an *endpoint.UnreachableError (§2.5) ends the reconcile with
-  requeue(max(RetryAt - now, 1s)) and no error. It is no decision about the
+  requeue(endpointRecheckInterval = 15s) and no error. The providers of
+  this controller do not probe: a held endpoint fails their calls at once
+  until a probe of a target poll gets an answer. It is no decision about the
   config: an exec in flight keeps execPID, phase Applying and
   execStartedTime, and its apply timeout is judged only on an answer; no
   retry hold and no unconfirmed count changes. A config that would
   dispatch (no exec in flight, and a new generation or an unhandled reboot)
   is reported once per outage: phase=Pending, ApplyDeferred=True and
-  Applied=False, both reason EndpointUnreachable, message with the endpoint
-  and the start of the outage. The next answer of IsVMRunning removes the
-  report.
+  Applied=False, both reason EndpointUnreachable, message with the endpoint,
+  the start of the outage and its cause. The next outcome of IsVMRunning
+  that is not an *endpoint.UnreachableError removes the report, an error
+  answer too (the error is then returned as before).
 
   4. if execPID > 0:
        GetExecStatus(execPID)
@@ -924,7 +931,7 @@ onDelete():
 
 | Condition type | Status=True | Status=False |
 |----------------|-------------|--------------|
-| `ApplyDeferred` | the dispatches cannot apply now and are repeated: another apply run holds the guest lock on the router (reason ApplyBusy), the vrouter-daemon or its connection is not available (reason DaemonUnavailable), or the outcome of the last vrouter-daemon apply is unconfirmed (reason ApplyUnconfirmed); the message holds the last error, lastTransitionTime is since when. Reason EndpointUnreachable: the Proxmox API, the remote API server or the vrouter-daemon address of the target does not answer (§2.5); the message names the endpoint and the start of the outage | (the condition is removed once a result is recorded, the config is marked Failed, or a target conflict is recorded; the EndpointUnreachable report is removed when the provider answers again) |
+| `ApplyDeferred` | the dispatches cannot apply now and are repeated: another apply run holds the guest lock on the router (reason ApplyBusy), the vrouter-daemon or its connection is not available (reason DaemonUnavailable), or the outcome of the last vrouter-daemon apply is unconfirmed (reason ApplyUnconfirmed); the message holds the last error, lastTransitionTime is since when. Reason EndpointUnreachable: the Proxmox API, the remote API server or the vrouter-daemon address of the target does not answer (§2.5); the message names the endpoint, the start of the outage and its cause | (the condition is removed once a result is recorded, the config is marked Failed, or a target conflict is recorded; the EndpointUnreachable report is removed when the provider answers again, with any answer, an error too) |
 | `Applied` | phase=Applied (for the generation the exec was dispatched for) | phase=Failed (reasons ConfigFailed, ApplyTimeout, ConfigTooLarge, TransferFailed, ApplyRejected, ApplyUnconfirmed), phase=Pending for a repeated dispatch (reasons ApplyBusy, DaemonUnavailable, ApplyUnconfirmed), phase=Pending while the endpoint of the target does not answer (reason EndpointUnreachable), an apply for a new generation/reboot has just been dispatched (phase=Applying), CheckReady failed on a config that was previously Applied (phase resets to Pending, reason=RouterNotReady), or an older VRouterConfig uses the same target (phase=Pending, reason=TargetConflict) |
 
 #### One VRouterConfig per target
@@ -1003,10 +1010,16 @@ kubectl wait --for=condition=Applied vrouterconfig/myconfig --timeout=60s
    → failure: Synced=False, reason=FetchFailed (write "record failed
      sync"), then vmRunning=false on every running target of the cluster
      (write "mark VM stopped after a failed sync"); requeue(syncInterval)
-   → every endpoint held or without an answer (§2.5): the same, with
-     reason=EndpointUnreachable and a message that names the endpoint and
-     the start of the outage, not the last error, so it changes once per
-     outage and a sync in the outage writes only its attempt time
+   → every endpoint without an answer (§2.5): the same, with
+     reason=EndpointUnreachable and a message that names the endpoint, the
+     start of the outage and its cause, not the last error, so it changes
+     once per outage
+   → every endpoint held, so the sync sent no request: Synced=False with
+     reason=EndpointUnreachable as above, and the targets keep vmRunning:
+     a skipped sync learned nothing about the VMs. A sync in the outage
+     writes only its attempt time
+   → an endpoint answers again with an error: reason=FetchFailed replaces
+     EndpointUnreachable
 
 4. List all VRouterTargets referencing this ProxmoxCluster (clusterRef.name == cluster.Name)
    For each target:
@@ -1226,7 +1239,9 @@ One pod exec of a QGA command took about 0.15 s in CI (`kubectl exec` from the r
 3. running, err := prov.IsVMRunning(ctx)
    → *endpoint.UnreachableError (§2.5) → debug log only,
      requeue(min(RetryAt - now, 60s)), no error; status.vmRunning is left
-     at its last value
+     at its last value, also for a poll that the gate skipped. This poll is
+     the probe of the endpoint (provider.Options.EndpointProbes): the
+     VRouterConfig controller does not probe
    → error → log + requeue(60s); status.vmRunning is left at its last value
    → success → each provider treats "VM not found" as a clean stopped
      result rather than an error: KubeVirt reports false when the
