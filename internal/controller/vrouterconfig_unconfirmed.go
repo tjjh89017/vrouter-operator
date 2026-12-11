@@ -19,6 +19,7 @@ package controller
 import (
 	"sync"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
@@ -64,11 +65,19 @@ type dispatchCounts struct {
 type unconfirmedRecord struct {
 	generation int64
 	count      int
+	// lastStart is the start time of the exec of the last counted dispatch,
+	// when known.
+	lastStart *metav1.Time
 }
 
 // add counts one unconfirmed dispatch of the generation recorded in the
 // status of cfg, and returns the count for it.
 func (u *dispatchCounts) add(cfg *vrouterv1.VRouterConfig) int {
+	return u.addStarted(cfg, nil)
+}
+
+// addStarted is add for a dispatch whose exec started at started.
+func (u *dispatchCounts) addStarted(cfg *vrouterv1.VRouterConfig, started *metav1.Time) int {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.records == nil {
@@ -81,8 +90,19 @@ func (u *dispatchCounts) add(cfg *vrouterv1.VRouterConfig) int {
 		rec = unconfirmedRecord{generation: generation}
 	}
 	rec.count++
+	rec.lastStart = started
 	u.records[key] = rec
 	return rec.count
+}
+
+// rebootSinceLast reports whether reboot is later than the start of the exec
+// of the last counted dispatch of cfg. The generation is not compared: a
+// count of another generation is not used, so forgetting it changes nothing.
+func (u *dispatchCounts) rebootSinceLast(cfg *vrouterv1.VRouterConfig, reboot *metav1.Time) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	rec, ok := u.records[k8stypes.NamespacedName{Namespace: cfg.Namespace, Name: cfg.Name}]
+	return ok && rec.lastStart != nil && reboot != nil && reboot.After(rec.lastStart.Time)
 }
 
 // count returns the count of the generation recorded in the status of cfg,

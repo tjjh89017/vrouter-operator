@@ -213,3 +213,54 @@ func TestLostResult_DeleteRemovesCount(t *testing.T) {
 		t.Fatalf("%d lost records after the delete, want 0", r.lost.len())
 	}
 }
+
+// A Proxmox guest reboots during each apply, and the target records each
+// reboot only after the next dispatch. Each lost result has a reboot after
+// the start of its exec as its cause, so the count starts again at each
+// poll, and the healthy router never ends in Failed.
+func TestLostResult_LateRecordedRebootStartsAgain(t *testing.T) {
+	r, cl, target, clock := lostResultSetup(t)
+	target.Spec.Provider.Type = vrouterv1.ProviderProxmox
+	prov := &losingProvider{lose: 1 << 30}
+	var pending *metav1.Time
+	for i := 0; i < 50; i++ {
+		cur := fetchConfig(t, cl, "c1")
+		if cur.Status.Phase == vrouterv1.PhaseFailed {
+			t.Fatalf("Failed after %d dispatches: %s", prov.dispatches, cur.Status.Message)
+		}
+		if w := r.dispatchWait(cur); w > 0 {
+			*clock = clock.Add(w)
+			continue
+		}
+		wasIdle := cur.Status.ExecPID == 0
+		res, err := r.dispatchOrPoll(t.Context(), cur, prov, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wasIdle && fetchConfig(t, cl, "c1").Status.ExecPID != 0 {
+			if pending != nil {
+				target.Status.LastRebootTime = pending
+			}
+			rt := metav1.NewTime(clock.Add(500 * time.Millisecond))
+			pending = &rt
+		}
+		*clock = clock.Add(max(res.RequeueAfter, time.Second))
+	}
+	if prov.dispatches <= maxLostResults {
+		t.Fatalf("%d dispatches, want more than %d", prov.dispatches, maxLostResults)
+	}
+}
+
+// A reboot recorded before the lost execs started explains none of them: the
+// bound still ends the generation in Failed.
+func TestLostResult_EarlierRebootDoesNotStartAgain(t *testing.T) {
+	r, cl, target, clock := lostResultSetup(t)
+	target.Spec.Provider.Type = vrouterv1.ProviderProxmox
+	earlier := metav1.NewTime(clock.Add(-time.Hour))
+	target.Status.LastRebootTime = &earlier
+	prov := &losingProvider{lose: 1 << 30}
+	got := lostLoop(t, r, cl, prov, target, clock, never)
+	if prov.dispatches != maxLostResults || got.Status.Phase != vrouterv1.PhaseFailed {
+		t.Fatalf("%d dispatches, phase %s; want %d and Failed", prov.dispatches, got.Status.Phase, maxLostResults)
+	}
+}
