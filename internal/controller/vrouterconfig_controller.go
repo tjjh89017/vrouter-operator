@@ -662,8 +662,7 @@ func (r *VRouterConfigReconciler) requestReapply(ctx context.Context, active *vr
 	reapply.Status.ObservedGeneration = 0
 	if reapply.Status.ExecPID == 0 {
 		reapply.Status.Phase = vrouterv1.PhasePending
-		reapply.Status.Message = "a younger VRouterConfig of the target ran on the router; " +
-			"this configuration is applied again"
+		reapply.Status.Message = reapplyRequestedMessage
 		meta.SetStatusCondition(&reapply.Status.Conditions, metav1.Condition{
 			Type:               vrouterv1.ConditionApplied,
 			Status:             metav1.ConditionFalse,
@@ -979,6 +978,11 @@ func (r *VRouterConfigReconciler) handleLostResult(ctx context.Context, cfg *vro
 	return ctrl.Result{RequeueAfter: applyRetryInterval}, nil
 }
 
+// reapplyRequestedMessage is the status message of a config with reason
+// ReapplyRequested.
+const reapplyRequestedMessage = "a younger VRouterConfig of the target ran on the router; " +
+	"this configuration is applied again"
+
 // reasonResultLost is the Applied=False reason for a generation whose
 // result was lost on maxLostResults dispatches.
 const reasonResultLost = "ResultLost"
@@ -1003,6 +1007,24 @@ func setExecResult(c *vrouterv1.VRouterConfig, status *providertypes.ExecStatus,
 	// failure even when ExitCode == 0. Succeeded also rejects a script that a
 	// signal ended: it has no exit code, and its output may stop before any
 	// failure marker.
+	// observedGeneration 0 with a result means that requestReapply ran while
+	// this script was in flight: a younger config of the target may run on
+	// the router after it, so a success does not show Applied. The config
+	// stays Pending with the reason of the request, and the generation check
+	// dispatches it again.
+	if status.Succeeded() && !markerFailed && c.Status.ObservedGeneration == 0 {
+		c.Status.Phase = vrouterv1.PhasePending
+		c.Status.LastAppliedTime = &now
+		c.Status.Message = reapplyRequestedMessage
+		meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
+			Type:               vrouterv1.ConditionApplied,
+			Status:             metav1.ConditionFalse,
+			Reason:             reasonReapplyRequested,
+			Message:            c.Status.Message,
+			ObservedGeneration: c.Generation,
+		})
+		return
+	}
 	if status.Succeeded() && !markerFailed {
 		c.Status.Phase = vrouterv1.PhaseApplied
 		c.Status.LastAppliedTime = &now
