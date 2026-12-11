@@ -102,7 +102,7 @@ This is a **kubebuilder/operator-sdk** operator (Go module: `github.com/tjjh8901
 | `api/v1/` | CRD type definitions (flat, no subfolders) |
 | `internal/controller/` | Reconcilers for all 6 CRDs |
 | `internal/webhook/v1/` | Defaulting + validating webhooks for all 6 CRDs |
-| `internal/provider/` | Provider interface (`types/`), factory (`provider.go`), KubeVirt impl (`kubevirt/`), Proxmox impl (`proxmox/`), vrouter-daemon gRPC impl (`daemon/`), shared QGA constants (`qga/`) |
+| `internal/provider/` | Provider interface (`types/`), factory (`provider.go`), KubeVirt impl (`kubevirt/`), Proxmox impl (`proxmox/`), vrouter-daemon gRPC impl (`daemon/`), shared QGA constants (`qga/`), endpoint state shared by the providers (`endpoint/`) |
 | `config/` | Kustomize manifests (CRDs, RBAC, webhook config) |
 | `cmd/main.go` | Manager entrypoint; registers all controllers and webhooks |
 
@@ -126,6 +126,8 @@ Writes: every controller reads from the informer cache and writes with `Update` 
 - **ProxmoxClusterController**: polls each ProxmoxCluster once per `syncInterval` and writes `proxmoxNode`, `lastRebootTime` (and `vmRunning=false` when Proxmox is unreachable) into the status of its Proxmox targets. It records `status.lastAttemptTime` before each poll; that time, not the requeue, holds back the reconciles that its own writes queue. Upgrade the CRDs with the operator: with an older ProxmoxCluster CRD the API server drops `status.lastAttemptTime` on every write, and the wait falls back to `lastSyncTime` alone.
 - **VRouterTargetController**: asks `IsVMRunning` every 60 s and writes `status.vmRunning`, and for a remote KubeVirt target also `status.bootID` and `status.lastRebootTime`. Its `For` watch passes only creates and spec changes, so status writes do not start it.
 - **VRouterController**: `onChange` first applies the one-config-per-target rule (only the oldest VRouterConfig of a VRouterTarget is dispatched; the others get `Applied=False`, reason `TargetConflict`, and no provider call), then runs CheckReady → generation-based apply → poll execPID. `phase` is display-only; `observedGeneration`+`execPID` drive control flow. `Applied` condition enables `kubectl wait`. Failed has no auto-retry, with one exception: a younger config of the same target that ran on the router and then stops for the conflict resets `observedGeneration` of the active config, so a Failed active config dispatches once more.
+
+Endpoint state: `cmd/main.go` creates one `endpoint.Registry` and passes it to the VRouterConfig, VRouterTarget and ProxmoxCluster controllers and to the remote KubeVirt client cache. A Proxmox API, a remote API server (experimental) or a vrouter-daemon address that does not answer is held: calls to it fail at once with `*endpoint.UnreachableError` until one probe call answers (hold 15 s, doubling to 2 min). A controller that gets this error returns no error and requeues at the retry time, so one dead endpoint does not hold the single reconcile worker for each object behind it. VRouterConfig reports it as phase `Pending` with reason `EndpointUnreachable` and never judges an apply in flight while its endpoint does not answer. An answer of any kind (an HTTP error status, a TLS failure, a gRPC status other than `Unavailable`/`DeadlineExceeded`) is not an outage and keeps its error. See `docs/SPEC.md §2.5`.
 
 ### Webhooks
 

@@ -20,8 +20,9 @@ import "time"
 
 // LocalExecTimeout bounds each pod exec into a virt-launcher pod of the
 // operator's own cluster. Each exec runs one short guest agent command; the
-// longest is one guest-file-write of the largest part of an apply transfer,
-// about 96 KiB, which a working node writes in well under a second. Without
+// longest is one guest-file-write of an apply script, a command of at most
+// maxArgStrlen (128 KiB), which a working node writes in well under a
+// second. Without
 // a bound, an exec whose node or API server stops answering holds the
 // reconcile worker until the connection breaks, with no upper limit. The
 // value is the bound of a remote exec.

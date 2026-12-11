@@ -83,6 +83,8 @@ type BootIdentifier interface {
 
 Only the KubeVirt provider implements it, and only VRouterTargetController uses it, for a VM in a remote KubeVirt cluster (§7.6, experimental).
 
+A provider call that cannot reach the API, API server or daemon behind it returns an `*endpoint.UnreachableError` (§2.5). The controllers treat it as "no answer", not as a result.
+
 There is no separate `WriteFile` step on the interface: each provider's `ExecScript` renders the internal script (§7.4) from the raw `config`/`commands`/`save` it is given, then writes and executes it via QGA (KubeVirt, Proxmox) or hands the raw config to the remote agent to render and run (vrouter-daemon, §9.8) — script rendering is a provider-internal concern, not something the controller does upfront. The script file (a new `/root/vrouter-apply-<random>.sh` per dispatch, §7.4), the compressed part files that carry it, and the start command (a fixed `/bin/sh` program that rebuilds the script, checks its sha256 and runs `/bin/vbash`, §7.5) are chosen inside the KubeVirt/Proxmox providers.
 
 ### 2.3 KubeVirt Provider (Default)
@@ -93,7 +95,7 @@ Uses a client-go pod exec into the virt-launcher pod to run QGA commands. No lib
 
 - **Minimum Kubernetes version: 1.30**, for the operator's own cluster (local KubeVirt targets) and for every remote cluster. The API server serves the v5 protocol through the feature gate `TranslateStreamCloseWebsocketRequests`: alpha and off by default in 1.29, beta and on by default in 1.30, GA and locked on in 1.38 (source: `test/compatibility_lifecycle/reference/versioned_feature_list.yaml` in kubernetes/kubernetes, tags v1.35.0 and v1.37.0 for alpha/beta, the master branch and the v1.38.0 release candidates for GA). A cluster that is older, or that turns the gate off, fails every exec.
 - **Unsupported protocol error**: such a server rejects the upgrade with a 400 Bad Request that is not a JSON API status (the kubelet stream server's plain-text "requested protocol(s) are not supported"), or completes it with an older subprotocol. The provider wraps exactly these failures so the error says that pod exec needs the v5 WebSocket exec protocol (Kubernetes 1.30 or later, `TranslateStreamCloseWebsocketRequests` on). It recognizes them in the forms client-go reports: an "invalid protocol" subprotocol mismatch, a plain-text 400 body that client-go parses as an empty status (code 0, no reason), or a non-status cause that names "(400 Bad Request)" and whose body after it does not start with `{`. Every JSON API status, including a 400 whose body is longer than the 1024 bytes that the WebSocket client keeps and so cannot be decoded, and a 400 such as "cannot exec into a container in a completed pod", and every other failure, such as a 403 Forbidden or a proxy's 502, is returned unchanged, so it is not mistaken for an old cluster.
-- **Deadline**: the local exec has no deadline of its own. The remote exec is bounded by `kubevirt.RemoteExecTimeout` (§9.6.1).
+- **Deadline**: the local exec is bounded by `kubevirt.LocalExecTimeout` (30s). The longest legitimate local exec is the `guest-file-write` of an apply script, one virsh argument of at most 128 KiB (§7.5), which takes well under a second; without a bound an exec on a hung guest agent had no upper limit. The remote exec is bounded by `kubevirt.RemoteExecTimeout` (§9.6.1).
 
 The VM can run in the operator's own cluster (the default) or in a remote KubeVirt cluster that `spec.provider.kubevirt.kubeconfig` selects (§9.6). Both cases share one code path: `provider.New` builds a `kubevirt.Clients` set (a reader for the VMI Get and the virt-launcher Pod List, plus a clientset and `rest.Config` for the pod exec) and passes it to `kubevirt.New`.
 
@@ -127,7 +129,34 @@ The provider keeps the VMI that `IsVMRunning` read and the pod it selected for t
 
 Uses Proxmox REST API to execute QGA commands on remote Proxmox nodes. API credentials and endpoints are managed by a `ProxmoxCluster` CRD; `VRouterTarget` references the cluster via `spec.provider.proxmox.clusterRef`. Supports endpoint failover (tries endpoints in order).
 
-HTTP client: the operator keeps two shared Proxmox API clients for the life of the process, one that verifies TLS certificates and one for `insecureSkipTLSVerify: true` (`proxmox.HTTPClient` in `internal/provider/proxmox/httpclient.go`). The Proxmox provider and the ProxmoxClusterController pick one of the two from the cluster's current `insecureSkipTLSVerify` on every reconcile, so a change to that field or to `endpoints` takes effect at the next reconcile. Both clients use a 30s per-request timeout and the proxy settings from the environment. Reusing them lets every reconcile reuse pooled keep-alive connections instead of opening a new TLS connection per reconcile. The clients hold no credentials and no cookie jar: every request carries its own cluster's API token in the `Authorization` header, so clusters that share an endpoint can share a pooled connection but never each other's token. The two clients never share a connection pool, so a connection set up without certificate verification is never reused for a cluster that requires it. The pool is bounded: at most 16 idle connections per endpoint and 100 in total per client, and an idle connection closes after 90s, so endpoints of deleted clusters do not accumulate.
+HTTP client: the operator keeps two shared Proxmox API clients for the life of the process, one that verifies TLS certificates and one for `insecureSkipTLSVerify: true` (`proxmox.HTTPClient` in `internal/provider/proxmox/httpclient.go`). The Proxmox provider and the ProxmoxClusterController pick one of the two from the cluster's current `insecureSkipTLSVerify` on every reconcile, so a change to that field or to `endpoints` takes effect at the next reconcile. Both clients use a 30s per-request timeout and the proxy settings from the environment. The controllers wrap the shared transport with the endpoint gate (§2.5, `proxmox.GatedHTTPClient`), which then applies the 30s timeout itself. An endpoint that does not answer is skipped at once, and the next endpoint is tried; when every endpoint is held, the error is an `*endpoint.UnreachableError` with the earliest retry time. An answer of an endpoint (an HTTP error status, an authentication error, a TLS failure) keeps its own error, also when another endpoint is held. Reusing them lets every reconcile reuse pooled keep-alive connections instead of opening a new TLS connection per reconcile. The clients hold no credentials and no cookie jar: every request carries its own cluster's API token in the `Authorization` header, so clusters that share an endpoint can share a pooled connection but never each other's token. The two clients never share a connection pool, so a connection set up without certificate verification is never reused for a cluster that requires it. The pool is bounded: at most 16 idle connections per endpoint and 100 in total per client, and an idle connection closes after 90s, so endpoints of deleted clusters do not accumulate.
+
+### 2.5 Endpoint State
+
+Each controller has one reconcile worker. An endpoint that accepts connections and never answers held that worker for the full timeout of each call (10s for a TLS handshake, 30s for a request, 20s for a gRPC connect), once for every object behind it, one after the other. With 20 configs behind one silent Proxmox API, a config behind a working API waited up to 600s each time it was queued, and the configs behind the dead API backed off to 1000s with "Reconciler error" lines. The endpoint state (`internal/provider/endpoint`) makes a dead endpoint cost about one timeout per hold.
+
+`cmd/main.go` creates one `endpoint.Registry` and gives it to the VRouterConfig, VRouterTarget and ProxmoxCluster controllers and to the remote KubeVirt client cache, so a failure that one controller sees spares the others. The state is in memory only; an operator restart forgets it, which costs one timeout per dead endpoint.
+
+| Provider | Endpoint key | Gated calls |
+|----------|--------------|-------------|
+| Proxmox | `scheme://host:port` of each entry of `ProxmoxCluster.spec.endpoints` | every API request of the provider and of the ProxmoxCluster sync |
+| KubeVirt, remote (experimental) | `scheme://host:port` of the kubeconfig server | every request of the remote clients, also the WebSocket upgrade of a pod exec (a `wss` URL has the key of its `https` URL) |
+| vrouter-daemon | `grpc://<address>` | `IsConnected` of `IsVMRunning`; `ApplyConfig` is not gated |
+| KubeVirt, local | none | none: the operator's own API server; the local exec has a 30s deadline (§2.3) |
+
+**Outcome of a call.**
+
+- No answer (Failed): no connection (refused, DNS failure, TLS handshake timeout), a connection reset, a protocol upgrade without an answer, a request that waited at least nine tenths of its request timeout, and for the daemon gRPC `Unavailable` or `DeadlineExceeded` of `IsConnected` (bounded at 5s).
+- Answer (Reached): any HTTP response, also 4xx and 5xx; a TLS failure that the server caused (a certificate that is not trusted, a TLS alert, a record that is not TLS); a refused exec upgrade; any other gRPC status. The error of an answer is returned unchanged, with its present message and handling.
+- Unknown: a call that the caller canceled, and a request on an open connection that a shorter deadline of the caller ended (for example the 10s guest uptime read of a sync on a slow guest agent). It changes nothing.
+
+**Hold.** The first Failed call holds the endpoint for `endpoint.HoldInitial` (15s, half the longest call timeout). While it is held, every call to it fails at once with an `*endpoint.UnreachableError` and sends nothing. After the hold, one call is the probe; the other calls still fail at once until the probe ends, for at most `endpoint.ProbeLease` (45s, longer than the longest gated call, so a probe that never reports its end does not block the endpoint for ever). A failed probe doubles the hold, up to `endpoint.HoldMax` (2 min, two VRouterTarget polls). A probe canceled by its caller lets the next call probe at once. Any Reached outcome, probe or not, ends the outage. A call that started before the hold and fails late does not move the hold.
+
+The error names the endpoint, the start of the outage (`Since`, fixed for the outage) and the retry time (`RetryAt`), and wraps the error of the call that did not reach it. `errors.Is(err, endpoint.ErrUnreachable)` is true for it.
+
+**Logs.** One info line when an endpoint is held ("endpoint unreachable; calls to it fail at once until the next probe"), one per failed probe ("endpoint probe failed; ..."), and one when it answers again ("endpoint reachable again", with `downFor`). A held call logs per object only at debug level (`-v=1`).
+
+**Controllers.** VRouterConfigController (§7.2) waits without an error and without a judgment of an apply in flight; VRouterTargetController (§7.6) keeps `vmRunning` and polls again at the retry time; ProxmoxClusterController (§7.3) reports reason `EndpointUnreachable`. No controller returns the error to the manager, so the rate limiter does not back off: a config is reconciled again at most `HoldMax` plus one requeue after its endpoint answers.
 
 ---
 
@@ -741,6 +770,21 @@ onChange():
        stops answering ready checks (commonly a mid-reboot window). If phase
        was not Applied, status is left untouched (nothing to invalidate).
        Either way, requeue(10s); this is not treated as a reconcile error.
+     CheckReady runs under a 60s deadline (checkReadyTimeout: a ping and two
+     short guest commands take a few seconds; their polls have no end of
+     their own). A check that runs out of time takes this same path.
+
+  Endpoint not reachable (steps 2, 3, 4 and 7): a provider call that
+  returns an *endpoint.UnreachableError (§2.5) ends the reconcile with
+  requeue(max(RetryAt - now, 1s)) and no error. It is no decision about the
+  config: an exec in flight keeps execPID, phase Applying and
+  execStartedTime, and its apply timeout is judged only on an answer; no
+  retry hold and no unconfirmed count changes. A config that would
+  dispatch (no exec in flight, and a new generation or an unhandled reboot)
+  is reported once per outage: phase=Pending, ApplyDeferred=True and
+  Applied=False, both reason EndpointUnreachable, message with the endpoint
+  and the start of the outage. The next answer of IsVMRunning removes the
+  report.
 
   4. if execPID > 0:
        GetExecStatus(execPID)
@@ -880,8 +924,8 @@ onDelete():
 
 | Condition type | Status=True | Status=False |
 |----------------|-------------|--------------|
-| `ApplyDeferred` | the dispatches cannot apply now and are repeated: another apply run holds the guest lock on the router (reason ApplyBusy), the vrouter-daemon or its connection is not available (reason DaemonUnavailable), or the outcome of the last vrouter-daemon apply is unconfirmed (reason ApplyUnconfirmed); the message holds the last error, lastTransitionTime is since when | (the condition is removed once a result is recorded, the config is marked Failed, or a target conflict is recorded) |
-| `Applied` | phase=Applied (for the generation the exec was dispatched for) | phase=Failed (reasons ConfigFailed, ApplyTimeout, ConfigTooLarge, TransferFailed, ApplyRejected, ApplyUnconfirmed), phase=Pending for a repeated dispatch (reasons ApplyBusy, DaemonUnavailable, ApplyUnconfirmed), an apply for a new generation/reboot has just been dispatched (phase=Applying), CheckReady failed on a config that was previously Applied (phase resets to Pending, reason=RouterNotReady), or an older VRouterConfig uses the same target (phase=Pending, reason=TargetConflict) |
+| `ApplyDeferred` | the dispatches cannot apply now and are repeated: another apply run holds the guest lock on the router (reason ApplyBusy), the vrouter-daemon or its connection is not available (reason DaemonUnavailable), or the outcome of the last vrouter-daemon apply is unconfirmed (reason ApplyUnconfirmed); the message holds the last error, lastTransitionTime is since when. Reason EndpointUnreachable: the Proxmox API, the remote API server or the vrouter-daemon address of the target does not answer (§2.5); the message names the endpoint and the start of the outage | (the condition is removed once a result is recorded, the config is marked Failed, or a target conflict is recorded; the EndpointUnreachable report is removed when the provider answers again) |
+| `Applied` | phase=Applied (for the generation the exec was dispatched for) | phase=Failed (reasons ConfigFailed, ApplyTimeout, ConfigTooLarge, TransferFailed, ApplyRejected, ApplyUnconfirmed), phase=Pending for a repeated dispatch (reasons ApplyBusy, DaemonUnavailable, ApplyUnconfirmed), phase=Pending while the endpoint of the target does not answer (reason EndpointUnreachable), an apply for a new generation/reboot has just been dispatched (phase=Applying), CheckReady failed on a config that was previously Applied (phase resets to Pending, reason=RouterNotReady), or an older VRouterConfig uses the same target (phase=Pending, reason=TargetConflict) |
 
 #### One VRouterConfig per target
 
@@ -959,6 +1003,10 @@ kubectl wait --for=condition=Applied vrouterconfig/myconfig --timeout=60s
    → failure: Synced=False, reason=FetchFailed (write "record failed
      sync"), then vmRunning=false on every running target of the cluster
      (write "mark VM stopped after a failed sync"); requeue(syncInterval)
+   → every endpoint held or without an answer (§2.5): the same, with
+     reason=EndpointUnreachable and a message that names the endpoint and
+     the start of the outage, not the last error, so it changes once per
+     outage and a sync in the outage writes only its attempt time
 
 4. List all VRouterTargets referencing this ProxmoxCluster (clusterRef.name == cluster.Name)
    For each target:
@@ -969,7 +1017,8 @@ kubectl wait --for=condition=Applied vrouterconfig/myconfig --timeout=60s
         (5s, absorbs uptime rounding and measurement skew) newer than the
         currently stored lastRebootTime
      c. If checkGuestUptime enabled:
-          Async exec `cat /proc/uptime` via QGA, poll with 10s timeout
+          Async exec `cat /proc/uptime` via QGA, under a 10s context
+          deadline (guestUptimeTimeout) for the exec and its polls
           If 0 < guest uptime ≤ 1.5 × syncInterval → derive bootTime and update
           lastRebootTime using the same rule as 4b (using the time the guest
           uptime value was actually read back, not the time the sync started,
@@ -1170,11 +1219,14 @@ One pod exec of a QGA command took about 0.15 s in CI (`kubectl exec` from the r
 ```
 1. Get VRouterTarget; NotFound → return (nothing to do)
 
-2. Build provider via provider.New(ctx, target, client, restConfig, kubeVirtClients) (§2.2, §9.6.1)
+2. Build provider via provider.New(ctx, target, client, provider.Options{...}) (§2.2, §9.6.1)
    → error (e.g. referenced Secret/ProxmoxCluster not yet available) →
      log + requeue(60s); status.vmRunning is left at its last value
 
 3. running, err := prov.IsVMRunning(ctx)
+   → *endpoint.UnreachableError (§2.5) → debug log only,
+     requeue(min(RetryAt - now, 60s)), no error; status.vmRunning is left
+     at its last value
    → error → log + requeue(60s); status.vmRunning is left at its last value
    → success → each provider treats "VM not found" as a clean stopped
      result rather than an error: KubeVirt reports false when the
@@ -1607,7 +1659,7 @@ type KubeconfigRef struct {
 
 **Remote timeouts.** The tenant chooses the remote server, and a blocked request holds a reconcile worker that targets in every namespace share, whatever the controller's worker count, so a server that accepts a connection and never answers must not hold it. The remote clients therefore carry these bounds (the local path has none of them, as before):
 
-- `rest.Config.Timeout` = 30s (`kubevirt.RemoteRequestTimeout`) bounds each API request, including the REST mapper's discovery requests, the VMI Get and the virt-launcher Pod List. It matches the Proxmox per-request HTTP timeout.
+- 30s (`kubevirt.RemoteRequestTimeout`) bounds each API request, including the REST mapper's discovery requests, the VMI Get and the virt-launcher Pod List. It matches the Proxmox per-request HTTP timeout. With the endpoint state (§2.5, the default in `cmd/main.go`) the gate in `rest.Config.WrapTransport` applies it; `rest.Config.Timeout` would set `http.Client.Timeout`, whose error text replaces the `*endpoint.UnreachableError`. Without the endpoint state it is `rest.Config.Timeout`.
 - 30s (`kubevirt.RemoteExecTimeout`) bounds each pod exec through a context deadline. `rest.Config.Timeout` does not apply to the exec stream. The exec uses WebSocket only (§2.3), and the deadline cancels it cleanly in every phase: the WebSocket dialer applies the deadline to the connect and the handshake, and after the upgrade the executor returns on the deadline and closes the connection. client-go's WebSocket heartbeat goroutine notices the closed connection at its next ping and exits within 5s; no goroutine stays behind. Each exec runs one short QGA command (one `virsh qemu-agent-command`), so 30s, the same bound as one Proxmox QGA API call, leaves ample margin.
 - 1 MiB (`kubevirt.RemoteExecOutputLimit`) bounds the bytes kept from each of stdout and stderr of a remote pod exec, so a server that completes the upgrade and streams output until the timeout cannot exhaust the operator's memory. Passing the limit stops the exec at once with a "pod exec output too large" error. The largest legitimate output is one `guest-exec-status` reply that carries the apply script's base64-encoded output, which stays far below 1 MiB for a router config commit. The local path has no output limit.
 - A consequence of the 1 MiB cap: base64 grows data by 4/3, so an apply script whose raw stdout and stderr together pass about 768 KiB makes the `guest-exec-status` reply pass the cap. On a remote cluster, every status poll for that exec then fails with the output-too-large error, and the VRouterConfig reaches Failed with reason ApplyTimeout once the apply timeout passes. Keep `commands` output small on remote targets.
@@ -1664,7 +1716,7 @@ The vrouter-daemon provider targets bare metal or any VM without KubeVirt or Pro
 
 "Unconfirmed" means the operator cannot know whether the agent ran the apply. The config goes back to Pending (reason ApplyUnconfirmed) and is dispatched again, at most 3 times in total for one generation; the third unconfirmed outcome marks it Failed (reason ApplyUnconfirmed) with a message that the router may have applied the configuration. The bound stops a loop such as a configuration that cuts the agent's management path: with the agent's rollback on disconnect, every dispatch applies it, loses the stream and rolls it back. The count is kept in memory per config and keyed on the generation alone: a spec change starts it again. It is not keyed on the reboot stamp of the dispatch, because a dispatch to a remote KubeVirt target stamps its own dispatch time, and such a key would start the count again on every retry. The count is removed after the status write of a recorded result, a Failed config or a target conflict (the config is no longer dispatched) succeeds, and when the config is deleted or no longer found; a failed write keeps it, so the next reconcile still counts the dispatches made so far. A reboot that dispatches an Applied or Failed config again therefore starts at zero. An operator restart loses the count, which allows more retries.
 
-The status message carries the gRPC code and the daemon's text, cut to 2048 bytes inside the message. The provider reports a retried failure as soon as its call ends. The controller then holds the next dispatch of the generation for 30 seconds (see "Retry interval"), which bounds the retries to one `ApplyConfig` call per config every 30 seconds; the rate does not grow, and for an unavailable daemon the retries do not end. The hold is set before the status write of the reset, so a reset lost to a write conflict keeps it. A daemon that also fails the `IsConnected` call of `IsVMRunning` stops the reconcile before the dispatch, and the controller's rate limiter backs off (exponential, up to 1000 seconds). The daemon API has no field that says whether the agent started the apply, so no daemon answer proves that an apply ran too long: the operator's reason ApplyTimeout comes only from its own 5-minute bound on an exec without a result, which a vrouter-daemon target reaches only with `timeoutSeconds` above 290. A retry cannot overlap a running apply, because the agent handles one apply at a time; the risk of a retry is a second run after the first.
+The status message carries the gRPC code and the daemon's text, cut to 2048 bytes inside the message. The provider reports a retried failure as soon as its call ends. The controller then holds the next dispatch of the generation for 30 seconds (see "Retry interval"), which bounds the retries to one `ApplyConfig` call per config every 30 seconds; the rate does not grow, and for an unavailable daemon the retries do not end. The hold is set before the status write of the reset, so a reset lost to a write conflict keeps it. `IsVMRunning` calls `IsConnected` under a 5s deadline (the server answers it from memory). `Unavailable` (a refused or lost connection) or `DeadlineExceeded` (no answer) of that call holds the daemon address (§2.5): the config waits with reason EndpointUnreachable, without a reconcile error and without a dispatch. Any other status of `IsConnected` is an answer and is returned as a reconcile error, as before. A failure of `ApplyConfig` after the dispatch is DaemonUnavailable (table above), not EndpointUnreachable. The daemon API has no field that says whether the agent started the apply, so no daemon answer proves that an apply ran too long: the operator's reason ApplyTimeout comes only from its own 5-minute bound on an exec without a result, which a vrouter-daemon target reaches only with `timeoutSeconds` above 290. A retry cannot overlap a running apply, because the agent handles one apply at a time; the risk of a retry is a second run after the first.
 
 **Exec handles.** The handle that `ExecScript` returns names an entry of an in-memory registry of the operator process. Each process starts its handle counter at a random value from `crypto/rand`, at least 2^32 and below 2^32 + 2^51, so a handle stays below 2^53 and a JSON client reads `status.execPID` without loss, and a handle that an earlier process stored in a status does not name an entry of the new process. Each entry also keeps the agent ID and the daemon address of its apply: `GetExecStatus` for a handle that this process did not give out, or gave out for an apply to another agent or address, reports a lost result (`ErrExecResultLost`) and leaves the entry for its own target. An entry whose call has ended is removed 30 minutes later if no poll read it (a config deleted during the apply, a dropped handle, a lost dispatch record); the time is longer than the 5-minute apply timeout plus the poll interval and the 1000-second maximum backoff of the controller. The removal runs at each `ExecScript` and `GetExecStatus` call.
 
