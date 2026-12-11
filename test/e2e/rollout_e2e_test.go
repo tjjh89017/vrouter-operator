@@ -124,7 +124,7 @@ var _ = Describe("VRouterBinding serial rollout", Ordered, Label("rollout-e2e"),
 	)
 
 	BeforeAll(func() {
-		if E2ECluster != "k3s" {
+		if utils.E2ECluster != "k3s" {
 			Skip("rollout-e2e requires E2E_CLUSTER=k3s (real KubeVirt + KVM); skipping on the default Kind suite")
 		}
 
@@ -142,7 +142,7 @@ var _ = Describe("VRouterBinding serial rollout", Ordered, Label("rollout-e2e"),
 		// make deploy are idempotent kubectl applies, so this is harmless even
 		// if the kubevirt-e2e spec already deployed the operator in the same
 		// job run.
-		DeployOperator()
+		utils.DeployOperator()
 
 		launcherPodA = bootRouterVM(kvNamespace, vmNameA, routerContainerDisk)
 		launcherPodB = bootRouterVM(kvNamespace, vmNameB, routerContainerDisk)
@@ -153,7 +153,7 @@ var _ = Describe("VRouterBinding serial rollout", Ordered, Label("rollout-e2e"),
 	JustAfterEach(dumpKubeVirtDiagnosticsOnFailure)
 
 	AfterAll(func() {
-		if E2ECluster != "k3s" {
+		if utils.E2ECluster != "k3s" {
 			return
 		}
 		By("sweeping up any rollout-e2e bindings/templates/targets/configs left behind")
@@ -187,13 +187,13 @@ var _ = Describe("VRouterBinding serial rollout", Ordered, Label("rollout-e2e"),
 		})
 
 		By("creating the template, two targets (hostA/hostB), and a WaitForApplied binding over both")
-		Expect(ApplyManifest(vrouterTemplateManifest(happyTemplateName, kvNamespace))).
+		Expect(utils.ApplyManifest(vrouterTemplateManifest(happyTemplateName, kvNamespace))).
 			To(Succeed(), "Failed to create the VRouterTemplate")
-		Expect(ApplyManifest(vrouterTargetWithParamsManifest(happyTargetAName, kvNamespace, vmNameA, happyHostnameA))).
+		Expect(utils.ApplyManifest(vrouterTargetWithParamsManifest(happyTargetAName, kvNamespace, vmNameA, happyHostnameA))).
 			To(Succeed(), "Failed to create target-a")
-		Expect(ApplyManifest(vrouterTargetWithParamsManifest(happyTargetBName, kvNamespace, vmNameB, happyHostnameB))).
+		Expect(utils.ApplyManifest(vrouterTargetWithParamsManifest(happyTargetBName, kvNamespace, vmNameB, happyHostnameB))).
 			To(Succeed(), "Failed to create target-b")
-		Expect(ApplyManifest(vrouterBindingManifest(happyBindingName, kvNamespace, happyTemplateName,
+		Expect(utils.ApplyManifest(vrouterBindingManifest(happyBindingName, kvNamespace, happyTemplateName,
 			[]string{happyTargetAName, happyTargetBName},
 			rolloutWaitForAppliedFragment("10s", "0s")))).
 			To(Succeed(), "Failed to create the binding")
@@ -210,8 +210,8 @@ var _ = Describe("VRouterBinding serial rollout", Ordered, Label("rollout-e2e"),
 		By("watching the rollout: at most one config Applying at once, frontier never outruns target-a's Applied status")
 		var sawProgressMessage bool
 		Consistently(func(g Gomega) {
-			phaseA := GetJSONPathTolerant(g, cfgA, "{.status.phase}")
-			phaseB := GetJSONPathTolerant(g, cfgB, "{.status.phase}")
+			phaseA := utils.GetJSONPathTolerant(g, cfgA, "{.status.phase}")
+			phaseB := utils.GetJSONPathTolerant(g, cfgB, "{.status.phase}")
 			applyingCount := 0
 			if phaseA == "Applying" {
 				applyingCount++
@@ -224,7 +224,7 @@ var _ = Describe("VRouterBinding serial rollout", Ordered, Label("rollout-e2e"),
 
 			frontier := getBindingField(g, happyBindingName, "{.status.rollout.lastUpdatedTarget}")
 			if frontier == happyTargetBName {
-				appliedA := GetJSONPath(g, cfgA, `{.status.conditions[?(@.type=="Applied")].status}`)
+				appliedA := utils.GetJSONPath(g, cfgA, `{.status.conditions[?(@.type=="Applied")].status}`)
 				g.Expect(appliedA).To(Equal("True"),
 					"rollout frontier advanced to target-b while target-a's config is not yet Applied=True")
 			}
@@ -245,7 +245,7 @@ var _ = Describe("VRouterBinding serial rollout", Ordered, Label("rollout-e2e"),
 			g.Expect(status).To(Equal("True"), "Ready reason=%q message=%q", reason, message)
 			g.Expect(reason).To(Equal("ReconcileSucceeded"))
 			g.Expect(message).To(Equal("All 2 VRouterConfigs applied."))
-		}, ApplyTimeout, ApplyPoll).Should(Succeed())
+		}, utils.ApplyTimeout, utils.ApplyPoll).Should(Succeed())
 
 		By("verifying both guests reflect their applied hostnames via QGA")
 		expectGuestHostname(kvNamespace, launcherPodA, qgaDomainA, happyHostnameA)
@@ -263,15 +263,15 @@ var _ = Describe("VRouterBinding serial rollout", Ordered, Label("rollout-e2e"),
 		})
 
 		By("creating a template that sets eth0's address from a param, target-a with an INVALID address, target-b valid")
-		Expect(ApplyManifest(addressTemplateManifest(haltTemplateName, kvNamespace))).
+		Expect(utils.ApplyManifest(addressTemplateManifest(haltTemplateName, kvNamespace))).
 			To(Succeed(), "Failed to create the VRouterTemplate")
-		Expect(ApplyManifest(targetWithAddrParamManifest(haltTargetAName, kvNamespace, vmNameA, haltInvalidAddr))).
+		Expect(utils.ApplyManifest(targetWithAddrParamManifest(haltTargetAName, kvNamespace, vmNameA, haltInvalidAddr))).
 			To(Succeed(), "Failed to create target-a")
-		Expect(ApplyManifest(targetWithAddrParamManifest(haltTargetBName, kvNamespace, vmNameB, haltValidAddr))).
+		Expect(utils.ApplyManifest(targetWithAddrParamManifest(haltTargetBName, kvNamespace, vmNameB, haltValidAddr))).
 			To(Succeed(), "Failed to create target-b")
 
 		By("creating the binding (rollout WaitForApplied, targetRefs [target-a, target-b])")
-		Expect(ApplyManifest(vrouterBindingManifest(haltBindingName, kvNamespace, haltTemplateName,
+		Expect(utils.ApplyManifest(vrouterBindingManifest(haltBindingName, kvNamespace, haltTemplateName,
 			[]string{haltTargetAName, haltTargetBName},
 			rolloutWaitForAppliedFragment("10s", "0s")))).
 			To(Succeed(), "Failed to create the binding")
@@ -284,25 +284,25 @@ var _ = Describe("VRouterBinding serial rollout", Ordered, Label("rollout-e2e"),
 			g.Expect(status).To(Equal("False"), "Ready reason=%q message=%q", reason, message)
 			g.Expect(reason).To(Equal("RolloutHalted"))
 			g.Expect(message).To(ContainSubstring(cfgA))
-		}, failTimeout, ApplyPoll).Should(Succeed())
+		}, failTimeout, utils.ApplyPoll).Should(Succeed())
 
 		By("verifying target-b's generated config is never written while the rollout is halted")
 		Consistently(func(g Gomega) {
-			name := GetJSONPathTolerant(g, cfgB, "{.metadata.name}")
+			name := utils.GetJSONPathTolerant(g, cfgB, "{.metadata.name}")
 			g.Expect(name).To(BeEmpty(), "downstream VRouterConfig %q was written while the rollout is halted", cfgB)
 		}, 45*time.Second, 5*time.Second).Should(Succeed())
 
 		By("resuming: patching target-a's addr param to a valid value")
-		Expect(ApplyManifest(targetWithAddrParamManifest(haltTargetAName, kvNamespace, vmNameA, haltValidAddr))).
+		Expect(utils.ApplyManifest(targetWithAddrParamManifest(haltTargetAName, kvNamespace, vmNameA, haltValidAddr))).
 			To(Succeed(), "Failed to patch target-a")
 
 		By("verifying the rollout resumes: both generated configs reach Applied")
 		Eventually(func(g Gomega) {
-			appliedA := GetJSONPath(g, cfgA, `{.status.conditions[?(@.type=="Applied")].status}`)
-			appliedB := GetJSONPath(g, cfgB, `{.status.conditions[?(@.type=="Applied")].status}`)
+			appliedA := utils.GetJSONPath(g, cfgA, `{.status.conditions[?(@.type=="Applied")].status}`)
+			appliedB := utils.GetJSONPath(g, cfgB, `{.status.conditions[?(@.type=="Applied")].status}`)
 			g.Expect(appliedA).To(Equal("True"))
 			g.Expect(appliedB).To(Equal("True"))
-		}, ApplyTimeout, ApplyPoll).Should(Succeed())
+		}, utils.ApplyTimeout, utils.ApplyPoll).Should(Succeed())
 
 		By("verifying the binding settles Ready=True/ReconcileSucceeded")
 		Eventually(func(g Gomega) {
@@ -310,7 +310,7 @@ var _ = Describe("VRouterBinding serial rollout", Ordered, Label("rollout-e2e"),
 			reason := getBindingField(g, haltBindingName, `{.status.conditions[?(@.type=="Ready")].reason}`)
 			g.Expect(status).To(Equal("True"), "Ready reason=%q", reason)
 			g.Expect(reason).To(Equal("ReconcileSucceeded"))
-		}, ApplyTimeout, ApplyPoll).Should(Succeed())
+		}, utils.ApplyTimeout, utils.ApplyPoll).Should(Succeed())
 	})
 
 	// Item 5: FixedInterval stagger.
@@ -321,13 +321,13 @@ var _ = Describe("VRouterBinding serial rollout", Ordered, Label("rollout-e2e"),
 		})
 
 		By(fmt.Sprintf("creating template + targets + FixedInterval binding (waitInterval=%s)", fixedWaitInterval))
-		Expect(ApplyManifest(vrouterTemplateManifest(fixedTemplateName, kvNamespace))).
+		Expect(utils.ApplyManifest(vrouterTemplateManifest(fixedTemplateName, kvNamespace))).
 			To(Succeed(), "Failed to create the VRouterTemplate")
-		Expect(ApplyManifest(vrouterTargetWithParamsManifest(fixedTargetAName, kvNamespace, vmNameA, fixedHostnameA))).
+		Expect(utils.ApplyManifest(vrouterTargetWithParamsManifest(fixedTargetAName, kvNamespace, vmNameA, fixedHostnameA))).
 			To(Succeed(), "Failed to create target-a")
-		Expect(ApplyManifest(vrouterTargetWithParamsManifest(fixedTargetBName, kvNamespace, vmNameB, fixedHostnameB))).
+		Expect(utils.ApplyManifest(vrouterTargetWithParamsManifest(fixedTargetBName, kvNamespace, vmNameB, fixedHostnameB))).
 			To(Succeed(), "Failed to create target-b")
-		Expect(ApplyManifest(vrouterBindingManifest(fixedBindingName, kvNamespace, fixedTemplateName,
+		Expect(utils.ApplyManifest(vrouterBindingManifest(fixedBindingName, kvNamespace, fixedTemplateName,
 			[]string{fixedTargetAName, fixedTargetBName},
 			rolloutFixedIntervalFragment(fixedWaitInterval.String())))).
 			To(Succeed(), "Failed to create the binding")
@@ -339,7 +339,7 @@ var _ = Describe("VRouterBinding serial rollout", Ordered, Label("rollout-e2e"),
 			g.Expect(frontier).To(Equal(fixedTargetAName))
 			timeA = getBindingField(g, fixedBindingName, "{.status.rollout.lastUpdateTime}")
 			g.Expect(timeA).NotTo(BeEmpty())
-		}, ApplyTimeout, ApplyPoll).Should(Succeed())
+		}, utils.ApplyTimeout, utils.ApplyPoll).Should(Succeed())
 
 		By("waiting for the rollout frontier to advance to target-b after waitInterval")
 		var timeB string
@@ -348,7 +348,7 @@ var _ = Describe("VRouterBinding serial rollout", Ordered, Label("rollout-e2e"),
 			g.Expect(frontier).To(Equal(fixedTargetBName))
 			timeB = getBindingField(g, fixedBindingName, "{.status.rollout.lastUpdateTime}")
 			g.Expect(timeB).NotTo(BeEmpty())
-		}, ApplyTimeout, ApplyPoll).Should(Succeed())
+		}, utils.ApplyTimeout, utils.ApplyPoll).Should(Succeed())
 
 		By("asserting the stagger honored waitInterval, allowing a small scheduling tolerance")
 		tA, err := time.Parse(time.RFC3339, timeA)
@@ -401,22 +401,23 @@ var _ = Describe("VRouterBinding serial rollout", Ordered, Label("rollout-e2e"),
 		})
 
 		By("creating a direct VRouterTarget + VRouterConfig against vm-a")
-		Expect(ApplyManifest(vrouterTargetManifest(rebootTargetName, kvNamespace, vmNameA))).
+		Expect(utils.ApplyManifest(vrouterTargetManifest(rebootTargetName, kvNamespace, vmNameA))).
 			To(Succeed(), "Failed to create the VRouterTarget")
-		Expect(ApplyManifest(VRouterConfigManifest(rebootConfigName, kvNamespace, rebootTargetName, rebootHostname))).
+		Expect(utils.ApplyManifest(
+			utils.VRouterConfigManifest(rebootConfigName, kvNamespace, rebootTargetName, rebootHostname))).
 			To(Succeed(), "Failed to create the VRouterConfig")
 
 		By("waiting for the config to reach Applied and recording the Applied transition time")
 		var appliedTransitionBefore time.Time
 		Eventually(func(g Gomega) {
-			appliedStatus := GetJSONPath(g, rebootConfigName, `{.status.conditions[?(@.type=="Applied")].status}`)
+			appliedStatus := utils.GetJSONPath(g, rebootConfigName, `{.status.conditions[?(@.type=="Applied")].status}`)
 			g.Expect(appliedStatus).To(Equal("True"))
-			ts := GetJSONPath(g, rebootConfigName, `{.status.conditions[?(@.type=="Applied")].lastTransitionTime}`)
+			ts := utils.GetJSONPath(g, rebootConfigName, `{.status.conditions[?(@.type=="Applied")].lastTransitionTime}`)
 			g.Expect(ts).NotTo(BeEmpty())
 			parsed, err := time.Parse(time.RFC3339, ts)
 			g.Expect(err).NotTo(HaveOccurred())
 			appliedTransitionBefore = parsed
-		}, ApplyTimeout, ApplyPoll).Should(Succeed())
+		}, utils.ApplyTimeout, utils.ApplyPoll).Should(Succeed())
 		By("verifying the host-name landed in-guest before the VM is torn down")
 		expectGuestHostname(kvNamespace, launcherPodA, qgaDomainA, rebootHostname)
 
@@ -438,9 +439,9 @@ var _ = Describe("VRouterBinding serial rollout", Ordered, Label("rollout-e2e"),
 		// fail — surfacing that the reboot-recovery window was missed.
 		By("verifying the operator re-applies to the fresh guest: Applied re-transitions")
 		Eventually(func(g Gomega) {
-			appliedStatus := GetJSONPath(g, rebootConfigName, `{.status.conditions[?(@.type=="Applied")].status}`)
+			appliedStatus := utils.GetJSONPath(g, rebootConfigName, `{.status.conditions[?(@.type=="Applied")].status}`)
 			g.Expect(appliedStatus).To(Equal("True"))
-			ts := GetJSONPath(g, rebootConfigName, `{.status.conditions[?(@.type=="Applied")].lastTransitionTime}`)
+			ts := utils.GetJSONPath(g, rebootConfigName, `{.status.conditions[?(@.type=="Applied")].lastTransitionTime}`)
 			g.Expect(ts).NotTo(BeEmpty())
 			parsed, err := time.Parse(time.RFC3339, ts)
 			g.Expect(err).NotTo(HaveOccurred())
@@ -448,7 +449,7 @@ var _ = Describe("VRouterBinding serial rollout", Ordered, Label("rollout-e2e"),
 				"Applied condition never re-transitioned after vm-a was recreated "+
 					"(was %s, still %s) — the config was not re-applied",
 				appliedTransitionBefore, parsed)
-		}, ApplyTimeout, ApplyPoll).Should(Succeed())
+		}, utils.ApplyTimeout, utils.ApplyPoll).Should(Succeed())
 
 		By("verifying the host-name is re-applied into the freshly booted guest")
 		expectGuestHostname(kvNamespace, launcherPodA, qgaDomainA, rebootHostname)
@@ -489,7 +490,7 @@ func expectGuestHostname(ns, launcher, domain, hostname string) {
 		out, err := qgaGuestExec(ns, launcher, domain, "/bin/hostname")
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(strings.TrimSpace(out)).To(Equal(hostname))
-	}, ApplyTimeout, ApplyPoll).Should(Succeed())
+	}, utils.ApplyTimeout, utils.ApplyPoll).Should(Succeed())
 }
 
 // addressTemplateManifest renders a VRouterTemplate that sets eth0's

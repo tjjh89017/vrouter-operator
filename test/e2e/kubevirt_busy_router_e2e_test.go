@@ -92,9 +92,9 @@ func checkApplyRetriedWhileGuestLocked(guest busyRouterGuest) {
 		"another VRouterConfig of the target would block the config of this spec")
 
 	By("creating the VRouterTarget and a VRouterConfig, and waiting for the first apply")
-	Expect(ApplyManifest(vrouterTargetManifest(guest.target, guest.ns, guest.vmName))).
+	Expect(utils.ApplyManifest(vrouterTargetManifest(guest.target, guest.ns, guest.vmName))).
 		To(Succeed(), "Failed to create the VRouterTarget")
-	Expect(ApplyManifest(VRouterConfigManifest(configName, guest.ns, guest.target, oldHostname))).
+	Expect(utils.ApplyManifest(utils.VRouterConfigManifest(configName, guest.ns, guest.target, oldHostname))).
 		To(Succeed(), "Failed to create the VRouterConfig")
 	// The config is older than the config of the next spec. If it still
 	// existed, it would block that config, so the cleanup waits until the
@@ -124,7 +124,7 @@ func checkApplyRetriedWhileGuestLocked(guest busyRouterGuest) {
 	})
 
 	By("changing the host-name so that a new generation is dispatched while the lock is held")
-	Expect(ApplyManifest(VRouterConfigManifest(configName, guest.ns, guest.target, newHostname))).
+	Expect(utils.ApplyManifest(utils.VRouterConfigManifest(configName, guest.ns, guest.target, newHostname))).
 		To(Succeed(), "Failed to update the VRouterConfig")
 	var generation int64
 	Eventually(func(g Gomega) {
@@ -149,7 +149,7 @@ func checkApplyRetriedWhileGuestLocked(guest busyRouterGuest) {
 			To(BeTrue(), "Applied condition; %s", diag)
 		g.Expect(apimeta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionApplyDeferred)).
 			To(BeNil(), "the ApplyDeferred condition remains; %s", diag)
-	}, ApplyTimeout, 2*time.Second).Should(Succeed())
+	}, utils.ApplyTimeout, 2*time.Second).Should(Succeed())
 	_, _ = fmt.Fprintf(GinkgoWriter, "applied generation %d after the router was busy since %s\n",
 		generation, busySince.UTC().Format(time.RFC3339))
 
@@ -259,7 +259,7 @@ func waitConfigApplied(guest busyRouterGuest, configName, hostname string) {
 		g.Expect(apimeta.IsStatusConditionTrue(cfg.Status.Conditions, vrouterv1.ConditionApplied)).
 			To(BeTrue(), "Applied condition; %s", diag)
 		g.Expect(guestHostname(g, guest)).To(Equal(hostname))
-	}, ApplyTimeout, 2*time.Second).Should(Succeed())
+	}, utils.ApplyTimeout, 2*time.Second).Should(Succeed())
 }
 
 // readConfig reads the VRouterConfig in one call, so that every field of one
@@ -301,7 +301,7 @@ func configStatusText(cfg *vrouterv1.VRouterConfig) string {
 // countBusyLogLines counts the controller log lines of busy dispatches of
 // the config.
 func countBusyLogLines(configName string) int {
-	out, err := exec.Command("kubectl", "-n", OperatorNamespace, "logs",
+	out, err := exec.Command("kubectl", "-n", utils.OperatorNamespace, "logs",
 		"deployment/vrouter-operator-controller-manager", "-c", "manager").Output()
 	Expect(err).NotTo(HaveOccurred(), "read the controller log")
 	n := 0
@@ -387,14 +387,14 @@ func (h *guestLockHolder) release() {
 // qgaGuestSpawn starts a command in the guest through the guest agent and
 // returns its guest pid without waiting for it to exit.
 func qgaGuestSpawn(guest busyRouterGuest, path string, args ...string) (int64, error) {
-	payload, err := json.Marshal(GuestExecCommand{
+	payload, err := json.Marshal(utils.GuestExecCommand{
 		Execute:   "guest-exec",
-		Arguments: GuestExecArguments{Path: path, Arg: args},
+		Arguments: utils.GuestExecArguments{Path: path, Arg: args},
 	})
 	if err != nil {
 		return 0, fmt.Errorf("marshal guest-exec command: %w", err)
 	}
-	resp, err := VirshQGAOn("", guest.ns, guest.launcher, guest.domain, string(payload))
+	resp, err := utils.VirshQGAOn("", guest.ns, guest.launcher, guest.domain, string(payload))
 	if err != nil {
 		return 0, fmt.Errorf("guest-exec dispatch: %w", err)
 	}
@@ -416,7 +416,7 @@ func qgaGuestSpawn(guest busyRouterGuest, path string, args ...string) (int64, e
 // as pid has exited.
 func qgaGuestProcessExited(guest busyRouterGuest, pid int64) (bool, error) {
 	statusPayload := fmt.Sprintf(`{"execute":"guest-exec-status","arguments":{"pid":%d}}`, pid)
-	resp, err := VirshQGAOn("", guest.ns, guest.launcher, guest.domain, statusPayload)
+	resp, err := utils.VirshQGAOn("", guest.ns, guest.launcher, guest.domain, statusPayload)
 	if err != nil {
 		return false, fmt.Errorf("guest-exec-status: %w", err)
 	}
@@ -502,7 +502,7 @@ func (w *phaseWatch) history() string {
 func dumpBusyRouterDiagnostics(guest busyRouterGuest, configName string, watch *phaseWatch) {
 	_, _ = fmt.Fprintf(GinkgoWriter, "===== busy-router diagnostics =====\n")
 	_, _ = fmt.Fprintf(GinkgoWriter, "phase history: %s\n", watch.history())
-	DumpKubectl("-n", guest.ns, "get", "vrouterconfig", configName, "-o", "yaml")
+	utils.DumpKubectl("-n", guest.ns, "get", "vrouterconfig", configName, "-o", "yaml")
 	out, err := qgaGuestExec(guest.ns, guest.launcher, guest.domain, "/bin/sh", "-c",
 		"ls -l "+guestApplyLockPath+" /root; echo '--- lslocks'; lslocks 2>&1; "+
 			"echo '--- /proc/locks'; cat /proc/locks; "+
