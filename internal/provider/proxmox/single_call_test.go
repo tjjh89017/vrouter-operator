@@ -35,8 +35,8 @@ import (
 )
 
 // updateSingleCall rewrites the recorded requests of the single call. The
-// recording comes from the code before transfers in parts existed, so that
-// the single call stays byte-equal to it.
+// request format comes from the code before transfers in parts existed; a
+// change of the apply script itself needs a new recording.
 var updateSingleCall = flag.Bool("update-single-call", false, "record the requests of the single call")
 
 // singleCallGolden holds the recorded requests of the single call.
@@ -118,8 +118,9 @@ func recordSingleCall(t *testing.T, config, commands string, save bool) []record
 }
 
 // should send a script that fits in one agent/file-write with exactly the
-// requests of the code before transfers in parts: the same file-write body
-// (raw content, no encode), the same path and the same /bin/vbash command.
+// recorded requests: the file-write body of the code before transfers in
+// parts (raw content, no encode), the same path and the same /bin/vbash
+// command.
 func TestExecScript_SingleCallMatchesRecordedRequests(t *testing.T) {
 	got := map[string][]recordedRequest{}
 	for name, c := range singleCallCases(t) {
@@ -159,5 +160,39 @@ func TestExecScript_SingleCallMatchesRecordedRequests(t *testing.T) {
 				t.Errorf("%s: request %d = %+v\nwant %+v", name, i+1, g[i], w[i])
 			}
 		}
+	}
+}
+
+// should send a script in the single call whose stale-file sweep also
+// removes part files, so that a part file that a late write of a failed
+// transfer left goes away on a router that later gets only small scripts.
+func TestExecScript_SingleCallScriptSweepsPartFiles(t *testing.T) {
+	var mu sync.Mutex
+	var contents []string
+	p, srv := newCachedNodeProvider(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/agent/file-write") {
+			var body struct {
+				Content string `json:"content"`
+				Encode  *int   `json:"encode"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.Encode != nil {
+				t.Errorf("file-write with encode=%d, want the single call without encode", *body.Encode)
+			}
+			mu.Lock()
+			contents = append(contents, body.Content)
+			mu.Unlock()
+		}
+		_, _ = w.Write([]byte(`{"data":{"pid":5}}`))
+	}))
+	defer srv.Close()
+	if _, err := p.ExecScript(t.Context(), "set system host-name r1", "", true); err != nil {
+		t.Fatalf("ExecScript: %v", err)
+	}
+	if len(contents) != 1 {
+		t.Fatalf("%d file-writes, want 1", len(contents))
+	}
+	if !strings.Contains(contents[0], "-o -path '/root/vrouter-apply-*.part'") {
+		t.Errorf("the single-call script does not sweep part files:\n%s", contents[0])
 	}
 }

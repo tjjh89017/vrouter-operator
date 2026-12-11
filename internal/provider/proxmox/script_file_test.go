@@ -211,13 +211,13 @@ func (f *fakeGuestFS) handler(t *testing.T) http.Handler {
 }
 
 // configForScript returns a config that renders, with no commands and save
-// on, to a transfer script of exactly size bytes. The config compresses poorly, so a
+// on, to a script of exactly size bytes. The config compresses poorly, so a
 // large one needs several parts.
 func configForScript(t *testing.T, size int) string {
 	t.Helper()
-	script, err := qga.RenderTransferScript("x", "", true)
+	script, err := qga.RenderScript("x", "", true)
 	if err != nil {
-		t.Fatalf("RenderTransferScript: %v", err)
+		t.Fatalf("RenderScript: %v", err)
 	}
 	n := size - (len(script) - 1)
 	b := make([]byte, 0, n)

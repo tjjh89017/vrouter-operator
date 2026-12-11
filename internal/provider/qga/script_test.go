@@ -282,3 +282,19 @@ func TestRenderScript_DelimiterIsUnpredictable(t *testing.T) {
 		t.Fatalf("delimiter is not unpredictable between renders: %q", delim1)
 	}
 }
+
+// should name the part files in the stale-file sweep of every rendered
+// script, next to the script files and the legacy file.
+func TestRenderScript_SweepsStalePartFiles(t *testing.T) {
+	for _, save := range []bool{true, false} {
+		out, err := RenderScript("system {\n    host-name router\n}", "", save)
+		if err != nil {
+			t.Fatalf("RenderScript: %v", err)
+		}
+		want := "find '/root' '/tmp' -maxdepth 1 -type f \\( -path '/root/vrouter-apply-*.sh'" +
+			" -o -path '/root/vrouter-apply-*.part' -o -path '/tmp/vrouter-apply.sh' \\) -mmin +60 -delete"
+		if !strings.Contains(string(out), want) {
+			t.Errorf("save=%v: the script has no sweep %q:\n%s", save, want, out)
+		}
+	}
+}

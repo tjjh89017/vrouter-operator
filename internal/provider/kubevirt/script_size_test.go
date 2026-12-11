@@ -32,7 +32,7 @@ import (
 // large one needs several writes.
 func configForScript(t *testing.T, size int) string {
 	t.Helper()
-	script, err := qga.RenderTransferScript("x", "", true)
+	script, err := qga.RenderScript("x", "", true)
 	if err != nil {
 		t.Fatalf("RenderScript: %v", err)
 	}
@@ -233,8 +233,7 @@ func TestExecScript_SmallScriptUsesOneWrite(t *testing.T) {
 	if !strings.Contains(ran, "set system host-name r1\n") {
 		t.Fatalf("the start ran %q, want the script with the config", ran)
 	}
-	// The script came as a transfer in parts, so its sweep removes stale
-	// part files as well.
+	// Every apply script sweeps stale part files as well.
 	if !strings.Contains(ran, "-o -path '/root/vrouter-apply-*.part'") {
 		t.Errorf("the script does not sweep part files:\n%s", ran)
 	}

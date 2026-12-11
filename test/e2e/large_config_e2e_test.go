@@ -122,7 +122,7 @@ var _ = Describe("KubeVirt large config", Ordered, Label("kubevirt-e2e"), func()
 		}
 		config := readBaseConfig(launcher, domain)
 		commands := noise.String()
-		script, err := qga.RenderTransferScript(config, commands, false)
+		script, err := qga.RenderScript(config, commands, false)
 		Expect(err).NotTo(HaveOccurred())
 		tr, err := qga.NewTransfer("KubeVirt", script)
 		Expect(err).NotTo(HaveOccurred())
@@ -162,7 +162,7 @@ var _ = Describe("KubeVirt large config", Ordered, Label("kubevirt-e2e"), func()
 	// it.
 	It("applies a configuration at the size limit and leaves no transfer file", Label("size-limit-e2e"), func() {
 		config := largeNetworkGroupConfig(readBaseConfig(launcher, domain), scriptOverheadBytes(), lastGroup)
-		script, err := qga.RenderTransferScript(config, "", true)
+		script, err := qga.RenderScript(config, "", true)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(len(script)).To(BeNumerically(">", qga.MaxScriptBytes-16384))
 		Expect(len(script)).To(BeNumerically("<=", qga.MaxScriptBytes))
@@ -203,7 +203,7 @@ var _ = Describe("KubeVirt large config", Ordered, Label("kubevirt-e2e"), func()
 
 	It("fails a configuration one byte above the limit with ConfigTooLarge", func() {
 		config := strings.Repeat("#", qga.MaxScriptBytes+1-scriptOverheadBytes())
-		script, err := qga.RenderTransferScript(config, "", true)
+		script, err := qga.RenderScript(config, "", true)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(script).To(HaveLen(qga.MaxScriptBytes + 1))
 		// The spec at the limit may have been left out by a label filter, so
@@ -246,7 +246,7 @@ func deleteConfigAndWaitGone(ns, name string) {
 // scriptOverheadBytes returns the bytes that the apply script adds to a
 // config with no commands and save on.
 func scriptOverheadBytes() int {
-	script, err := qga.RenderTransferScript("x", "", true)
+	script, err := qga.RenderScript("x", "", true)
 	Expect(err).NotTo(HaveOccurred())
 	return len(script) - 1
 }
