@@ -8,21 +8,23 @@ For detailed proposals, see [proposals/](proposals/).
 
 ## VRouterTarget Health Probe
 
-**Goal**: Detect when a target VM goes down and recovers, then automatically re-trigger reconciliation of related VRouterConfigs so config is re-applied after recovery.
+**Goal**: Show on the VRouterTarget whether its VM state is known, healthy or stale.
 
-> Note: `VRouterTarget` already has `+kubebuilder:subresource:status` and a status struct with `ProxmoxNode` and `LastRebootTime`. The Health Probe would add `Health`, `Message`, `LastProbeTime`, and `LastTransitionTime` fields to the existing status.
+**Already implemented** (not part of this item any more):
 
-**Verified gap this would close**: `VRouterTargetReconciler.Reconcile` (`internal/controller/vroutertarget_controller.go`) currently collapses "provider query failed" and "not yet polled since a transient error" into silence — on a `prov.IsVMRunning` error it only logs and returns `RequeueAfter: vmRunningPollInterval` (60s) for backoff, leaving `status.VMRunning` at its last-known value with no signal that the value is stale (checked 2026-07: a destroyed Proxmox VM now cleanly returns `false` via `errVMNotFound` in `internal/provider/proxmox/provider.go`, so this is specifically about persistent errors — expired credentials, network partition to the API, kubeconfig expiry for a remote KubeVirt cluster — not the "VM genuinely gone" case). A sustained failure (e.g. an hour-long credential outage) is invisible to anyone reading `kubectl get vroutertarget`, which only shows the boolean `VM Running` printer column.
+- The VRouterTarget controller exists (`internal/controller/vroutertarget_controller.go`). It watches the local VirtualMachineInstances, asks `IsVMRunning` every 60s (`vmRunningPollInterval`), and writes `status.vmRunning`; for a remote KubeVirt target (experimental) also `status.bootID` and `status.lastRebootTime`. It reports a target that the controllers do not use with `status.conditions` `Ready=False`, reason `UnresolvedReference`.
+- Re-apply after the VM comes back: a local KubeVirt VM that stops sets an `Applied` VRouterConfig back to `Pending`, reason `VMNotRunning` (`markVMStopped` in `internal/controller/vrouterconfig_controller.go`), so its start applies it again. Proxmox VE and remote KubeVirt targets record a reboot in `status.lastRebootTime`, which forces one new apply (SPEC §7.2). A router that is not ready after an apply sets the config back to `Pending`, reason `RouterNotReady`.
+- The VRouterConfig controller maps a VRouterTarget event to its configs by the resolved `spec.targetRef`, not by a label, so direct VRouterConfigs are included.
 
-This is judged **not worth an isolated fix** right now: `status.VMRunning` is purely informational (a printer column, per SPEC §9.2) — no controller gates behavior on it. `VRouterConfigReconciler.onChange` (`internal/controller/vrouterconfig_controller.go`) calls `prov.IsVMRunning` itself, independently of this field, so it has its own (already-correct) error handling and does not inherit the staleness. The only other reader, `ProxmoxClusterReconciler.markTargetsStopped`, only reads it to skip a redundant patch — reading a stale value there just means one extra no-op write next cycle, not an observable bug. Fixing the staleness in isolation (e.g. a bare `lastProbeError` field, or a condition with no consumer) would add CRD/status API surface — `make generate`/`make manifests`, a SPEC §9.2 update, and a Helm chart CRD resync — for a display-only field, which is disproportionate on its own. The `Health`/`Unknown` fields proposed below are the right place to fold this in (a query failure naturally maps to `Health: Unknown`, distinct from `Healthy`/`Unhealthy`), so this note documents the gap rather than special-casing a separate fix.
+**Gap that remains**: `VRouterTargetReconciler.Reconcile` collapses "provider query failed" into silence — on a `prov.IsVMRunning` error it only logs and polls again after 60s, leaving `status.vmRunning` at its last-known value with no signal that the value is stale (an endpoint that does not answer is held and not reported on the target either). A sustained failure (e.g. an hour-long credential outage) is invisible to anyone reading `kubectl get vroutertarget`, which only shows the boolean `VM Running` printer column.
+
+This is judged **not worth an isolated fix** right now: `status.vmRunning` is informational — no controller gates the apply on it. `VRouterConfigReconciler` calls `prov.IsVMRunning` itself, so it has its own error handling and does not inherit the staleness. The only other reader, `ProxmoxClusterReconciler.markTargetsStopped`, reads it to skip a redundant write. Fixing the staleness alone would add CRD status API surface (`make generate`/`make manifests`, a SPEC §9.2 update, and a Helm chart CRD resync) for a display-only field. The `Health` field proposed below is the place to fold this in (a query failure maps to `Health: Unknown`).
 
 ### New Fields on VRouterTargetStatus
 
 ```go
 type VRouterTargetStatus struct {
-    // existing fields
-    ProxmoxNode    string       `json:"proxmoxNode,omitempty"`
-    LastRebootTime *metav1.Time `json:"lastRebootTime,omitempty"`
+    // existing fields: ProxmoxNode, LastRebootTime, VMRunning, BootID, Conditions
 
     // new fields for Health Probe
     // +kubebuilder:validation:Enum=Healthy;Unhealthy;Unknown
@@ -37,55 +39,7 @@ type VRouterTargetStatus struct {
 }
 ```
 
-### New: TargetController
-
-| Item | Description |
-|------|-------------|
-| Watch | VRouterTarget, VMI (KubeVirt); Proxmox: poll |
-| Output | Updates VRouterTarget.Status.Health |
-| Side effect | On Unhealthy→Healthy transition, resets related VRouterConfig phases |
-
-**Reconcile flow:**
-
-```
-1. Query VM state by provider type:
-   KubeVirt: check VMI.status.phase == Running
-   Proxmox:  GET /api2/json/nodes/{node}/qemu/{vmid}/status/current
-
-2. Update VRouterTarget.Status.Health:
-   VM Running   → Healthy
-   VM other     → Unhealthy
-   Query failed → Unknown
-
-3. If Health transitions non-Healthy → Healthy:
-   → List all VRouterConfigs with label vrouter.kojuro.date/target={name}
-   → Patch phase: Applied → Pending for each
-   → VRouterController picks up the change and re-applies
-```
-
-**Watch setup (KubeVirt):**
-
-```go
-ctrl.NewControllerManagedBy(mgr).
-    For(&vrouterv1.VRouterTarget{}).
-    Watches(
-        &kubevirtv1.VirtualMachineInstance{},
-        handler.EnqueueRequestsFromMapFunc(mapVMIToTarget),
-    ).
-    Complete(r)
-```
-
-Use a field index on `.spec.provider.kubevirt.name` + `.spec.provider.kubevirt.namespace` to efficiently map VMI → VRouterTarget.
-
-### Trigger Summary
-
-| Event | Action |
-|-------|--------|
-| VM goes down | Health: Healthy → Unhealthy. No VRouterConfig changes (wait for recovery). |
-| VM recovers | Health: Unhealthy → Healthy. Batch patch VRouterConfigs phase: Applied → Pending. |
-| VRouterConfig re-queued | VRouterController re-applies config via QGA. |
-
-BindingController already watches VRouterTarget and will re-reconcile on health changes, but Binding re-reconcile only re-renders spec — it does **not** reset VRouterConfig phase. Phase reset must be done by TargetController.
+The VRouterTarget controller would set them from its existing poll: VM running → `Healthy`, VM not running → `Unhealthy`, query failed or endpoint held → `Unknown`. A `Health` condition in `status.conditions` is an alternative to the separate fields.
 
 ---
 
@@ -124,7 +78,7 @@ renders to a `commands` block that deletes the interface and commits, instead of
 | Mitigation | Covers | Does not cover |
 |---|---|---|
 | Admission-time Go-template syntax check on `spec.config`/`spec.commands` (SPEC §6.2, VRouterTemplate webhook) | Malformed `{{ }}` syntax | Well-formed templates whose *rendered output*, after param substitution, is unsafe vbash — syntax validation runs on the template text, not on a rendered sample |
-| sprig function denylist (`env`, `expandenv`, `getHostByName` — SPEC §5.1/§5.2, `internal/template/render.go`) | Operator-process secret/DNS exfiltration via template functions | Anything expressible without those functions, including plain `{{ .param }}` interpolation of attacker-controlled param values |
+| sprig function denylist (`env`, `expandenv`, `getHostByName`, the key, certificate, password hash and AES functions — SPEC §5.1/§5.2, `internal/template/funcs.go`) | Operator-process secret/DNS exfiltration and CPU-heavy calls via template functions | Anything expressible without those functions, including plain `{{ .param }}` interpolation of attacker-controlled param values |
 | Heredoc randomized delimiter (`internal/provider/qga/script.go`) | `config` breaking out of its heredoc | `commands`, which was never inside a heredoc — it is meant to run as shell, so there is no data/code boundary to protect |
 | Same-namespace-only reference policy (SPEC §6.2 "Same-namespace-only references") | Confused-deputy access to another namespace's targets/credentials | Params supplied by a same-namespace, lower-privileged `VRouterBinding`/`VRouterTarget` author who is not trusted to run arbitrary vbash on the router |
 
@@ -150,7 +104,7 @@ Net effect: **anyone who can set `binding.spec.params`, `target.spec.params`, or
 **Problem**: VRouterController (SPEC §7.2, `internal/controller/vrouterconfig_controller.go`) dispatches the apply script via `prov.ExecScript` and tracks it purely by an opaque handle (`status.execPID`), polling `prov.GetExecStatus` until it reports exit. Two paths give up on that handle **without ever telling the guest to stop the script**:
 
 1. **Apply timeout (`ApplyTimeout` reason, `failApplyTimeout`)** — fires when `pollExecStatus` sees no confirmed exit within `execApplyTimeout` (5 min, a fixed constant), and also — since the router-unreachable case was folded in — when `handleCheckReadyFailure` sees the same in-flight exec has outlived `execApplyTimeout` while `CheckReady` is failing. Either way, the controller clears `status.execPID`/`execStartedTime` and marks the config `Failed`. The script may still be running (or hung) inside the guest; nothing was sent to stop it.
-2. **Lost exec result (`providertypes.ErrExecResultLost`)** — the guest agent's exec registry no longer knows the PID (operator restart lost its in-memory map for the daemon provider; a VM/guest-agent restart forgets in-flight `guest-exec` PIDs for KubeVirt/Proxmox — see the "Known limitation" comments on `GetExecStatus` in `internal/provider/kubevirt/provider.go` and `internal/provider/proxmox/provider.go`). `pollExecStatus` resets the config to `Pending` and the next reconcile re-dispatches a fresh `ExecScript`. A guest-agent (or operator-process) restart does not kill the child process tree it was tracking, so the **original script can still be executing** when the replacement is dispatched — the two now run concurrently against the same router.
+2. **Lost exec result (`providertypes.ErrExecResultLost`)** — the guest agent's exec registry no longer knows the PID (operator restart lost its in-memory map for the daemon provider; a VM/guest-agent restart forgets in-flight `guest-exec` PIDs for KubeVirt/Proxmox — see the "Known limitation" comments on `GetExecStatus` in `internal/provider/kubevirt/provider.go` and `internal/provider/proxmox/provider.go`). `pollExecStatus` resets the config to `Pending` and the next reconcile re-dispatches a fresh `ExecScript`. A guest-agent (or operator-process) restart does not kill the child process tree it was tracking, so the **original script can still be executing** when the replacement is dispatched — the two would run concurrently against the same router; the guest lock now makes the second run exit busy instead (see below).
 
 **Consequences**:
 
@@ -161,18 +115,24 @@ Net effect: **anyone who can set `binding.spec.params`, `target.spec.params`, or
 
 **Current behavior**: nothing in `internal/controller/vrouterconfig_controller.go` or the `Provider` interface (`internal/provider/types/types.go`) attempts to terminate, fence, or even check on an abandoned script before or after re-dispatching. `failApplyTimeout` and the `ErrExecResultLost` branch of `pollExecStatus` both only mutate `VRouterConfig.Status` — the guest-side process is left to run to whatever completion it reaches on its own.
 
-**A third, cheaper-to-trigger path into the same window**: `applyConfig` calls `prov.ExecScript` (dispatching the script into the guest) and only afterwards persists `status.execPID`/`execStartedTime`/`observedGeneration` via `r.Status().Patch`. If that patch itself fails — after the script has already started running — the reconcile returns an error, `status.execPID` is left at its old value (0, if this was a fresh dispatch), and the next reconcile (controller-runtime's own error-driven requeue, or a later watch event) sees no exec in flight and calls `ExecScript` again, running a second script concurrently with the first: the same `configure`/`commit`-session and stale-overwrite consequences described above, just reached without either `execApplyTimeout` or `ErrExecResultLost` firing first. This is judged a narrow, low-likelihood window rather than a separate problem to solve on its own: `VRouterConfig.Status` has exactly one writer (this reconciler; no other controller or webhook patches it), and controller-runtime serializes reconciles per object key, so there is no *other actor* racing this patch — the realistic trigger is a generic transient API-server/etcd error, not a `resourceVersion` conflict. In fact a real conflict is close to impossible here regardless: `applyConfig` builds its patch with plain `client.MergeFrom(cfg.DeepCopy())` (no `client.MergeFromWithOptimisticLock`), so the patch carries no `resourceVersion` precondition and cannot itself fail with `IsConflict` the way an `Update` could. That also means `client-go`'s `retry.RetryOnConflict` would not help: it retries only on `apierrors.IsConflict`, which this call cannot produce, so it would add complexity without covering the actual (non-conflict, transient) failure mode. A more general "retry any error before returning" wrapper would cover it, but is a heavier, less local change than it looks — it would need its own bounded-retry/backoff policy distinct from the reconcile-level backoff controller-runtime already applies on the returned error today (the status quo already retries, just via a full extra dispatch rather than a same-reconcile in-place retry) — so it is left undone here and folded into the mitigation options below rather than special-cased.
+**Implemented since this item was written** (SPEC §7.2, §7.4):
+
+- Option (a): the apply script takes a non-blocking guest lock (`flock -n` on `/run/vrouter-apply.lock`, `qga.ApplyLockPath`). A second run that starts while another apply runs on the router exits at once with exit code 75 and loads nothing; the config stays `Pending`, reason `ApplyBusy`, and is dispatched again after 3s. This serializes runs; it does not stop an abandoned run, which can still finish later with a stale configuration.
+- Lost results are bounded: after three lost results for one generation the config is `Failed`, reason `ResultLost` (`maxLostResults`). A vrouter-daemon apply that gives no confirmed result is dispatched at most 3 times, then `Failed`, reason `ApplyUnconfirmed`.
+- The "third path" (the dispatch record write fails after `ExecScript` started the script): every write is now an `Update` that carries the `resourceVersion` of the copy read, the dispatch record is written again on a newer copy after a conflict, and the last dispatch is remembered in memory so a stale cached copy does not dispatch again. A record can still be lost (a non-conflict error, an operator stop); the next dispatch then meets the guest lock. The VRouterConfig status also has more than one writer now: `requestReapply` writes the status of another config of the same target.
+
+What remains open is the abandoned run itself: nothing kills or fences it, so options (b), (c) and (d) below are still open.
 
 **Mitigation options**:
 
 | # | Option | Trade-offs |
 |---|--------|------------|
-| (a) | Advisory lock (`flock`) around the generated apply script (`internal/provider/qga/script.go`'s `applyScriptTmpl`) on a fixed path (e.g. `/tmp/vrouter-apply.lock`), so a second concurrent instance blocks or exits immediately instead of racing the first into `configure`/`commit` | Cheap, self-contained in the script template; prevents *concurrent* execution but does not stop the abandoned process from eventually running its now-stale config to completion after the flock is released — only serializes, does not cancel |
+| (a) | **Implemented** (see above). Advisory lock (`flock`) around the generated apply script (`internal/provider/qga/script.go`) on a fixed path (`/run/vrouter-apply.lock`), so a second concurrent instance exits immediately instead of racing the first into `configure`/`commit` | Cheap, self-contained in the script template; prevents *concurrent* execution but does not stop the abandoned process from eventually running its now-stale config to completion after the flock is released — only serializes, does not cancel |
 | (b) | Kill-before-redispatch: before calling `ExecScript` again after `ErrExecResultLost` or `ApplyTimeout`, dispatch a new exec that kills the previous PID (e.g. `guest-exec` of `kill -TERM <pid>` for KubeVirt/Proxmox, since standard QGA has no `guest-exec-kill`/cancel verb — only `guest-exec`, `guest-exec-status`, per `internal/provider/qga/constants.go`) | Directly addresses the root cause; but is unreliable exactly when it matters most — `ErrExecResultLost` and `ApplyTimeout` are both triggered by agent/connectivity trouble, i.e. the same conditions that make a *new* exec (the kill itself) unreliable; also cannot address the daemon provider, which has no PID-level primitive over the `ControlService` gRPC API (`ApplyConfig`/`IsConnected` only, SPEC §9.8) |
 | (c) | Generation fencing: stamp a per-dispatch nonce/generation into the rendered script (e.g. an env var or a marker file written before `configure`) and have the script check-and-abort (`commit` refuses / script exits before `commit`) if a newer nonce has since been written by a later dispatch | Detects staleness from *inside* the guest without needing a kill primitive, so it also covers the daemon provider; requires the script to re-read shared state at exactly the right point (immediately before `commit`) to close the race, and still does not stop a script already past that check-point mid-`commit` |
 | (d) | Accept and document: keep `execApplyTimeout` as a best-effort bound on the *controller's* view, explicitly document that an abandoned exec is not fenced or killed, and rely on operators noticing repeated `ApplyTimeout`/lost-result cycles (both already logged and surfaced in `status.message`) as a signal to intervene manually (e.g. reboot the target or inspect the router directly) | No implementation cost; leaves the concurrent-session and stale-overwrite consequences above live in production, with no automated defense |
 
-**Recommendation (needs maintainer decision)**: (a) as a low-cost first layer — a flock in the script template is a small, self-contained change that at least turns "two config sessions interleave unpredictably" into "the second instance waits or exits cleanly," and it benefits the KubeVirt/Proxmox path immediately. Pair it with (c) if the maintainer wants the daemon provider covered too and is willing to accept the script-side complexity of a staleness check. (b) is likely not worth pursuing on its own — it is least reliable in precisely the failure modes (`ErrExecResultLost`, `ApplyTimeout`) it is meant to fix, and does not extend to the daemon provider at all. (d) should be written down regardless of which of (a)/(b)/(c) is also implemented, since none of them fully close the window between "script starts running" and "lock/fence takes effect."
+**Recommendation (needs maintainer decision)**: (a) is implemented as the first layer. Pair it with (c) if the maintainer wants the daemon provider covered too and is willing to accept the script-side complexity of a staleness check. (b) is likely not worth pursuing on its own — it is least reliable in precisely the failure modes (`ErrExecResultLost`, `ApplyTimeout`) it is meant to fix, and does not extend to the daemon provider at all. (d) should be written down regardless of which of (a)/(b)/(c) is also implemented, since none of them fully close the window between "script starts running" and "lock/fence takes effect."
 
 **Cross-references**: SPEC §7.2 (VRouterController reconcile flow, `execApplyTimeout`, phase/condition semantics), SPEC §9.4 (`VRouterConfigStatus.ExecPID`/`ExecStartedTime`/`LastRebootHandledTime`), SPEC §9.8 (vrouter-daemon `ControlService` API surface), SPEC §7.4 (apply script template); `internal/controller/vrouterconfig_controller.go` (`failApplyTimeout`, `pollExecStatus`, `handleCheckReadyFailure`, `applyConfig`); `internal/provider/types/types.go` (`ErrExecResultLost`, `Provider.ExecScript`/`GetExecStatus`); `internal/provider/qga/script.go` and `internal/provider/qga/constants.go` (apply script template, QGA command set — no kill/cancel verb); `internal/provider/daemon/provider.go` (`execMap`, `ExecScript`/`GetExecStatus`).
 
@@ -180,8 +140,4 @@ Net effect: **anyone who can set `binding.spec.params`, `target.spec.params`, or
 
 ## Open Design Questions
 
-1. **QGA ping vs VMI phase**: VMI Running does not guarantee QGA is responsive (boot window). Option: use VMI phase as proxy; let VRouterController's natural failure → Failed handle the transient window. QGA-level ping adds complexity.
-
-2. **Direct VRouterConfigs (no Binding)**: Configs created without a Binding have no `vrouter.kojuro.date/target` label. TargetController cannot find them. Option: VRouterController stamps the target label when `spec.provider` can be matched to a VRouterTarget.
-
-3. **RBAC**: TargetController needs `get/list/watch` on `virtualmachineinstances` (already in §8) and `update/patch` on `vrouterconfigs/status` and `vrouterconfigs`.
+The earlier questions are answered by the code: the readiness check pings the guest agent before each dispatch (`CheckReady`, SPEC §7.2); the VRouterConfig controller maps a VRouterTarget to its configs by the resolved `spec.targetRef`, so direct VRouterConfigs need no label; the VRouterTarget controller exists, and the RBAC it needs is in SPEC §8. No open question is left.
