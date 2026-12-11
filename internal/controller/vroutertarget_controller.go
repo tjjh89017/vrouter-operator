@@ -21,6 +21,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
@@ -39,6 +40,13 @@ import (
 )
 
 const vmRunningPollInterval = 60 * time.Second
+
+// pollAfterWriteConflict is the wait before the next poll when the status
+// write of a poll conflicts. Every value of that write is read again from
+// the VM: the running state, and the boot ID, which the guest keeps for the
+// whole boot while the stored ID stays the old one. So the next poll, on a
+// newer copy, takes the same decision.
+const pollAfterWriteConflict = time.Second
 
 // VRouterTargetReconciler reconciles a VRouterTarget object.
 type VRouterTargetReconciler struct {
@@ -109,12 +117,14 @@ func (r *VRouterTargetReconciler) poll(ctx context.Context, target *vrouterv1.VR
 	}
 
 	if changed {
-		// Every value of this write is observed again by the next poll,
-		// which a conflict starts at once: the running state, and the boot
-		// ID, which the guest keeps for the whole boot while the stored ID
-		// stays the old one. That poll takes the same decision, so a
-		// conflict drops the write and is returned.
+		// A conflict drops the write and polls again soon, see
+		// pollAfterWriteConflict. The ProxmoxCluster controller also writes
+		// the status of a Proxmox target, so a conflict here is a normal
+		// event and is not reported as a reconcile error.
 		if err := writeStatus(ctx, r.Client, target, "record VM state and boot ID"); err != nil {
+			if apierrors.IsConflict(err) {
+				return ctrl.Result{RequeueAfter: pollAfterWriteConflict}, nil
+			}
 			return ctrl.Result{}, err
 		}
 		// VRC controller watches VRouterTarget via configsForTarget; the status

@@ -189,7 +189,7 @@ func TestTargetStatus_TwoWritersKeepEachOthersFields(t *testing.T) {
 		}
 		target := &VRouterTargetReconciler{Client: cache.client(api), Scheme: scheme}
 		req := ctrl.Request{NamespacedName: client.ObjectKey{Namespace: "default", Name: "r1"}}
-		if _, err := target.Reconcile(t.Context(), req); err != nil && !apierrors.IsConflict(err) {
+		if _, err := target.Reconcile(t.Context(), req); err != nil {
 			t.Fatal(err)
 		}
 		cache.catchUp()
