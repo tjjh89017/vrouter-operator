@@ -30,7 +30,8 @@ const virshFailure = `{"metadata":{},"status":"Failure","reason":"NonZeroExitCod
 // should report a guest-exec-status that the guest agent answers with its
 // unknown-pid error as a lost result, in the form virsh prints it: libvirt
 // turns the agent error into "unable to execute QEMU agent command '<cmd>':
-// <desc>" and virsh writes it to stderr and exits 1. Every other failure
+// <desc>" and virsh writes it to stderr after the error class, which changed
+// in libvirt 11.2, and exits 1. Every other failure
 // stays a plain error.
 func TestGetExecStatus_UnknownPIDIsLost(t *testing.T) {
 	tests := []struct {
@@ -40,6 +41,8 @@ func TestGetExecStatus_UnknownPIDIsLost(t *testing.T) {
 		lost   bool
 	}{
 		{"QEMU before 8.2", "error: internal error: unable to execute QEMU agent command 'guest-exec-status': Invalid parameter 'pid'\n", virshFailure, true},
+		{"libvirt 11.2 and later", "error: guest agent command failed: unable to execute QEMU agent command 'guest-exec-status': PID ld does not exist\n", virshFailure, true},
+		{"carriage return at the line end", "error: internal error: unable to execute QEMU agent command 'guest-exec-status': Invalid parameter 'pid'\r\n", virshFailure, true},
 		{"QEMU 8.2 and later", "error: internal error: unable to execute QEMU agent command 'guest-exec-status': PID ld does not exist\n", virshFailure, true},
 		{"PID with its number", "error: internal error: unable to execute QEMU agent command 'guest-exec-status': PID 1234 does not exist\n", virshFailure, true},
 		{"another parameter", "error: internal error: unable to execute QEMU agent command 'guest-exec-status': Invalid parameter 'handle'\n", virshFailure, false},
