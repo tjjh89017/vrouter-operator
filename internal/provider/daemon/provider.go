@@ -20,6 +20,8 @@ package daemon
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"sync"
@@ -45,13 +47,38 @@ var (
 // Package-level async exec registry — keyed by fake PID.
 var (
 	execMap sync.Map // map[int64]*execEntry
-	pidSeq  int64    // monotonically increasing fake PID counter
+	// pidSeq is the last fake PID given out. It starts at a random value, so
+	// a PID that an earlier operator process stored in a status does not name
+	// an entry of this process.
+	pidSeq = randomPIDStart()
 )
 
+// The random start of pidSeq is at least 2^32, above the PIDs 1, 2, 3, ...
+// that operator versions with a counter from zero gave out, and below
+// 2^32 + 2^51. So a process can give out 2^52 PIDs before one passes 2^53,
+// the largest integer that a JSON number read as a float64 carries without
+// loss; status.execPID is read by such clients too.
+const (
+	pidStartMin  = 1 << 32
+	pidStartBits = 51
+)
+
+// randomPIDStart returns a random start for pidSeq.
+func randomPIDStart() int64 {
+	var b [8]byte
+	// crypto/rand.Read never returns an error: it ends the program instead.
+	_, _ = rand.Read(b[:])
+	return pidStartMin + int64(binary.BigEndian.Uint64(b[:])>>(64-pidStartBits))
+}
+
 type execEntry struct {
-	result *types.ExecStatus
-	err    error
-	done   chan struct{}
+	// agentID and address name the target that the apply went to. Only a
+	// Provider for the same target reads the result.
+	agentID string
+	address string
+	result  *types.ExecStatus
+	err     error
+	done    chan struct{}
 }
 
 // classifyApplyError maps the gRPC status of a failed ApplyConfig call to the
@@ -99,6 +126,7 @@ func classifyApplyError(callCtx context.Context, err error) error {
 // Provider implements types.Provider via the vrouter-daemon ControlService.
 type Provider struct {
 	client         controlpb.ControlServiceClient
+	address        string
 	agentID        string
 	timeoutSeconds int32
 }
@@ -115,6 +143,7 @@ func New(cfg *vrouterv1.DaemonConfig) (*Provider, error) {
 	}
 	return &Provider{
 		client:         controlpb.NewControlServiceClient(conn),
+		address:        cfg.Address,
 		agentID:        cfg.AgentID,
 		timeoutSeconds: timeout,
 	}, nil
@@ -184,7 +213,7 @@ func (p *Provider) ExecScript(_ context.Context, config, commands string, _ bool
 	}
 
 	handle := atomic.AddInt64(&pidSeq, 1)
-	entry := &execEntry{done: make(chan struct{})}
+	entry := &execEntry{agentID: p.agentID, address: p.address, done: make(chan struct{})}
 	execMap.Store(handle, entry)
 
 	client := p.client
@@ -243,13 +272,19 @@ func (p *Provider) ExecScript(_ context.Context, config, commands string, _ bool
 
 // GetExecStatus checks whether the background ApplyConfig call has completed.
 // Returns {Exited: false} while still running, then the final result or
-// error once.
+// error once. A pid that this process did not give out, or gave out for an
+// apply to another agent or daemon address, is a lost result; the entry of
+// the other target stays for its own poll.
 func (p *Provider) GetExecStatus(_ context.Context, pid int64) (*types.ExecStatus, error) {
 	v, ok := execMap.Load(pid)
 	if !ok {
 		return nil, fmt.Errorf("no pending exec for pid %d (operator may have restarted): %w", pid, types.ErrExecResultLost)
 	}
 	entry := v.(*execEntry)
+	if entry.agentID != p.agentID || entry.address != p.address {
+		return nil, fmt.Errorf("exec pid %d belongs to an apply to another agent (operator may have restarted): %w",
+			pid, types.ErrExecResultLost)
+	}
 
 	select {
 	case <-entry.done:
