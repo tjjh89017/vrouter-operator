@@ -18,13 +18,16 @@ package endpoint
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -71,17 +74,16 @@ type RequestResult struct {
 // HTTPOutcome classifies one HTTP round trip that the caller started with
 // ctx. Any response is Reached, and so is an error that the endpoint caused
 // by answering: a TLS failure, or a refused protocol upgrade. A request
-// that waited at least nine tenths of its timeout without an answer is
-// Failed, also when a deadline of the caller ended it: the deadline of a
-// pod exec, which bounds the upgrade, is such a deadline. Apart from that, a
-// caller whose own context ended learns nothing, at any stage of the
-// request. A connection that the endpoint closed or reset without an
-// answer is Unknown: the endpoint is alive at the TCP level, and the call
-// cost no wait. Every other error is Failed: no connection, an upgrade
-// without an answer, or an error of an open connection that the endpoint
-// caused. A request on an open connection that a shorter deadline of the
-// caller ended is Unknown by the rule above: the endpoint may only be slow,
-// for example a guest agent call that the server is still waiting for.
+// that got no connection within nine tenths of its timeout is Failed, also
+// when a deadline of the caller ended it: the deadline of a pod exec, which
+// bounds the upgrade, is such a deadline. Apart from that, a caller whose
+// own context ended learns nothing, at any stage of the request: on a
+// connection, an upgrade that the caller's deadline cut may only wait for a
+// slow kubelet, and a request may wait for a guest agent call. A connection
+// that the endpoint closed or reset without an answer is Unknown: the
+// endpoint is alive at the TCP level, and the call cost no wait. Every other
+// error is Failed: no connection, or no answer within the own timeout of the
+// gate.
 func HTTPOutcome(ctx context.Context, res RequestResult) Outcome {
 	var upgradeErr *httpstream.UpgradeFailureError
 	switch {
@@ -89,7 +91,7 @@ func HTTPOutcome(ctx context.Context, res RequestResult) Outcome {
 		return Reached
 	case errors.Is(ctx.Err(), context.Canceled):
 		return Unknown
-	case res.Timeout > 0 && res.Elapsed >= res.Timeout*9/10:
+	case !res.Connected && res.Timeout > 0 && res.Elapsed >= res.Timeout*9/10:
 		return Failed
 	case ctx.Err() != nil:
 		return Unknown
@@ -111,8 +113,8 @@ func closedByPeer(err error) bool {
 // that is held fails at once with an *UnreachableError, and the outcome of
 // every request that is sent is recorded. A request that is not a protocol
 // upgrade is bounded by timeout, from its start to the close of its body,
-// when timeout is positive. A probe must also connect within the
-// ProbeConnectTimeout of r. The client must not set its own Timeout: on
+// when timeout is positive. Every request must also connect within the
+// ConnectTimeout of r. The client must not set its own Timeout: on
 // that timeout http.Client replaces the error with its text, and the caller
 // could no longer find the *UnreachableError in it. A nil Registry returns
 // rt.
@@ -139,15 +141,19 @@ func (t *gatedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	var connected atomic.Bool
-	callCtx, cancelCall := context.WithCancelCause(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
-	}))
+	start := time.Now()
+	stages := &connectStages{start: start}
+	callCtx, cancelCall := context.WithCancelCause(httptrace.WithClientTrace(ctx, stages.trace(&connected)))
 	// The WebSocket transport of client-go removes the protocol header from
 	// the request it is given, so read it first.
 	upgrade := req.Header.Get("Upgrade") != "" || req.Header.Get("Sec-WebSocket-Protocol") != ""
-	stopTimeout := context.CancelFunc(func() {})
+	stopTimeout := func() bool { return false }
 	if t.timeout > 0 && !upgrade {
-		callCtx, stopTimeout = context.WithTimeoutCause(callCtx, t.timeout, &TimeoutError{After: t.timeout})
+		// The cause is decided when the timeout passes, so it can tell a
+		// request that never connected from one without an answer.
+		stopTimeout = time.AfterFunc(t.timeout, func() {
+			cancelCall(&TimeoutError{Connect: !connected.Load(), After: t.timeout})
+		}).Stop
 	}
 	// release ends the bounds of the request. An upgraded connection keeps
 	// them until the caller's context ends, as a cancel would close it.
@@ -155,16 +161,12 @@ func (t *gatedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		stopTimeout()
 		cancelCall(nil)
 	}
-	stopConnectBound := func() bool { return false }
-	if attempt.Probe() {
-		bound := t.r.opts.ProbeConnectTimeout
-		stopConnectBound = time.AfterFunc(bound, func() {
-			if !connected.Load() {
-				cancelCall(&TimeoutError{Connect: true, After: bound})
-			}
-		}).Stop
-	}
-	start := time.Now()
+	bound := t.r.opts.ConnectTimeout
+	stopConnectBound := time.AfterFunc(bound, func() {
+		if !connected.Load() {
+			cancelCall(&TimeoutError{Connect: true, After: bound})
+		}
+	}).Stop
 	resp, err := t.next.RoundTrip(req.WithContext(callCtx))
 	stopConnectBound()
 	if err != nil {
@@ -183,7 +185,54 @@ func (t *gatedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		Elapsed:   time.Since(start),
 		Timeout:   t.timeout,
 	}
+	if attempt != nil {
+		attempt.stage = stages.String()
+	}
 	return resp, attempt.End(ctx, HTTPOutcome(ctx, res), err)
+}
+
+// connectStages records how far the connection set-up of one request came,
+// with the time from the start of the request to each stage, so the log of
+// a held endpoint tells a slow name lookup from a slow TCP connect or TLS
+// handshake. The trace callbacks can run on other goroutines.
+type connectStages struct {
+	start time.Time
+	mu    sync.Mutex
+	done  []string
+}
+
+func (c *connectStages) add(stage string, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err != nil {
+		stage += " failed"
+	}
+	c.done = append(c.done, fmt.Sprintf("%s after %s", stage, time.Since(c.start).Round(time.Millisecond)))
+}
+
+func (c *connectStages) trace(connected *atomic.Bool) *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		DNSDone:           func(i httptrace.DNSDoneInfo) { c.add("lookup done", i.Err) },
+		ConnectDone:       func(_, _ string, err error) { c.add("connect done", err) },
+		TLSHandshakeStart: func() { c.add("TLS started", nil) },
+		TLSHandshakeDone:  func(_ tls.ConnectionState, err error) { c.add("TLS done", err) },
+		GotConn: func(i httptrace.GotConnInfo) {
+			connected.Store(true)
+			if i.Reused {
+				c.add("reused connection", nil)
+			}
+		},
+	}
+}
+
+// String lists the stages reached, in order.
+func (c *connectStages) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.done) == 0 {
+		return "no stage done"
+	}
+	return strings.Join(c.done, ", ")
 }
 
 // cancelOnClose ends the timeout of a request when its body is closed.

@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -492,5 +493,55 @@ func TestProbes_ConfigWorkerSendsNoProbe(t *testing.T) {
 	if got := s.config(0); got.Status.Phase != vrouterv1.PhaseApplied ||
 		meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionApplyDeferred) != nil {
 		t.Fatalf("config 0 after recovery: phase %q conditions %+v", got.Status.Phase, got.Status.Conditions)
+	}
+}
+
+// An API that answers every GET (the poll of the target, so its probes) and
+// no POST (the guest agent calls of the config) stays one outage: each
+// failure soon after an answer continues it with the doubled hold, so the
+// config worker waits for the API about once per hold and not once per
+// HoldInitial. The report of the config is written once: it names the start
+// and the cause of the outage, which do not change, and the answered VM
+// status of a reconcile that goes on to the readiness check does not remove
+// it. When the API answers again, the config is applied.
+func TestHalfDeadEndpoint_HoldGrowsAndReportIsWrittenOnce(t *testing.T) {
+	s := newProbeSim(t, 2)
+	s.sites[0].api.only = func(r *http.Request) bool { return r.Method != http.MethodGet }
+	s.sites[0].api.down.Store(true)
+	writes := 0
+	last := ""
+	s.afterRun = func(item *simItem) {
+		if item.req != s.sites[0].config {
+			return
+		}
+		if rv := s.resourceVersion(item); rv != last {
+			writes++
+			last = rv
+		}
+	}
+	start := s.clock.Now()
+	s.runUntil(start.Add(10*time.Minute), nil)
+	waits := s.sites[0].api.requestsBy("config")
+	c0 := s.config(0)
+	t.Logf("10 min half-dead API: %d requests of the config worker without an answer (each %s), "+
+		"%d status writes of its config; slowest config reconcile %v",
+		waits, simRequestTimeout, writes, s.slowest["config"])
+	// Holds of 15 s, 30 s, 1 min and then 2 min fit about 7 waits in 10 min;
+	// a hold that starts at HoldInitial each time gives 11 or more.
+	if waits > 8 {
+		t.Fatalf("the config worker waited for the half-dead API %d times in 10 min, want at most 8", waits)
+	}
+	if writes != 1 {
+		t.Fatalf("the config status was written %d times, want once", writes)
+	}
+	if c0.Status.Phase != vrouterv1.PhasePending || !strings.Contains(c0.Status.Message, start.UTC().Format(time.RFC3339)) {
+		t.Fatalf("config 0: phase %q message %q, want Pending with the start of the outage", c0.Status.Phase, c0.Status.Message)
+	}
+	s.sites[0].api.down.Store(false)
+	s.runUntil(s.clock.Now().Add(endpoint.HoldMax+vmRunningPollInterval+time.Minute), func() bool {
+		return s.config(0).Status.Phase == vrouterv1.PhaseApplied
+	})
+	if got := s.config(0); got.Status.Phase != vrouterv1.PhaseApplied {
+		t.Fatalf("config 0 after the API answers: phase %q message %q", got.Status.Phase, got.Status.Message)
 	}
 }

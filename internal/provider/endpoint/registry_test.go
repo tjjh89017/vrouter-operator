@@ -164,6 +164,10 @@ func TestFailedProbesDoubleTheHoldUpToTheCap(t *testing.T) {
 	}
 }
 
+// An answer ends the hold at once. A failure in the HoldMax after the answer
+// continues the outage: the same start and cause, and the doubled hold, so
+// an endpoint that answers some calls and not others is not tried again
+// after HoldInitial each time. After HoldMax a failure starts a new outage.
 func TestProbeAnswerEndsTheOutage(t *testing.T) {
 	c := newClock()
 	r := NewRegistry(Options{Now: c.Now})
@@ -181,9 +185,24 @@ func TestProbeAnswerEndsTheOutage(t *testing.T) {
 	if _, err := r.Begin(context.Background(), key); err != nil {
 		t.Fatalf("endpoint held after its probe answered: %v", err)
 	}
+	start := c.Now().Add(-HoldInitial - 30*time.Second)
 	c.Advance(time.Minute)
-	restart := c.Now()
 	var u *UnreachableError
+	if !errors.As(fail(t, r), &u) {
+		t.Fatal("no *UnreachableError")
+	}
+	if !u.Since.Equal(start) || u.Cause != "connection timed out" || u.RetryAt.Sub(c.Now()) != time.Minute {
+		t.Fatalf("a failure 1m after the answer: since %v cause %q hold %v; want %v, the first cause and 1m",
+			u.Since, u.Cause, u.RetryAt.Sub(c.Now()), start)
+	}
+	c.Advance(time.Minute)
+	a, err = r.Begin(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = a.End(context.Background(), Reached, nil)
+	c.Advance(HoldMax)
+	restart := c.Now()
 	if !errors.As(fail(t, r), &u) {
 		t.Fatal("no *UnreachableError")
 	}
@@ -332,7 +351,7 @@ func TestCauseStaysForTheOutage(t *testing.T) {
 	_ = a.End(context.Background(), Failed, fmt.Errorf("dial tcp 10.0.0.1:8006: connect: %w", syscall.ECONNREFUSED))
 	c.Advance(HoldInitial)
 	a, _ = r.Begin(context.Background(), key)
-	err := a.End(context.Background(), Failed, &TimeoutError{Connect: true, After: ProbeConnectTimeout})
+	err := a.End(context.Background(), Failed, &TimeoutError{Connect: true, After: ConnectTimeout})
 	var u *UnreachableError
 	if !errors.As(err, &u) || u.Cause != "connection refused" || held(t, r).Cause != "connection refused" {
 		t.Fatalf("after a probe with another cause: %v, want cause %q", err, "connection refused")

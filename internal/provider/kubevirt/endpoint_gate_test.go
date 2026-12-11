@@ -18,6 +18,7 @@ package kubevirt
 
 import (
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -37,9 +38,16 @@ import (
 // kubeconfig whose server is ts.
 func gatedRemoteClients(t *testing.T, ts *httptest.Server, r *endpoint.Registry, timeout time.Duration) Clients {
 	t.Helper()
+	return gatedRemoteClientsFor(t, ts.URL, r, timeout)
+}
+
+// gatedRemoteClientsFor is gatedRemoteClients for the API server at
+// serverURL.
+func gatedRemoteClientsFor(t *testing.T, serverURL string, r *endpoint.Registry, timeout time.Duration) Clients {
+	t.Helper()
 	scheme := newRemoteTestScheme(t)
-	secret := kubeconfigSecret(ts.URL)
-	secret.Data["kubeconfig"] = []byte(kubeconfigYAML(ts.URL, "    insecure-skip-tls-verify: true", ""))
+	secret := kubeconfigSecret(serverURL)
+	secret.Data["kubeconfig"] = []byte(kubeconfigYAML(serverURL, "    insecure-skip-tls-verify: true", ""))
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
 	cache := NewRemoteClientCache(scheme).WithEndpoints(r)
 	cache.requestTimeout = timeout
@@ -98,26 +106,76 @@ func TestRemoteClients_SilentServerIsHeld(t *testing.T) {
 	}
 }
 
-// should hold the server when a pod exec upgrade gets no answer, and fail
-// the next exec at once.
-func TestRemoteExec_SilentServerIsHeld(t *testing.T) {
-	ts, requests := countingHangingServer(t)
-	clients := gatedRemoteClients(t, ts, endpoint.NewRegistry(endpoint.Options{}), 300*time.Millisecond)
+// should hold the server when a pod exec upgrade gets no connection within
+// the connect bound, and fail the next exec at once.
+func TestRemoteExec_NoConnectionIsHeld(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var accepted atomic.Int32
+	var conns []net.Conn
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			conns = append(conns, c)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-done
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+	reg := endpoint.NewRegistry(endpoint.Options{ConnectTimeout: 200 * time.Millisecond})
+	clients := gatedRemoteClientsFor(t, "https://"+ln.Addr().String(), reg, 30*time.Second)
 	p := New(clients, "vm1", "ns")
 
-	_, _, err := p.execInPod(t.Context(), "ns", "virt-launcher-vm1", []string{"true"})
-	if !errors.Is(err, endpoint.ErrUnreachable) {
-		t.Fatalf("exec error = %v, want unreachable", err)
-	}
 	start := time.Now()
+	_, _, err = p.execInPod(t.Context(), "ns", "virt-launcher-vm1", []string{"true"})
+	var u *endpoint.UnreachableError
+	if !errors.As(err, &u) || u.Cause != "no connection within 200ms" {
+		t.Fatalf("exec error = %v, want unreachable with cause %q", err, "no connection within 200ms")
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("exec took %v, want it bounded by the connect bound", took)
+	}
+	start = time.Now()
 	if _, _, err := p.execInPod(t.Context(), "ns", "virt-launcher-vm1", []string{"true"}); !errors.Is(err, endpoint.ErrUnreachable) {
 		t.Fatalf("second exec error = %v, want unreachable", err)
 	}
 	if took := time.Since(start); took > 50*time.Millisecond {
 		t.Fatalf("held exec took %v, want it at once", took)
 	}
-	if n := requests.Load(); n != 1 {
-		t.Fatalf("the server got %d requests, want 1", n)
+	if n := accepted.Load(); n != 1 {
+		t.Fatalf("the server got %d connections, want 1", n)
+	}
+}
+
+// should not hold the server when a pod exec upgrade on a connection gets no
+// answer before the exec deadline: the API server answers the upgrade only
+// once the kubelet does, and a slow kubelet is no dead API server.
+func TestRemoteExec_UnansweredUpgradeOnAConnectionIsNotHeld(t *testing.T) {
+	ts, requests := countingHangingServer(t)
+	reg := endpoint.NewRegistry(endpoint.Options{})
+	clients := gatedRemoteClients(t, ts, reg, 300*time.Millisecond)
+	p := New(clients, "vm1", "ns")
+
+	for range 2 {
+		_, _, err := p.execInPod(t.Context(), "ns", "virt-launcher-vm1", []string{"true"})
+		if err == nil || errors.Is(err, endpoint.ErrUnreachable) {
+			t.Fatalf("exec error = %v, want the deadline error, not unreachable", err)
+		}
+	}
+	if n := requests.Load(); n != 2 {
+		t.Fatalf("the server got %d requests, want 2: the first exec must not hold it", n)
 	}
 }
 
