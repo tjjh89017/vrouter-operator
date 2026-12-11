@@ -96,7 +96,9 @@ const vbashPath = "/bin/vbash"
 // data is not gzip, the disk is full, a tool is missing) it removes every
 // file and exits with TransferFailedExitCode and the rebuild marker. Only the
 // comparison of the sums gates the run: on a mismatch it removes every file
-// and exits with the mismatch marker. sha256sum reads standard input and
+// and exits with the mismatch marker. A computed sum that is not 64
+// characters long counts as a mismatch, so an empty or cut output of
+// sha256sum never matches. sha256sum reads standard input and
 // prints "<sum>  -" on GNU coreutils and on busybox alike; busybox has no
 // --status for -c. exec keeps the process ID that the provider polls, so its
 // exit status is the exit status of the apply script. The program has no
@@ -106,7 +108,8 @@ func startShell(vbash string) string {
 z=${f%` + ScriptSuffix + `}.gz` + PartSuffix + `
 if cat -- "$@" > "$z" && gzip -dc < "$z" > "$f" && got=$(sha256sum < "$f"); then
   rm -f -- "$z" "$@"
-  if [ "${got%% *}" = "$sum" ]; then
+  got=${got%% *}
+  if [ ${#got} -eq 64 ] && [ "$got" = "$sum" ]; then
     exec ` + vbash + ` "$f"
   fi
   rm -f -- "$f"
