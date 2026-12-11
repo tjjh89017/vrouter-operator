@@ -40,6 +40,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
+	"github.com/tjjh89017/vrouter-operator/internal/provider/endpoint"
 	"github.com/tjjh89017/vrouter-operator/internal/provider/proxmox"
 )
 
@@ -50,6 +51,23 @@ type ProxmoxClusterReconciler struct {
 	// Now returns the current time. Tests set it to a simulated clock; nil
 	// means time.Now.
 	Now func() time.Time
+	// Endpoints is the shared state of the endpoints that did not answer;
+	// nil sends every call.
+	Endpoints *endpoint.Registry
+	// ProxmoxRequestTimeout bounds each Proxmox API request; zero means the
+	// default of 30 s.
+	ProxmoxRequestTimeout time.Duration
+}
+
+// guestUptimeTimeout bounds the read of the guest uptime of one VM in a
+// sync: an agent exec and the polls of its status. cat /proc/uptime exits
+// at once in a working guest; the sync reads one VM after the other, so a
+// guest that does not answer must not hold the sync longer than this.
+const guestUptimeTimeout = 10 * time.Second
+
+// httpClient returns the Proxmox API client for cluster.
+func (r *ProxmoxClusterReconciler) httpClient(cluster *vrouterv1.ProxmoxCluster) *http.Client {
+	return proxmox.GatedHTTPClient(cluster.Spec.InsecureSkipTLSVerify, r.Endpoints, r.ProxmoxRequestTimeout)
 }
 
 // +kubebuilder:rbac:groups=vrouter.kojuro.date,resources=proxmoxclusters,verbs=get;list;watch;create;update;patch;delete
@@ -162,12 +180,21 @@ func (r *ProxmoxClusterReconciler) onChange(ctx context.Context, _ ctrl.Request,
 	// Query Proxmox cluster resources.
 	vmMap, err := r.fetchClusterResources(ctx, cluster, tokenID, tokenSecret)
 	if err != nil {
-		log.Info("Proxmox unreachable, marking all targets as stopped", "reason", err.Error())
+		reason, msg := "FetchFailed", err.Error()
+		if unreachable, ok := asUnreachable(err); ok {
+			// The endpoint state logs the outage; the condition names its
+			// start and not the last error, so it changes once per outage.
+			reason = reasonEndpointUnreachable
+			msg = fmt.Sprintf("Proxmox API endpoint %s has not answered since %s; it is tried again at the next sync",
+				unreachable.Endpoint, unreachable.Since.UTC().Format(time.RFC3339))
+		} else {
+			log.Info("Proxmox unreachable, marking all targets as stopped", "reason", err.Error())
+		}
 		resultErr := r.recordSyncResult(ctx, cluster, attempt, "record failed sync", metav1.Condition{
 			Type:    conditionSynced,
 			Status:  metav1.ConditionFalse,
-			Reason:  "FetchFailed",
-			Message: statusMessage(err.Error()),
+			Reason:  reason,
+			Message: statusMessage(msg),
 		}, nil)
 		if err := errors.Join(resultErr, r.markTargetsStopped(ctx, cluster)); err != nil {
 			return ctrl.Result{}, err
@@ -232,9 +259,12 @@ func (r *ProxmoxClusterReconciler) onChange(ctx context.Context, _ ctrl.Request,
 				// prevent. Take a fresh timestamp right after the measurement
 				// instead.
 				guestNow := r.now()
-				if err != nil {
+				switch {
+				case errors.Is(err, endpoint.ErrUnreachable):
+					log.V(1).Info("fetch guest uptime skipped", "target", t.Name, "reason", err.Error())
+				case err != nil:
 					log.Info("fetch guest uptime skipped", "target", t.Name, "reason", err.Error())
-				} else if guestUptime > 0 && guestUptime <= threshold {
+				case guestUptime > 0 && guestUptime <= threshold:
 					result.boots = append(result.boots, bootObservation{at: guestNow, uptime: secondsToDuration(guestUptime)})
 				}
 			}
@@ -397,10 +427,10 @@ func nextRebootTime(now time.Time, uptime time.Duration, current *metav1.Time) *
 
 // fetchClusterResources calls /api2/json/cluster/resources?type=vm and returns a map of VMID → vmInfo.
 func (r *ProxmoxClusterReconciler) fetchClusterResources(ctx context.Context, cluster *vrouterv1.ProxmoxCluster, tokenID, tokenSecret string) (map[int]vmInfo, error) {
-	httpClient := proxmox.HTTPClient(cluster.Spec.InsecureSkipTLSVerify)
+	httpClient := r.httpClient(cluster)
 	authHeader := fmt.Sprintf("PVEAPIToken=%s=%s", tokenID, tokenSecret)
 
-	var lastErr error
+	var errs []error
 	for _, ep := range cluster.Spec.Endpoints {
 		ep = strings.TrimRight(ep, "/")
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ep+"/api2/json/cluster/resources?type=vm", nil)
@@ -411,17 +441,17 @@ func (r *ProxmoxClusterReconciler) fetchClusterResources(ctx context.Context, cl
 
 		resp, err := httpClient.Do(req)
 		if err != nil {
-			lastErr = err
+			errs = append(errs, err)
 			continue
 		}
 		body, err := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		if err != nil {
-			lastErr = err
+			errs = append(errs, err)
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(body))
+			errs = append(errs, fmt.Errorf("HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(body)))
 			continue
 		}
 
@@ -441,13 +471,15 @@ func (r *ProxmoxClusterReconciler) fetchClusterResources(ctx context.Context, cl
 		}
 		return m, nil
 	}
-	return nil, fmt.Errorf("all endpoints failed: %w", lastErr)
+	return nil, fmt.Errorf("all endpoints failed: %w", endpoint.Combine(errs))
 }
 
 // fetchGuestUptime queries the guest OS uptime (seconds) via QEMU Guest Agent
 // by reading /proc/uptime inside the VM. Returns 0 on any error.
 func (r *ProxmoxClusterReconciler) fetchGuestUptime(ctx context.Context, cluster *vrouterv1.ProxmoxCluster, node string, vmid int, tokenID, tokenSecret string) (float64, error) {
-	httpClient := proxmox.HTTPClient(cluster.Spec.InsecureSkipTLSVerify)
+	ctx, cancel := context.WithTimeout(ctx, guestUptimeTimeout)
+	defer cancel()
+	httpClient := r.httpClient(cluster)
 	authHeader := fmt.Sprintf("PVEAPIToken=%s=%s", tokenID, tokenSecret)
 
 	// Start async exec: cat /proc/uptime
@@ -455,7 +487,8 @@ func (r *ProxmoxClusterReconciler) fetchGuestUptime(ctx context.Context, cluster
 	payload, _ := json.Marshal(map[string]any{"command": []string{"cat", "/proc/uptime"}})
 
 	var pid int64
-	var lastErr error
+	var errs []error
+	started := false
 	for _, ep := range cluster.Spec.Endpoints {
 		ep = strings.TrimRight(ep, "/")
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep+execPath, bytes.NewReader(payload))
@@ -466,13 +499,13 @@ func (r *ProxmoxClusterReconciler) fetchGuestUptime(ctx context.Context, cluster
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := httpClient.Do(req)
 		if err != nil {
-			lastErr = err
+			errs = append(errs, err)
 			continue
 		}
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(body))
+			errs = append(errs, fmt.Errorf("HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(body)))
 			continue
 		}
 		var execResult struct {
@@ -484,17 +517,17 @@ func (r *ProxmoxClusterReconciler) fetchGuestUptime(ctx context.Context, cluster
 			return 0, fmt.Errorf("guest exec decode: %w", err)
 		}
 		pid = execResult.Data.PID
-		lastErr = nil
+		started = true
 		break
 	}
-	if lastErr != nil {
-		return 0, fmt.Errorf("all endpoints failed: %w", lastErr)
+	if !started {
+		return 0, fmt.Errorf("all endpoints failed: %w", endpoint.Combine(errs))
 	}
 
 	// Poll exec-status until exited.
 	statusPath := fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec-status?pid=%d", node, vmid, pid)
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
+	for {
+		unreachable := 0
 		for _, ep := range cluster.Spec.Endpoints {
 			ep = strings.TrimRight(ep, "/")
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, ep+statusPath, nil)
@@ -503,6 +536,13 @@ func (r *ProxmoxClusterReconciler) fetchGuestUptime(ctx context.Context, cluster
 			}
 			req.Header.Set("Authorization", authHeader)
 			resp, err := httpClient.Do(req)
+			if errors.Is(err, endpoint.ErrUnreachable) {
+				unreachable++
+				if unreachable == len(cluster.Spec.Endpoints) {
+					return 0, fmt.Errorf("all endpoints failed: %w", err)
+				}
+				continue
+			}
 			if err != nil {
 				continue
 			}
@@ -530,11 +570,10 @@ func (r *ProxmoxClusterReconciler) fetchGuestUptime(ctx context.Context, cluster
 		}
 		select {
 		case <-ctx.Done():
-			return 0, ctx.Err()
+			return 0, fmt.Errorf("timeout waiting for guest uptime exec: %w", ctx.Err())
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
-	return 0, fmt.Errorf("timeout waiting for guest uptime exec")
 }
 
 // markTargetsStopped sets VMRunning=false on all VRouterTargets referencing

@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -43,6 +44,7 @@ import (
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
 	"github.com/tjjh89017/vrouter-operator/internal/provider"
+	"github.com/tjjh89017/vrouter-operator/internal/provider/endpoint"
 	"github.com/tjjh89017/vrouter-operator/internal/provider/qga"
 	providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
 )
@@ -56,12 +58,21 @@ type VRouterConfigReconciler struct {
 	unconfirmed unconfirmedDispatches
 	// KubeVirtClients caches clients for remote KubeVirt clusters.
 	KubeVirtClients *provider.KubeVirtClientCache
+	// Endpoints is the shared state of the endpoints that did not answer;
+	// nil sends every call.
+	Endpoints *endpoint.Registry
+	// ProxmoxRequestTimeout bounds each Proxmox API request; zero means the
+	// default of 30 s.
+	ProxmoxRequestTimeout time.Duration
 	// SkipVMIWatch turns off the local VirtualMachineInstance watch. Set it
 	// when the local cluster does not serve the KubeVirt VMI kind.
 	SkipVMIWatch bool
 	// Now returns the current time. Tests set it to a simulated clock; nil
 	// means time.Now.
 	Now func() time.Time
+	// readyTimeout replaces checkReadyTimeout in tests; zero means
+	// checkReadyTimeout.
+	readyTimeout time.Duration
 
 	// dispatchHolds keeps a config from being dispatched again before its
 	// retry interval has passed.
@@ -267,7 +278,10 @@ func (r *VRouterConfigReconciler) onChange(ctx context.Context, _ ctrl.Request, 
 		return ctrl.Result{}, err
 	}
 
-	prov, err := provider.New(ctx, &target, r.Client, r.RestConfig, r.KubeVirtClients)
+	prov, err := provider.New(ctx, &target, r.Client, provider.Options{
+		RestConfig: r.RestConfig, KubeVirtClients: r.KubeVirtClients,
+		Endpoints: r.Endpoints, ProxmoxRequestTimeout: r.ProxmoxRequestTimeout,
+	})
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("build provider: %w", err)
 	}
@@ -277,8 +291,14 @@ func (r *VRouterConfigReconciler) onChange(ctx context.Context, _ ctrl.Request, 
 	// Status.VMRunning; that status change triggers a configsForTarget watch
 	// event which will re-enqueue this VRouterConfig when the VM comes back.
 	running, err := prov.IsVMRunning(ctx)
+	if unreachable, ok := asUnreachable(err); ok {
+		return r.waitForEndpoint(ctx, cfg, dispatchDue(cfg, &target), unreachable)
+	}
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("check VM running: %w", err)
+	}
+	if err := r.clearEndpointUnreachable(ctx, cfg); err != nil {
+		return ctrl.Result{}, err
 	}
 	if !running {
 		log.Info("VM is stopped, skipping reconcile")
@@ -310,7 +330,13 @@ func (r *VRouterConfigReconciler) checkReadyAndDispatch(ctx context.Context, cfg
 
 	// Step 1: pre-check — QGA ping, then poll vyos-router.service SubState
 	// until it reports "exited" (oneshot unit; "finished" != "is-active/running").
-	if err := prov.CheckReady(ctx); err != nil {
+	readyCtx, cancel := context.WithTimeout(ctx, cmp.Or(r.readyTimeout, checkReadyTimeout))
+	err := prov.CheckReady(readyCtx)
+	cancel()
+	if unreachable, ok := asUnreachable(err); ok {
+		return r.waitForEndpoint(ctx, cfg, dispatchDue(cfg, target), unreachable)
+	}
+	if err != nil {
 		return r.handleCheckReadyFailure(ctx, cfg, err)
 	}
 
@@ -330,7 +356,7 @@ func (r *VRouterConfigReconciler) stampExecStartedTimeIfMissing(ctx context.Cont
 	if cfg.Status.ExecPID == 0 || cfg.Status.ExecStartedTime != nil {
 		return nil
 	}
-	now := metav1.Now()
+	now := metav1.NewTime(r.now())
 	cfg.Status.ExecStartedTime = &now
 	return r.updateStatus(ctx, cfg, "stamp exec start time")
 }
@@ -545,7 +571,7 @@ func shouldForceReapplyForReboot(lastRebootHandledTime, targetLastRebootTime *me
 // behavior unchanged.
 func (r *VRouterConfigReconciler) handleCheckReadyFailure(ctx context.Context, cfg *vrouterv1.VRouterConfig, checkReadyErr error) (ctrl.Result, error) {
 	if cfg.Status.ExecPID > 0 && cfg.Status.ExecStartedTime != nil &&
-		time.Since(cfg.Status.ExecStartedTime.Time) > execApplyTimeout {
+		r.now().Sub(cfg.Status.ExecStartedTime.Time) > execApplyTimeout {
 		msg := fmt.Sprintf("apply timed out after %s (router unreachable: %s)", execApplyTimeout, checkReadyErr.Error())
 		return r.failApplyTimeout(ctx, cfg, msg)
 	}
@@ -625,6 +651,11 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 	log := logf.FromContext(ctx)
 
 	status, err := prov.GetExecStatus(ctx, cfg.Status.ExecPID)
+	if unreachable, ok := asUnreachable(err); ok {
+		// No answer is no news of the exec: it is neither failed nor lost,
+		// and its apply timeout is judged only on an answer.
+		return r.waitForEndpoint(ctx, cfg, false, unreachable)
+	}
 	switch {
 	case errors.Is(err, providertypes.ErrApplyRejected):
 		return r.failExecError(ctx, cfg, reasonApplyRejected, err)
@@ -671,7 +702,7 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 	// the generation check from ever running) — the exact deadlock this
 	// timeout and the lost-result recovery above both exist to prevent.
 	if err != nil || !status.Exited {
-		if execStarted := cfg.Status.ExecStartedTime; execStarted != nil && time.Since(execStarted.Time) > execApplyTimeout {
+		if execStarted := cfg.Status.ExecStartedTime; execStarted != nil && r.now().Sub(execStarted.Time) > execApplyTimeout {
 			// The script has been running longer than execApplyTimeout with no
 			// sign of exiting (e.g. a blocked commit lock or a hung command)
 			// or confirmed result (persistent GetExecStatus errors). Give up
@@ -1032,6 +1063,9 @@ func (r *VRouterConfigReconciler) applyConfig(ctx context.Context, cfg *vrouterv
 	if errors.Is(err, providertypes.ErrScriptTooLarge) {
 		return r.failConfigTooLarge(ctx, cfg, targetRebootTime, err)
 	}
+	if unreachable, ok := asUnreachable(err); ok {
+		return r.waitForEndpoint(ctx, cfg, true, unreachable)
+	}
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("exec script: %w", err)
 	}
@@ -1047,7 +1081,7 @@ func (r *VRouterConfigReconciler) applyConfig(ctx context.Context, cfg *vrouterv
 	// earlier pid.
 	before := cfg.Status.DeepCopy()
 	dispatched := cfg.Generation
-	now := metav1.Now()
+	now := metav1.NewTime(r.now())
 	if err := r.recordFact(ctx, cfg, "record dispatch", func(c *vrouterv1.VRouterConfig, retry bool) bool {
 		if retry && (c.Status.ExecPID != 0 || !equality.Semantic.DeepEqual(c.Status, *before)) {
 			return false

@@ -134,7 +134,7 @@ func newFixtureClient(t *testing.T, fixtures ...clusterFixture) client.Client {
 // isRunningVia builds a fresh Provider for f, the same way every reconcile
 // does, and makes one API call with it.
 func isRunningVia(ctx context.Context, cl client.Client, f clusterFixture) error {
-	p, err := New(ctx, &vrouterv1.ProxmoxConfig{VMID: f.vmid}, f.cluster, testNode, cl)
+	p, err := New(ctx, &vrouterv1.ProxmoxConfig{VMID: f.vmid}, f.cluster, testNode, cl, nil)
 	if err != nil {
 		return err
 	}

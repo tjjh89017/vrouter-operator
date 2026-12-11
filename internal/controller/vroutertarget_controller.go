@@ -37,6 +37,7 @@ import (
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
 	"github.com/tjjh89017/vrouter-operator/internal/provider"
+	"github.com/tjjh89017/vrouter-operator/internal/provider/endpoint"
 )
 
 const vmRunningPollInterval = 60 * time.Second
@@ -55,6 +56,12 @@ type VRouterTargetReconciler struct {
 	RestConfig *rest.Config
 	// KubeVirtClients caches clients for remote KubeVirt clusters.
 	KubeVirtClients *provider.KubeVirtClientCache
+	// Endpoints is the shared state of the endpoints that did not answer;
+	// nil sends every call.
+	Endpoints *endpoint.Registry
+	// ProxmoxRequestTimeout bounds each Proxmox API request; zero means the
+	// default of 30 s.
+	ProxmoxRequestTimeout time.Duration
 	// SkipVMIWatch turns off the local VirtualMachineInstance watch. Set it
 	// when the local cluster does not serve the KubeVirt VMI kind.
 	SkipVMIWatch bool
@@ -72,7 +79,10 @@ func (r *VRouterTargetReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	prov, err := provider.New(ctx, &target, r.Client, r.RestConfig, r.KubeVirtClients)
+	prov, err := provider.New(ctx, &target, r.Client, provider.Options{
+		RestConfig: r.RestConfig, KubeVirtClients: r.KubeVirtClients,
+		Endpoints: r.Endpoints, ProxmoxRequestTimeout: r.ProxmoxRequestTimeout,
+	})
 	if err != nil {
 		// Provider config incomplete (e.g. secret not yet available) — retry later.
 		log.Error(err, "failed to build provider, will retry")
@@ -88,6 +98,13 @@ func (r *VRouterTargetReconciler) poll(ctx context.Context, target *vrouterv1.VR
 	log := logf.FromContext(ctx)
 
 	running, err := prov.IsVMRunning(ctx)
+	if unreachable, ok := asUnreachable(err); ok {
+		// The endpoint state logs the outage once; vmRunning keeps its last
+		// value, as for any failed poll.
+		wait := min(endpointWait(unreachable, time.Now()), vmRunningPollInterval)
+		log.V(1).Info("endpoint unreachable, polling later", "endpoint", unreachable.Endpoint, "requeueAfter", wait)
+		return ctrl.Result{RequeueAfter: wait}, nil
+	}
 	if err != nil {
 		log.Error(err, "failed to check VM running state, will retry")
 		return ctrl.Result{RequeueAfter: vmRunningPollInterval}, nil

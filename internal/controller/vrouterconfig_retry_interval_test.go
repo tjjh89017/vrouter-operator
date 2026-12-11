@@ -176,6 +176,12 @@ type simManager struct {
 	waiting *time.Time
 	lastRV  string
 	runs    int
+	// errs counts the reconciles that returned an error, and writes the
+	// reconciles that wrote the config.
+	errs   int
+	writes int
+	// maxRequeue is the longest RequeueAfter a reconcile asked for.
+	maxRequeue time.Duration
 }
 
 // addAfter queues the config after d, as the delaying work queue does.
@@ -223,8 +229,10 @@ func (m *simManager) reconcileOnce() ctrl.Result {
 	m.clock.step(time.Millisecond)
 	switch {
 	case err != nil:
+		m.errs++
 		m.addAfter(5 * time.Millisecond)
 	case res.RequeueAfter > 0:
+		m.maxRequeue = max(m.maxRequeue, res.RequeueAfter)
 		m.addAfter(res.RequeueAfter)
 	}
 	var cur vrouterv1.VRouterConfig
@@ -236,6 +244,7 @@ func (m *simManager) reconcileOnce() ctrl.Result {
 	if rv := cur.ResourceVersion; rv != m.lastRV {
 		if m.lastRV != "" {
 			m.queued = true
+			m.writes++
 		}
 		m.lastRV = rv
 	}

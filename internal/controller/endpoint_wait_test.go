@@ -1,0 +1,318 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
+	"github.com/tjjh89017/vrouter-operator/internal/provider/endpoint"
+)
+
+// outage puts a Proxmox API out of service: while down, it closes every
+// connection without an answer, and counts the requests that reached it.
+type outage struct {
+	next http.Handler
+	down atomic.Bool
+	mu   sync.Mutex
+	hits int
+}
+
+func (o *outage) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !o.down.Load() {
+		o.next.ServeHTTP(w, r)
+		return
+	}
+	o.mu.Lock()
+	o.hits++
+	o.mu.Unlock()
+	conn, _, err := w.(http.Hijacker).Hijack()
+	if err == nil {
+		_ = conn.Close()
+	}
+}
+
+func (o *outage) requests() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.hits
+}
+
+// gatedSim is a simulated manager run of c1 against a Proxmox API that can
+// go down, with the endpoint state on the simulated clock.
+func gatedSim(t *testing.T, cfg *vrouterv1.VRouterConfig) (*simManager, *meteredProxmox, *outage) {
+	t.Helper()
+	clock := newSimClock()
+	pve := &meteredProxmox{scriptCountingProxmox: &scriptCountingProxmox{}, clock: clock}
+	api := &outage{next: pve}
+	m := newSimManager(t, cfg, api, clock)
+	m.r.Endpoints = endpoint.NewRegistry(endpoint.Options{Now: clock.Now})
+	return m, pve, api
+}
+
+func reasonOf(cfg *vrouterv1.VRouterConfig, condType string) string {
+	if c := meta.FindStatusCondition(cfg.Status.Conditions, condType); c != nil {
+		return c.Reason
+	}
+	return ""
+}
+
+// An apply is in flight when the API goes down, and stays down for longer
+// than the apply timeout. No answer is no news of the exec: the config keeps
+// its pid and phase, is not failed, and is not written. When the API answers
+// again, the result of the exec is read and the config is Applied.
+func TestEndpointDown_InFlightApplyIsNotJudged(t *testing.T) {
+	m, pve, api := gatedSim(t, pendingConfig())
+	pve.scriptRunning = true
+	m.runUntil(m.clock.Now().Add(time.Minute), func() bool { return readC1(t, m.api).Status.ExecPID > 0 })
+	inFlight := readC1(t, m.api)
+	if inFlight.Status.Phase != vrouterv1.PhaseApplying {
+		t.Fatalf("phase %q, want Applying", inFlight.Status.Phase)
+	}
+
+	api.down.Store(true)
+	writes, runs := m.writes, m.runs
+	m.runUntil(inFlight.Status.ExecStartedTime.Add(execApplyTimeout+3*time.Minute), nil)
+
+	got := readC1(t, m.api)
+	if got.Status.ExecPID != inFlight.Status.ExecPID || got.Status.Phase != vrouterv1.PhaseApplying ||
+		!got.Status.ExecStartedTime.Equal(inFlight.Status.ExecStartedTime) {
+		t.Fatalf("after the outage: pid %d phase %q started %v; want pid %d, Applying, %v",
+			got.Status.ExecPID, got.Status.Phase, got.Status.ExecStartedTime,
+			inFlight.Status.ExecPID, inFlight.Status.ExecStartedTime)
+	}
+	if n := m.writes - writes; n != 0 {
+		t.Fatalf("%d writes during the outage, want 0", n)
+	}
+	if m.errs != 0 {
+		t.Fatalf("%d reconcile errors, want 0", m.errs)
+	}
+	// One request opens the outage; after that, one probe per hold:
+	// 15 s, 30 s, 1 min, then 2 min each.
+	if n := api.requests(); n > 8 {
+		t.Fatalf("%d requests reached the dead API in %d reconciles, want one per hold", n, m.runs-runs)
+	}
+	t.Logf("outage: %d reconciles, %d requests to the dead API", m.runs-runs, api.requests())
+
+	api.down.Store(false)
+	pve.mu.Lock()
+	pve.scriptRunning = false
+	pve.mu.Unlock()
+	up := m.clock.Now()
+	m.runUntil(up.Add(endpoint.HoldMax+time.Minute), func() bool {
+		return readC1(t, m.api).Status.Phase == vrouterv1.PhaseApplied
+	})
+	got = readC1(t, m.api)
+	if got.Status.Phase != vrouterv1.PhaseApplied || pve.runs() != 1 {
+		t.Fatalf("after recovery: phase %q, %d loads; want Applied, 1", got.Status.Phase, pve.runs())
+	}
+	if waited := m.clock.Now().Sub(up); waited > endpoint.HoldMax+execPollInterval+time.Second {
+		t.Fatalf("result read %s after the API answered, want within the longest hold", waited)
+	}
+}
+
+// A config that would dispatch while its API is down waits as Pending with
+// an EndpointUnreachable report, written once for the outage, and no
+// reconcile returns an error, so the manager never backs off. When the API
+// answers, the config is applied within the longest hold.
+func TestEndpointDown_PendingConfigWaitsAndRecovers(t *testing.T) {
+	m, pve, api := gatedSim(t, pendingConfig())
+	api.down.Store(true)
+	start := m.clock.Now()
+	m.runUntil(start.Add(20*time.Minute), nil)
+
+	got := readC1(t, m.api)
+	if got.Status.Phase != vrouterv1.PhasePending || got.Status.ExecPID != 0 {
+		t.Fatalf("phase %q pid %d, want Pending and no dispatch", got.Status.Phase, got.Status.ExecPID)
+	}
+	if reasonOf(got, vrouterv1.ConditionApplyDeferred) != reasonEndpointUnreachable ||
+		reasonOf(got, vrouterv1.ConditionApplied) != reasonEndpointUnreachable {
+		t.Fatalf("conditions %+v, want ApplyDeferred and Applied=False with reason %s", got.Status.Conditions, reasonEndpointUnreachable)
+	}
+	if applied := meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionApplied); applied.Status != metav1.ConditionFalse {
+		t.Fatalf("Applied = %s, want False", applied.Status)
+	}
+	if m.writes != 1 {
+		t.Fatalf("%d writes in a 20 min outage, want 1", m.writes)
+	}
+	if m.errs != 0 {
+		t.Fatalf("%d reconcile errors, want 0: an error backs the config off", m.errs)
+	}
+	if limit := endpoint.HoldMax + endpoint.ProbeLease; m.maxRequeue > limit {
+		t.Fatalf("longest requeue %s, want at most %s", m.maxRequeue, limit)
+	}
+	t.Logf("20 min outage: %d reconciles, %d requests to the dead API, longest requeue %s",
+		m.runs, api.requests(), m.maxRequeue)
+
+	api.down.Store(false)
+	up := m.clock.Now()
+	m.runUntil(up.Add(endpoint.HoldMax+time.Minute), func() bool {
+		return readC1(t, m.api).Status.Phase == vrouterv1.PhaseApplied
+	})
+	got = readC1(t, m.api)
+	if got.Status.Phase != vrouterv1.PhaseApplied || pve.runs() != 1 {
+		t.Fatalf("after recovery: phase %q, %d loads; want Applied, 1", got.Status.Phase, pve.runs())
+	}
+	if waited := m.clock.Now().Sub(up); waited > endpoint.HoldMax+time.Second+execPollInterval {
+		t.Fatalf("applied %s after the API answered, want within the longest hold", waited)
+	}
+	if meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionApplyDeferred) != nil {
+		t.Fatalf("conditions %+v keep ApplyDeferred after the apply", got.Status.Conditions)
+	}
+}
+
+// A config that does not need a dispatch, here one already Applied, is not
+// written while its API is down.
+func TestEndpointDown_AppliedConfigIsNotWritten(t *testing.T) {
+	m, _, api := gatedSim(t, pendingConfig())
+	m.runUntil(m.clock.Now().Add(time.Minute), func() bool {
+		return readC1(t, m.api).Status.Phase == vrouterv1.PhaseApplied
+	})
+	api.down.Store(true)
+	writes := m.writes
+	m.event()
+	m.runUntil(m.clock.Now().Add(10*time.Minute), nil)
+	m.event()
+	m.runUntil(m.clock.Now().Add(time.Minute), nil)
+	if n := m.writes - writes; n != 0 || m.errs != 0 {
+		t.Fatalf("%d writes and %d errors during the outage, want none", n, m.errs)
+	}
+	if got := readC1(t, m.api); got.Status.Phase != vrouterv1.PhaseApplied {
+		t.Fatalf("phase %q, want Applied kept", got.Status.Phase)
+	}
+}
+
+// A readiness check that a guest agent never ends runs out of
+// checkReadyTimeout. That is a router that is not ready, as before: the
+// config is Pending and retried, not Failed. The cut request had an open
+// connection and was ended by the caller, so the API is not held either.
+func TestCheckReadyTimeout_IsRouterNotReady(t *testing.T) {
+	clock := newSimClock()
+	pve := &meteredProxmox{scriptCountingProxmox: &scriptCountingProxmox{}, clock: clock}
+	release := make(chan struct{})
+	defer close(release)
+	hang := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/agent/ping") {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		pve.ServeHTTP(w, r)
+	})
+	m := newSimManager(t, pendingConfig(), hang, clock)
+	registry := endpoint.NewRegistry(endpoint.Options{Now: clock.Now})
+	m.r.Endpoints = registry
+	m.r.readyTimeout = 200 * time.Millisecond
+
+	res, err := m.r.Reconcile(t.Context(), m.req)
+	if err != nil {
+		t.Fatalf("Reconcile() error = %v, want the router-not-ready requeue", err)
+	}
+	got := readC1(t, m.api)
+	if got.Status.Phase != vrouterv1.PhasePending || res.RequeueAfter != 10*time.Second {
+		t.Fatalf("phase %q requeue %s, want Pending and the 10 s retry of a router that is not ready",
+			got.Status.Phase, res.RequeueAfter)
+	}
+	if reasonOf(got, vrouterv1.ConditionApplied) == reasonEndpointUnreachable {
+		t.Fatal("a cut readiness check was reported as an unreachable endpoint")
+	}
+	if _, err := registry.Begin(proxmoxEndpointOf(t, m)); err != nil {
+		t.Fatalf("the API is held after a readiness check the caller cut: %v", err)
+	}
+}
+
+// A Proxmox API that stops answering is held. Each sync in the outage then
+// fails at once, sends no request until a probe is due, and leaves the
+// EndpointUnreachable condition as it is, so a sync writes only its attempt
+// time.
+func TestProxmoxClusterSync_HeldEndpointWritesOncePerSync(t *testing.T) {
+	pve := &syncAPI{}
+	api := &outage{next: pve}
+	api.down.Store(true)
+	srv := httptest.NewServer(api)
+	t.Cleanup(srv.Close)
+	cl, scheme := syncFixture(t, srv.URL)
+	clock := newTestClock()
+	q := &ownWriteQueue{api: cl, cluster: pveKey}
+	r := &ProxmoxClusterReconciler{Client: q.client(), Scheme: scheme, Now: clock.Now,
+		Endpoints: endpoint.NewRegistry(endpoint.Options{Now: clock.Now})}
+	run := func() error {
+		_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: pveKey})
+		return err
+	}
+
+	q.drain(t, run)
+	first := meta.FindStatusCondition(readCluster(t, cl).Status.Conditions, "Synced")
+	if first == nil || first.Reason != reasonEndpointUnreachable {
+		t.Fatalf("Synced condition = %+v, want reason %s", first, reasonEndpointUnreachable)
+	}
+	for i := range 5 {
+		clock.advance(syncTestInterval)
+		before := len(q.events)
+		if runs := q.drain(t, run); runs > 2 {
+			t.Fatalf("sync %d: %d reconciles, want the sync and the one its attempt write queues", i+2, runs)
+		}
+		if n := len(q.events) - before; n != 1 {
+			t.Fatalf("sync %d: %d writes, want 1 (the attempt time)", i+2, n)
+		}
+		cond := meta.FindStatusCondition(readCluster(t, cl).Status.Conditions, "Synced")
+		if cond.Message != first.Message || cond.Reason != first.Reason {
+			t.Fatalf("sync %d changed the condition to %+v", i+2, cond)
+		}
+	}
+	// Five syncs over 5 min: the first request opened the outage, then a
+	// probe after 15 s, 30 s, 1 min and 2 min of hold.
+	if n := api.requests(); n > 5 {
+		t.Fatalf("%d requests reached the dead API in 6 syncs, want one per hold", n)
+	}
+
+	api.down.Store(false)
+	clock.advance(endpoint.HoldMax)
+	q.drain(t, run)
+	if cond := meta.FindStatusCondition(readCluster(t, cl).Status.Conditions, "Synced"); cond.Status != metav1.ConditionTrue {
+		t.Fatalf("after recovery Synced = %+v, want True", cond)
+	}
+}
+
+// proxmoxEndpointOf returns the endpoint key of the Proxmox API of c1's
+// target.
+func proxmoxEndpointOf(t *testing.T, m *simManager) string {
+	t.Helper()
+	var cluster vrouterv1.ProxmoxCluster
+	if err := m.api.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "pve"}, &cluster); err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(cluster.Spec.Endpoints[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return endpoint.Key(u)
+}

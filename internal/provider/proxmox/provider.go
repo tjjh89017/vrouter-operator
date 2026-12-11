@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
+	"github.com/tjjh89017/vrouter-operator/internal/provider/endpoint"
 	"github.com/tjjh89017/vrouter-operator/internal/provider/qga"
 	providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
 )
@@ -67,7 +68,10 @@ type Provider struct {
 // It reads API credentials from the Kubernetes Secret named by cluster.Spec.CredentialsRef.
 // cachedNode is the pre-resolved node from VRouterTarget.Status.ProxmoxNode; pass "" to
 // force a live lookup via /cluster/resources on the first operation.
-func New(ctx context.Context, cfg *vrouterv1.ProxmoxConfig, cluster *vrouterv1.ProxmoxCluster, cachedNode string, cl client.Client) (*Provider, error) {
+// httpClient sends the API requests; nil means the shared client for the
+// cluster's insecureSkipTLSVerify, without an endpoint gate.
+func New(ctx context.Context, cfg *vrouterv1.ProxmoxConfig, cluster *vrouterv1.ProxmoxCluster, cachedNode string,
+	cl client.Client, httpClient *http.Client) (*Provider, error) {
 	secret := &corev1.Secret{}
 	secretNS := cluster.Namespace
 	if err := cl.Get(ctx, k8stypes.NamespacedName{Name: cluster.Spec.CredentialsRef.Name, Namespace: secretNS}, secret); err != nil {
@@ -79,12 +83,15 @@ func New(ctx context.Context, cfg *vrouterv1.ProxmoxConfig, cluster *vrouterv1.P
 		return nil, fmt.Errorf("secret %q must contain api-token-id and api-token-secret keys", cluster.Spec.CredentialsRef.Name)
 	}
 
+	if httpClient == nil {
+		httpClient = HTTPClient(cluster.Spec.InsecureSkipTLSVerify)
+	}
 	endpoints := make([]string, len(cluster.Spec.Endpoints))
 	for i, e := range cluster.Spec.Endpoints {
 		endpoints[i] = strings.TrimRight(e, "/")
 	}
 	return &Provider{
-		httpClient:  HTTPClient(cluster.Spec.InsecureSkipTLSVerify),
+		httpClient:  httpClient,
 		endpoints:   endpoints,
 		tokenID:     tokenID,
 		tokenSecret: tokenSecret,
@@ -100,9 +107,11 @@ func (p *Provider) authHeader() string {
 
 // tryDo sends method+path+payload to each endpoint in order, stopping at the
 // first endpoint that responds (even with an HTTP error). Network-level errors
-// cause the next endpoint to be tried. Returns body and HTTP status code.
+// cause the next endpoint to be tried; so does an endpoint that the gate of
+// the client holds, at once. Returns body and HTTP status code. When every
+// endpoint failed, the error is endpoint.Combine of their errors.
 func (p *Provider) tryDo(ctx context.Context, method, path string, payload []byte) ([]byte, int, error) {
-	var lastErr error
+	var errs []error
 	for _, ep := range p.endpoints {
 		var body io.Reader
 		if payload != nil {
@@ -119,18 +128,18 @@ func (p *Provider) tryDo(ctx context.Context, method, path string, payload []byt
 
 		resp, err := p.httpClient.Do(req)
 		if err != nil {
-			lastErr = err
+			errs = append(errs, err)
 			continue // network error — try next endpoint
 		}
 		respBody, err := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		if err != nil {
-			lastErr = err
+			errs = append(errs, err)
 			continue
 		}
 		return respBody, resp.StatusCode, nil
 	}
-	return nil, 0, fmt.Errorf("all endpoints failed: %w", lastErr)
+	return nil, 0, fmt.Errorf("all endpoints failed: %w", endpoint.Combine(errs))
 }
 
 // get is a convenience wrapper around tryDo for GET requests.

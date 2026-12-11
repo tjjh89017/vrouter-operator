@@ -108,7 +108,7 @@ var _ = Describe("Manager on a cluster without KubeVirt CRDs", func() {
 				Type: vrouterv1.ProviderKubeVirt, KubeVirt: &vrouterv1.KubeVirtConfig{Name: "vm1"},
 			}},
 		}
-		prov, err := provider.New(ctx, target, mgr.GetClient(), cfg, nil)
+		prov, err := provider.New(ctx, target, mgr.GetClient(), provider.Options{RestConfig: cfg})
 		Expect(err).NotTo(HaveOccurred())
 		callCtx, callCancel := context.WithTimeout(ctx, 5*time.Second)
 		defer callCancel()

@@ -422,7 +422,7 @@ func TestNew_MissingCredentialsSecret_Errors(t *testing.T) {
 	}
 	cfg := &vrouterv1.ProxmoxConfig{VMID: testVMID}
 
-	if _, err := New(context.Background(), cfg, cluster, "", cl); err == nil {
+	if _, err := New(context.Background(), cfg, cluster, "", cl, nil); err == nil {
 		t.Fatalf("New() returned nil error, want an error for a missing credentials secret")
 	}
 }
@@ -464,7 +464,7 @@ func TestNew_EmptyTokenFields_Errors(t *testing.T) {
 			}
 			cfg := &vrouterv1.ProxmoxConfig{VMID: testVMID}
 
-			if _, err := New(context.Background(), cfg, cluster, "", cl); err == nil {
+			if _, err := New(context.Background(), cfg, cluster, "", cl, nil); err == nil {
 				t.Fatalf("New() returned nil error, want an error for missing token fields")
 			}
 		})
@@ -500,7 +500,7 @@ func TestNew_ValidCredentials_TrimsEndpointTrailingSlash(t *testing.T) {
 	}
 	cfg := &vrouterv1.ProxmoxConfig{VMID: testVMID}
 
-	p, err := New(context.Background(), cfg, cluster, "cachedNode1", cl)
+	p, err := New(context.Background(), cfg, cluster, "cachedNode1", cl, nil)
 	if err != nil {
 		t.Fatalf("New() returned error: %v", err)
 	}
