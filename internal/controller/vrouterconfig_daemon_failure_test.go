@@ -68,7 +68,7 @@ func startControlServer(t *testing.T, s *controlServer) *daemon.Provider {
 	controlpb.RegisterControlServiceServer(srv, s)
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
-	prov, err := daemon.New(&vrouterv1.DaemonConfig{Address: lis.Addr().String(), AgentID: "agent-1", TimeoutSeconds: 5})
+	prov, err := daemon.New(&vrouterv1.DaemonConfig{Address: lis.Addr().String(), AgentID: "agent-1", TimeoutSeconds: 5}, nil)
 	if err != nil {
 		t.Fatalf("daemon.New: %v", err)
 	}

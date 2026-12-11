@@ -36,6 +36,7 @@ import (
 
 	controlpb "github.com/tjjh89017/vrouter-daemon/gen/go/controlpb"
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
+	"github.com/tjjh89017/vrouter-operator/internal/provider/endpoint"
 	"github.com/tjjh89017/vrouter-operator/internal/provider/types"
 )
 
@@ -154,6 +155,12 @@ func classifyApplyError(callCtx context.Context, err error) error {
 	}
 }
 
+// isConnectedTimeout bounds one IsConnected call. The server answers it from
+// its own table of agent streams, at once; a call without an answer in this
+// time is a daemon that does not answer. Without a bound the call waits as
+// long as the reconcile, and a silent address holds the reconcile worker.
+const isConnectedTimeout = 5 * time.Second
+
 // Provider implements types.Provider via the vrouter-daemon ControlService.
 type Provider struct {
 	client         controlpb.ControlServiceClient
@@ -162,6 +169,12 @@ type Provider struct {
 	timeoutSeconds int32
 	// now returns the current time; nil means time.Now.
 	now func() time.Time
+	// endpoints holds the daemon addresses that did not answer; nil sends
+	// every call. endpointKey is the key of this daemon in it.
+	endpoints   *endpoint.Registry
+	endpointKey string
+	// connectedTimeout bounds IsConnected; tests shorten it.
+	connectedTimeout time.Duration
 }
 
 func (p *Provider) clock() time.Time {
@@ -171,8 +184,10 @@ func (p *Provider) clock() time.Time {
 	return time.Now()
 }
 
-// New creates a daemon Provider that connects to the ControlService at cfg.Address.
-func New(cfg *vrouterv1.DaemonConfig) (*Provider, error) {
+// New creates a daemon Provider that connects to the ControlService at
+// cfg.Address. While the address is held in endpoints, IsVMRunning fails at
+// once with an *endpoint.UnreachableError; endpoints may be nil.
+func New(cfg *vrouterv1.DaemonConfig, endpoints *endpoint.Registry) (*Provider, error) {
 	conn, err := getConn(cfg.Address)
 	if err != nil {
 		return nil, fmt.Errorf("dial %s: %w", cfg.Address, err)
@@ -182,10 +197,13 @@ func New(cfg *vrouterv1.DaemonConfig) (*Provider, error) {
 		timeout = 60
 	}
 	return &Provider{
-		client:         controlpb.NewControlServiceClient(conn),
-		address:        cfg.Address,
-		agentID:        cfg.AgentID,
-		timeoutSeconds: timeout,
+		client:           controlpb.NewControlServiceClient(conn),
+		address:          cfg.Address,
+		agentID:          cfg.AgentID,
+		timeoutSeconds:   timeout,
+		endpoints:        endpoints,
+		endpointKey:      "grpc://" + cfg.Address,
+		connectedTimeout: isConnectedTimeout,
 	}, nil
 }
 
@@ -207,12 +225,45 @@ func getConn(addr string) (*grpc.ClientConn, error) {
 
 // IsVMRunning returns true if the agent is currently connected to the daemon.
 // A disconnected agent means the router is unreachable (VM stopped or agent not started).
+//
+// IsConnected is the call that finds a daemon that does not answer: a refused
+// or silent address, or a server that does not answer within
+// isConnectedTimeout, holds the address in the endpoint state, and the error
+// is an *endpoint.UnreachableError. Any answer of the server, an error status
+// too, is an answer and keeps its error.
 func (p *Provider) IsVMRunning(ctx context.Context) (bool, error) {
-	resp, err := p.client.IsConnected(ctx, &controlpb.IsConnectedRequest{AgentId: p.agentID})
+	attempt, err := p.endpoints.Begin(p.endpointKey)
 	if err != nil {
 		return false, fmt.Errorf("IsConnected: %w", err)
 	}
+	callCtx, cancel := context.WithTimeout(ctx, p.connectedTimeout)
+	defer cancel()
+	resp, err := p.client.IsConnected(callCtx, &controlpb.IsConnectedRequest{AgentId: p.agentID})
+	if err = attempt.End(ctx, isConnectedOutcome(ctx, err), err); err != nil {
+		return false, fmt.Errorf("IsConnected: %w", err)
+	}
 	return resp.Connected, nil
+}
+
+// isConnectedOutcome classifies one IsConnected call that the caller started
+// with ctx. Unavailable is a connection that failed or could not be made,
+// and DeadlineExceeded a call without an answer; both are a daemon that does
+// not answer, unless the caller itself ended the call. Every other status is
+// an answer of the server.
+func isConnectedOutcome(ctx context.Context, err error) endpoint.Outcome {
+	if err == nil {
+		return endpoint.Reached
+	}
+	if ctx.Err() != nil {
+		return endpoint.Unknown
+	}
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded:
+		return endpoint.Failed
+	case codes.Canceled:
+		return endpoint.Unknown
+	}
+	return endpoint.Reached
 }
 
 // CheckReady is a no-op for the daemon provider: if the agent passed IsVMRunning,

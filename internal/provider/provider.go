@@ -104,7 +104,7 @@ func New(ctx context.Context, target *vrouterv1.VRouterTarget, cl client.Client,
 		if cfg.Daemon == nil {
 			return nil, fmt.Errorf("provider.daemon must be set when type is vrouter-daemon")
 		}
-		return daemon.New(cfg.Daemon)
+		return daemon.New(cfg.Daemon, opts.Endpoints)
 
 	default: // kubevirt (default)
 		if cfg.KubeVirt == nil {
