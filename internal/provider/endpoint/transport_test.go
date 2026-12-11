@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -225,6 +226,15 @@ func TestCanceledRequestIsUnknown(t *testing.T) {
 	}
 }
 
+// deadlinePassed is a context whose deadline has passed and which does not
+// report its end yet, as a context does for a moment after its deadline.
+type deadlinePassed struct{ context.Context }
+
+func (deadlinePassed) Deadline() (time.Time, bool) { return time.Now().Add(-time.Millisecond), true }
+func (deadlinePassed) Err() error                  { return nil }
+func (deadlinePassed) Done() <-chan struct{}       { return nil }
+func (deadlinePassed) Value(any) any               { return nil }
+
 func TestHTTPOutcome(t *testing.T) {
 	bg := context.Background()
 	canceled, cancel := context.WithCancel(bg)
@@ -251,6 +261,7 @@ func TestHTTPOutcome(t *testing.T) {
 		{"exec deadline after 29.5s of a connected upgrade", expired, RequestResult{Err: timeout, Upgrade: true, Connected: true, Elapsed: 29500 * time.Millisecond, Timeout: 30 * time.Second}, Unknown},
 		{"exec deadline at the full timeout of an upgrade without a connection", expired, RequestResult{Err: timeout, Upgrade: true, Elapsed: 30 * time.Second, Timeout: 30 * time.Second}, Failed},
 		{"caller deadline after 10s without a connection", expired, RequestResult{Err: timeout, Elapsed: 10 * time.Second, Timeout: 30 * time.Second}, Unknown},
+		{"i/o timeout at the caller deadline before the context reports it", deadlinePassed{}, RequestResult{Err: fmt.Errorf("read: %w", os.ErrDeadlineExceeded), Upgrade: true, Connected: true, Elapsed: 300 * time.Millisecond, Timeout: 30 * time.Second}, Unknown},
 		{"canceled at the full timeout without a connection", canceled, RequestResult{Err: context.Canceled, Elapsed: 30 * time.Second, Timeout: 30 * time.Second}, Unknown},
 		{"canceled at the full timeout", canceled, RequestResult{Err: context.Canceled, Connected: true, Elapsed: 30 * time.Second, Timeout: 30 * time.Second}, Unknown},
 		{"reset on a connection", bg, RequestResult{Err: fmt.Errorf("read: %w", syscall.ECONNRESET), Connected: true}, Unknown},
