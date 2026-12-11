@@ -2,8 +2,10 @@ resources:
 - issuer.yaml
 - certificate-webhook.yaml
 # [METRICS-WITH-CERTS] Uncomment together with cert_metrics_manager_patch.yaml
-# and the metrics-certs replacements in config/default/kustomization.yaml;
-# nothing else uses the metrics-server-cert Secret.
+# and the metrics-certs replacements in config/default/kustomization.yaml.
+# The metrics-server-cert Secret of this Certificate is used only by that
+# patch and by the optional Prometheus TLS patch
+# config/prometheus/monitor_tls_patch.yaml.
 #- certificate-metrics.yaml
 
 configurations:

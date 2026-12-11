@@ -133,6 +133,14 @@ The chart keeps the CRDs on `helm uninstall` (`helm.sh/resource-policy: keep`): 
      vrouterparams.vrouter.kojuro.date proxmoxclusters.vrouter.kojuro.date
    ```
 
+The kept CRDs still carry the Helm release annotations (`meta.helm.sh/release-name`, `meta.helm.sh/release-namespace`). A later `helm install` with the same release name and namespace takes them over. An install under another release name or namespace fails Helm's ownership check until you change these annotations or delete the CRDs.
+
+Charts up to 0.3.2 also installed a cert-manager Certificate `<release>-metrics-certs` that nothing used. `helm upgrade` to a later chart deletes it, but its Secret `metrics-server-cert` stays in the release namespace; delete it by hand:
+
+```bash
+kubectl delete secret metrics-server-cert --namespace vrouter-system --ignore-not-found
+```
+
 ### Kustomize / raw manifests
 
 ```bash
