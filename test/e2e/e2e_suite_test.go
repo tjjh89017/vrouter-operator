@@ -38,7 +38,7 @@ var (
 	// isCertManagerAlreadyInstalled will be set true when CertManager CRDs be found on the cluster
 	isCertManagerAlreadyInstalled = false
 
-	// e2eCluster selects the target cluster flavor and must stay in sync with the
+	// E2ECluster selects the target cluster flavor and must stay in sync with the
 	// Makefile's E2E_CLUSTER variable. The default (empty or "kind") builds and
 	// `kind load`s the manager image into a throwaway Kind cluster. Set
 	// E2E_CLUSTER=k3s to target a pre-provisioned single-node k3s cluster (e.g.
@@ -46,11 +46,11 @@ var (
 	// containerd instead. Set E2E_CLUSTER=k3d to target a pre-provisioned k3d
 	// cluster (the external KubeVirt CI job); the image goes in through
 	// `k3d image import`.
-	e2eCluster = os.Getenv("E2E_CLUSTER")
+	E2ECluster = os.Getenv("E2E_CLUSTER")
 
-	// projectImage is the name of the image which will be build and loaded
+	// ProjectImage is the name of the image which will be build and loaded
 	// with the code source changes to be tested.
-	projectImage = "example.com/vrouter-operator:v0.0.1"
+	ProjectImage = "example.com/vrouter-operator:v0.0.1"
 )
 
 // TestE2E runs the end-to-end (e2e) test suite for the project. These tests execute in an isolated,
@@ -67,24 +67,24 @@ func TestE2E(t *testing.T) {
 
 var _ = BeforeSuite(func() {
 	By("building the manager(Operator) image")
-	cmd := exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", projectImage))
+	cmd := exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", ProjectImage))
 	_, err := utils.Run(cmd)
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to build the manager(Operator) image")
 
 	// Make the freshly built image available to the target cluster. Kind loads it
 	// directly; a pre-provisioned k3s cluster imports it into the node containerd.
-	switch e2eCluster {
+	switch E2ECluster {
 	case "k3s":
 		By("importing the manager(Operator) image into the k3s node containerd")
-		err = utils.LoadImageToK3sContainerd(projectImage)
+		err = utils.LoadImageToK3sContainerd(ProjectImage)
 		ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to import the manager(Operator) image into k3s containerd")
 	case "k3d":
 		By("importing the manager(Operator) image into the k3d cluster")
-		err = utils.LoadImageToK3dCluster(projectImage)
+		err = utils.LoadImageToK3dCluster(ProjectImage)
 		ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to import the manager(Operator) image into k3d")
 	default:
 		By("loading the manager(Operator) image on Kind")
-		err = utils.LoadImageToKindClusterWithName(projectImage)
+		err = utils.LoadImageToKindClusterWithName(ProjectImage)
 		ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the manager(Operator) image into Kind")
 	}
 
