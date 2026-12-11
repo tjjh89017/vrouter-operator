@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -39,6 +40,7 @@ import (
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
 	"github.com/tjjh89017/vrouter-operator/internal/provider"
 	"github.com/tjjh89017/vrouter-operator/internal/provider/endpoint"
+	providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
 )
 
 const vmRunningPollInterval = 60 * time.Second
@@ -84,28 +86,38 @@ func (r *VRouterTargetReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	// A refused target is not polled and not requeued: its spec change
-	// starts the next reconcile. The ProxmoxCluster controller also writes
-	// the status of a target, so a conflict of the report is a normal event
-	// and is decided again soon, as after a conflict of the poll write.
-	refused, err := r.checkReferences(ctx, &target)
+	// starts the next reconcile. A clusterRef of another namespace is
+	// refused before any provider is built; provider.New refuses a target
+	// that names something the operator must not reach (ErrInvalidTarget).
+	// The ProxmoxCluster controller also writes the status of a target, so
+	// a conflict of the report is a normal event and is decided again soon,
+	// as after a conflict of the poll write.
+	refusal := clusterRefRefusal(&target)
+	var prov provider.Provider
+	var buildErr error
+	if refusal == "" {
+		prov, buildErr = provider.New(ctx, &target, r.Client, provider.Options{
+			RestConfig: r.RestConfig, KubeVirtClients: r.KubeVirtClients,
+			Endpoints: r.Endpoints, ProxmoxRequestTimeout: r.ProxmoxRequestTimeout,
+			// The poll of a target is the probe of its endpoint: the
+			// VRouterConfig controller does not probe, so its worker never
+			// waits for a dead endpoint.
+			EndpointProbes: true,
+		})
+		if errors.Is(buildErr, providertypes.ErrInvalidTarget) {
+			refusal = buildErr.Error()
+		}
+	}
+	refused, err := r.checkReferences(ctx, &target, refusal)
 	if apierrors.IsConflict(err) {
 		return ctrl.Result{RequeueAfter: pollAfterWriteConflict}, nil
 	}
 	if refused || err != nil {
 		return ctrl.Result{}, err
 	}
-
-	prov, err := provider.New(ctx, &target, r.Client, provider.Options{
-		RestConfig: r.RestConfig, KubeVirtClients: r.KubeVirtClients,
-		Endpoints: r.Endpoints, ProxmoxRequestTimeout: r.ProxmoxRequestTimeout,
-		// The poll of a target is the probe of its endpoint: the
-		// VRouterConfig controller does not probe, so its worker never
-		// waits for a dead endpoint.
-		EndpointProbes: true,
-	})
-	if err != nil {
+	if buildErr != nil {
 		// Provider config incomplete (e.g. secret not yet available) — retry later.
-		log.Error(err, "failed to build provider, will retry")
+		log.Error(buildErr, "failed to build provider, will retry")
 		return ctrl.Result{RequeueAfter: vmRunningPollInterval}, nil
 	}
 	return r.poll(ctx, &target, prov)
@@ -177,12 +189,12 @@ func (r *VRouterTargetReconciler) poll(ctx context.Context, target *vrouterv1.VR
 	return ctrl.Result{RequeueAfter: vmRunningPollInterval}, nil
 }
 
-// checkReferences reports, in the Ready condition of target, a reference
-// that the controllers do not use, and returns true for such a target. A
-// target whose references can be used loses an earlier report. The status
-// is written only when the condition changes.
-func (r *VRouterTargetReconciler) checkReferences(ctx context.Context, target *vrouterv1.VRouterTarget) (bool, error) {
-	msg := clusterRefRefusal(target)
+// checkReferences reports msg, why the controllers do not use target, in
+// the Ready condition of target, and returns true for such a target. An
+// empty msg removes an earlier report. The status is written only when the
+// condition changes.
+func (r *VRouterTargetReconciler) checkReferences(ctx context.Context, target *vrouterv1.VRouterTarget,
+	msg string) (bool, error) {
 	if msg == "" {
 		cond := meta.FindStatusCondition(target.Status.Conditions, vrouterv1.ConditionReady)
 		if cond == nil || cond.Reason != vrouterv1.ReasonUnresolvedReference {
@@ -201,7 +213,7 @@ func (r *VRouterTargetReconciler) checkReferences(ctx context.Context, target *v
 		return true, nil
 	}
 	logf.FromContext(ctx).Info("not polling the target", "reason", msg)
-	return true, writeStatus(ctx, r.Client, target, "report a reference of another namespace")
+	return true, writeStatus(ctx, r.Client, target, "report a target that is not used")
 }
 
 // vmiToVRouterTargets maps a VirtualMachineInstance event to VRouterTarget

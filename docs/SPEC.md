@@ -575,7 +575,7 @@ If multiple namespaces need to target VMs on the same Proxmox cluster, co-locate
 
 These rules reject objects that v1.3.2 accepted. The webhook does not check an existing object again until its next update, which it then rejects; a removed template function and a template bound fail at the next render already. Check and fix these objects before the upgrade:
 
-- **KubeVirt target in another namespace.** A VRouterTarget without `provider.kubevirt.kubeconfig` whose `provider.kubevirt.namespace` is set and differs from the VRouterTarget's own namespace is rejected. Such a target that exists stops working at once after the upgrade, also without an update and with the webhooks off: `provider.New` refuses it (`types.ErrInvalidTarget` of `internal/provider/types`), so no call reaches the VM. Its VRouterConfigs are no longer dispatched; their reconcile returns the error ("build provider: ...") and is retried with backoff, logged as "Reconciler error", and their status is not changed. The VRouterTarget poll logs the error every 60s and keeps `vmRunning`. Move the VRouterTarget (and its VRouterConfigs and VRouterBindings) into the namespace of the VM, or remove `kubevirt.namespace`. A remote target (with `kubeconfig`) is not affected.
+- **KubeVirt target in another namespace.** A VRouterTarget without `provider.kubevirt.kubeconfig` whose `provider.kubevirt.namespace` is set and differs from the VRouterTarget's own namespace is rejected. Such a target that exists stops working at once after the upgrade, also without an update and with the webhooks off: `provider.New` refuses it (`types.ErrInvalidTarget` of `internal/provider/types`), so no call reaches the VM. Its VRouterConfigs are no longer dispatched: each shows phase `Pending` and `Applied=False`, reason `UnresolvedReference`, with the error text, and its exec handle is dropped; the reconcile returns no error and is not retried until the target spec changes. The VRouterTarget shows `Ready=False`, reason `UnresolvedReference`, with the same text, and is not polled. Both reports go when the spec is fixed. Move the VRouterTarget (and its VRouterConfigs and VRouterBindings) into the namespace of the VM, or remove `kubevirt.namespace`. A remote target (with `kubeconfig`) is not affected.
 - **References to another namespace in VRouterConfig and VRouterTarget.** v1.3.2 applied a VRouterConfig whose `spec.targetRef.namespace` names another namespace, and used a Proxmox VRouterTarget whose `provider.proxmox.clusterRef.namespace` names another namespace. The controllers now refuse both, also for objects admitted before the webhook rule or with the webhooks off: the VRouterConfig shows phase `Pending` with `Applied=False`, reason `UnresolvedReference`, and is not applied; the VRouterTarget shows Ready=False, reason `UnresolvedReference`, is not polled, and its VRouterConfigs are not applied. Such a VRouterConfig also no longer counts as the active config of its target. Move the object into the namespace of what it references, or co-locate a ProxmoxCluster and its Secret in the target's namespace.
 - **Removed template functions.** A VRouterTemplate that calls `genPrivateKey`, `genCA`, `genCAWithKey`, `genSelfSignedCert`, `genSelfSignedCertWithKey`, `genSignedCert`, `genSignedCertWithKey`, `buildCustomCert`, `bcrypt`, `htpasswd`, `derivePassword`, `encryptAES` or `decryptAES` is rejected at its next create or update, and an existing one fails to render: the binding reports the render error and keeps the VRouterConfigs it wrote before. Remove the call; put a key, certificate or password hash that the router needs into `params`.
 - **Rollout poll interval.** A VRouterBinding with `spec.rollout.mode: WaitForApplied` and `pollInterval: 0s` is rejected. Set a positive `pollInterval` (the default is 10s when the field is left out of the YAML).
@@ -826,6 +826,17 @@ onChange():
      Remove a TargetConflict, TargetNotFound or UnresolvedReference report
      left from an earlier reconcile (on the copy only; see "One status
      write per dispatch" below), create provider
+     → provider.New refuses the target as invalid (types.ErrInvalidTarget,
+       for example an in-cluster KubeVirt target whose kubevirt.namespace
+       names another namespace) → the same report as for a clusterRef of
+       another namespace (reason=UnresolvedReference, the message names the
+       target and the error text), decided on the copy as read, so it is
+       written only when it changes; return nil without requeue. A spec
+       change of the target queues the config again. All configs of such a
+       target are refused alike, so the conflict rule of the target does
+       not change; only the active config gets this report, a younger one
+       keeps its TargetConflict report
+     → any other error → return it (retried with backoff)
   2. IsVMRunning()
      → false → skip (VM stopped). For a local KubeVirt target, a config
        whose phase is Applied is reset to phase=Pending with Applied=False
@@ -1346,17 +1357,23 @@ One pod exec of a QGA command took about 0.15 s in CI (`kubectl exec` from the r
 
 1b. provider.proxmox.clusterRef names another namespace (§6.2) → set
    status.conditions Ready=False, reason=UnresolvedReference, message names
-   the reference (write "report a reference of another namespace", only when
+   the reference (write "report a target that is not used", only when
    the condition changes); return nil without requeue and without a poll. A
    spec change starts the next reconcile. A target whose reference can be
    used loses such a Ready condition (write "remove reference report"); a
-   used target has no Ready condition. A conflict of either write is not
+   used target has no Ready condition. A target that provider.New refuses
+   as invalid (step 2) gets the same report with the error text as message
+   (write "report a target that is not used"), and is not polled. A conflict of either write is not
    returned: it logs one info line and requeues after 1s, as the poll
    write does, because the ProxmoxCluster controller also writes the
    target status
 
 2. Build provider via provider.New(ctx, target, client, provider.Options{...}) (§2.2, §9.6.1)
-   → error (e.g. referenced Secret/ProxmoxCluster not yet available) →
+   (before the report of step 1b is decided, so a refusal and its removal
+   are one write)
+   → types.ErrInvalidTarget → the report of step 1b with the error text;
+     return nil without requeue and without a poll
+   → other error (e.g. referenced Secret/ProxmoxCluster not yet available) →
      log + requeue(60s); status.vmRunning is left at its last value
 
 3. running, err := prov.IsVMRunning(ctx)

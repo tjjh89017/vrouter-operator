@@ -68,10 +68,11 @@ const ReasonTargetConflict = "TargetConflict"
 // binding then creates, changes and deletes no VRouterConfig until the
 // reference is fixed or the object exists. It is also the reason of a
 // VRouterTarget's Ready=False condition while its
-// provider.proxmox.clusterRef names another namespace, and of a
-// VRouterConfig's Applied=False condition while its targetRef, or the
-// clusterRef of its target, names another namespace: the controllers do not
-// use such an object.
+// provider.proxmox.clusterRef names another namespace or the provider
+// refuses the target (an in-cluster KubeVirt VM of another namespace), and
+// of a VRouterConfig's Applied=False condition while its targetRef names
+// another namespace or its target is refused in one of these ways: the
+// controllers do not use such an object.
 const ReasonUnresolvedReference = "UnresolvedReference"
 
 // ReasonConfigNotControlled is the reason of a VRouterBinding's Ready=False
