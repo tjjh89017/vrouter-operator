@@ -92,9 +92,10 @@ func (v *VRouterTemplateCustomValidator) ValidateDelete(_ context.Context, _ *vr
 // validateTemplateSpec parses config and commands as Go templates to catch syntax errors early.
 //
 // It uses the same function map as render time (vrotemplate.Funcs, which
-// excludes env/expandenv/getHostByName) so a template calling a disallowed
-// function is rejected here at admission, rather than only surfacing as a
-// "function ... not defined" render failure during reconcile.
+// removes the functions that templates cannot use) so a template calling a
+// removed function is rejected here at admission with the function's name,
+// rather than only surfacing as a "function ... not defined" render failure
+// during reconcile.
 func validateTemplateSpec(tmpl *vrouterv1.VRouterTemplate) error {
 	funcMap := vrotemplate.Funcs()
 	if tmpl.Spec.Config != "" {

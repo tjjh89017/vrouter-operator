@@ -23,44 +23,37 @@ import (
 	"text/template"
 
 	"dario.cat/mergo"
-	"github.com/Masterminds/sprig/v3"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 )
 
-// deniedFuncs lists sprig helpers that must not be reachable from templates.
-// Templates render inside the operator process, so any function that reads
-// process environment variables or performs network lookups could let a
-// VRouterTemplate author exfiltrate operator secrets (env, expandenv) or
-// trigger unwanted DNS lookups (getHostByName). Templates only need safe,
-// pure helper functions (default, has, range, etc.).
-var deniedFuncs = []string{"env", "expandenv", "getHostByName"}
+// errOutputTooLarge reports a render whose output passes MaxRenderedBytes.
+var errOutputTooLarge = fmt.Errorf("rendered output passes the limit of %d bytes", MaxRenderedBytes)
 
-// Funcs returns the sprig function map with dangerous functions removed, so
-// they are unavailable to templates ("function ... not defined"). This is the
-// single source of truth for which functions templates may use: it backs both
-// Render (controller-side rendering) and the VRouterTemplate validating
-// webhook (admission-side syntax check), so a template using a
-// removed function is rejected at admission instead of only failing later at
-// reconcile.
-func Funcs() template.FuncMap {
-	funcs := sprig.TxtFuncMap()
-	for _, name := range deniedFuncs {
-		delete(funcs, name)
-	}
-	return funcs
+// limitedWriter keeps at most MaxRenderedBytes and fails the write that
+// would pass the limit, which stops the template execution.
+type limitedWriter struct {
+	buf bytes.Buffer
 }
 
-// Render executes a Go text/template with sprig functions against the given data map.
+func (w *limitedWriter) Write(p []byte) (int, error) {
+	if w.buf.Len()+len(p) > MaxRenderedBytes {
+		return 0, errOutputTooLarge
+	}
+	return w.buf.Write(p)
+}
+
+// Render executes a Go text/template with the functions of Funcs against the
+// given data map. A render whose output passes MaxRenderedBytes fails.
 func Render(tmplStr string, data map[string]any) (string, error) {
 	tmpl, err := template.New("").Funcs(Funcs()).Parse(tmplStr)
 	if err != nil {
 		return "", fmt.Errorf("parse template: %w", err)
 	}
-	var buf bytes.Buffer
-	if err := tmpl.Execute(&buf, data); err != nil {
+	var out limitedWriter
+	if err := tmpl.Execute(&out, data); err != nil {
 		return "", fmt.Errorf("execute template: %w", err)
 	}
-	return buf.String(), nil
+	return out.buf.String(), nil
 }
 
 // MergeParams deep-merges base and override JSON params.
