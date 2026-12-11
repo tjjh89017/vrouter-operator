@@ -78,7 +78,37 @@ type execEntry struct {
 	address string
 	result  *types.ExecStatus
 	err     error
-	done    chan struct{}
+	// doneAt is the time the call ended. It is written before done is
+	// closed and read only after.
+	doneAt time.Time
+	done   chan struct{}
+}
+
+// doneEntryTTL is how long the result of an ended apply waits for its poll.
+// The controller polls an apply every 3 seconds and gives up on it 5 minutes
+// after the dispatch, but a failed IsVMRunning call before the poll delays
+// the next reconcile by the controller's rate limiter, up to 1000 seconds.
+// A result that waited longer than all of these is never read: its config
+// was deleted, its pid dropped, or the record of the dispatch lost. Without
+// a bound such results, each with up to 4 MiB of output, stay for the life
+// of the process.
+const doneEntryTTL = 30 * time.Minute
+
+// sweepDoneEntries removes the entries whose call ended more than
+// doneEntryTTL before now. ExecScript and GetExecStatus call it, so no
+// goroutine waits for the time of each entry.
+func sweepDoneEntries(now time.Time) {
+	execMap.Range(func(pid, v any) bool {
+		entry := v.(*execEntry)
+		select {
+		case <-entry.done:
+			if now.Sub(entry.doneAt) > doneEntryTTL {
+				execMap.CompareAndDelete(pid, entry)
+			}
+		default:
+		}
+		return true
+	})
 }
 
 // classifyApplyError maps the gRPC status of a failed ApplyConfig call to the
@@ -129,6 +159,15 @@ type Provider struct {
 	address        string
 	agentID        string
 	timeoutSeconds int32
+	// now returns the current time; nil means time.Now.
+	now func() time.Time
+}
+
+func (p *Provider) clock() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
 }
 
 // New creates a daemon Provider that connects to the ControlService at cfg.Address.
@@ -212,6 +251,7 @@ func (p *Provider) ExecScript(_ context.Context, config, commands string, _ bool
 		}
 	}
 
+	sweepDoneEntries(p.clock())
 	handle := atomic.AddInt64(&pidSeq, 1)
 	entry := &execEntry{agentID: p.agentID, address: p.address, done: make(chan struct{})}
 	execMap.Store(handle, entry)
@@ -221,7 +261,10 @@ func (p *Provider) ExecScript(_ context.Context, config, commands string, _ bool
 	timeoutSec := p.timeoutSeconds
 
 	go func() {
-		defer close(entry.done)
+		defer func() {
+			entry.doneAt = p.clock()
+			close(entry.done)
+		}()
 
 		// Use a fresh context with a generous deadline so the background call
 		// outlives the reconcile loop that started it.
@@ -274,8 +317,10 @@ func (p *Provider) ExecScript(_ context.Context, config, commands string, _ bool
 // Returns {Exited: false} while still running, then the final result or
 // error once. A pid that this process did not give out, or gave out for an
 // apply to another agent or daemon address, is a lost result; the entry of
-// the other target stays for its own poll.
+// the other target stays for its own poll. A result that no poll read within
+// doneEntryTTL after the call ended is lost too.
 func (p *Provider) GetExecStatus(_ context.Context, pid int64) (*types.ExecStatus, error) {
+	sweepDoneEntries(p.clock())
 	v, ok := execMap.Load(pid)
 	if !ok {
 		return nil, fmt.Errorf("no pending exec for pid %d (operator may have restarted): %w", pid, types.ErrExecResultLost)
