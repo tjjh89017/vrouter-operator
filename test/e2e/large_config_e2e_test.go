@@ -60,7 +60,7 @@ var _ = Describe("KubeVirt large config", Ordered, Label("kubevirt-e2e"), func()
 	var launcher, domain string
 
 	BeforeAll(func() {
-		if e2eCluster != "k3s" {
+		if E2ECluster != "k3s" {
 			Skip("KubeVirt provider e2e requires E2E_CLUSTER=k3s (real KubeVirt + KVM); skipping on the default Kind suite")
 		}
 		image := os.Getenv("E2E_ROUTER_CONTAINERDISK")
@@ -68,16 +68,16 @@ var _ = Describe("KubeVirt large config", Ordered, Label("kubevirt-e2e"), func()
 			image = "dozenos-e2e:latest"
 		}
 		domain = ns + "_" + vmName
-		deployOperator()
+		DeployOperator()
 		launcher = bootRouterVM(ns, vmName, image)
-		Expect(applyManifest(vrouterTargetManifest(targetName, ns, vmName))).
+		Expect(ApplyManifest(vrouterTargetManifest(targetName, ns, vmName))).
 			To(Succeed(), "Failed to create the VRouterTarget")
 	})
 
 	JustAfterEach(dumpKubeVirtDiagnosticsOnFailure)
 
 	AfterAll(func() {
-		if e2eCluster != "k3s" {
+		if E2ECluster != "k3s" {
 			return
 		}
 		deleteConfigAndWaitGone(ns, configName)
@@ -132,7 +132,7 @@ var _ = Describe("KubeVirt large config", Ordered, Label("kubevirt-e2e"), func()
 		var pid int64
 		Eventually(func(g Gomega) {
 			g.Expect(prov.CheckReady(GinkgoT().Context())).To(Succeed())
-		}, vmReadyTimeout, 10*time.Second).Should(Succeed())
+		}, VMReadyTimeout, 10*time.Second).Should(Succeed())
 		start := time.Now()
 		pid, err = prov.ExecScript(GinkgoT().Context(), config, commands, false)
 		Expect(err).NotTo(HaveOccurred())
@@ -142,7 +142,7 @@ var _ = Describe("KubeVirt large config", Ordered, Label("kubevirt-e2e"), func()
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(st.Exited).To(BeTrue())
 			g.Expect(st.Succeeded()).To(BeTrue(), "exit %s, stderr %s", st.ExitText(), st.Stderr)
-		}, applyTimeout, 2*time.Second).Should(Succeed())
+		}, ApplyTimeout, 2*time.Second).Should(Succeed())
 		_, _ = fmt.Fprintf(GinkgoWriter, "chunked transfer: %d bytes of script, %d bytes compressed, "+
 			"about %d writes of %d bytes; dispatch took %.2f s, run ended after %.1f s\n",
 			len(script), len(tr.Data), writes, kubevirt.RemoteWriteChunk, dispatch.Seconds(), time.Since(start).Seconds())
@@ -176,14 +176,14 @@ var _ = Describe("KubeVirt large config", Ordered, Label("kubevirt-e2e"), func()
 
 		var dispatched, applied time.Duration
 		Eventually(func(g Gomega) {
-			phase := getJSONPath(g, configName, "{.status.phase}")
+			phase := GetJSONPath(g, configName, "{.status.phase}")
 			if dispatched == 0 && (phase == "Applying" || phase == "Applied") {
 				dispatched = time.Since(start)
 			}
-			message := getJSONPath(g, configName, "{.status.message}")
+			message := GetJSONPath(g, configName, "{.status.message}")
 			g.Expect(phase).NotTo(Equal("Failed"), "the apply failed: %s", message)
 			g.Expect(phase).To(Equal("Applied"))
-		}, applyTimeout, time.Second).Should(Succeed())
+		}, ApplyTimeout, time.Second).Should(Succeed())
 		applied = time.Since(start)
 		_, _ = fmt.Fprintf(GinkgoWriter, "large config: %d bytes of config, %d bytes of script; "+
 			"phase Applying seen after %.1f s, Applied after %.1f s\n",
@@ -217,13 +217,13 @@ var _ = Describe("KubeVirt large config", Ordered, Label("kubevirt-e2e"), func()
 		}
 
 		Eventually(func(g Gomega) {
-			reason := getJSONPath(g, configName, `{.status.conditions[?(@.type=="Applied")].reason}`)
+			reason := GetJSONPath(g, configName, `{.status.conditions[?(@.type=="Applied")].reason}`)
 			g.Expect(reason).To(Equal("ConfigTooLarge"))
-			message := getJSONPath(g, configName, "{.status.message}")
+			message := GetJSONPath(g, configName, "{.status.message}")
 			g.Expect(message).To(ContainSubstring(fmt.Sprintf("is %d bytes", qga.MaxScriptBytes+1)))
 			g.Expect(message).To(ContainSubstring(fmt.Sprintf("at most %d bytes", qga.MaxScriptBytes)))
-			g.Expect(getJSONPath(g, configName, "{.status.phase}")).To(Equal("Failed"))
-		}, failTimeout, applyPoll).Should(Succeed())
+			g.Expect(GetJSONPath(g, configName, "{.status.phase}")).To(Equal("Failed"))
+		}, failTimeout, ApplyPoll).Should(Succeed())
 
 		By("deleting the config and waiting until the API server no longer has it")
 		deleteConfigAndWaitGone(ns, configName)
@@ -298,7 +298,7 @@ func readBaseConfig(launcher, domain string) string {
 		var err error
 		base, err = qgaGuestExec("default", launcher, domain, "/bin/cat", "/opt/vyatta/etc/config.boot.default")
 		g.Expect(err).NotTo(HaveOccurred())
-	}, vmReadyTimeout, 10*time.Second).Should(Succeed())
+	}, VMReadyTimeout, 10*time.Second).Should(Succeed())
 	return base
 }
 

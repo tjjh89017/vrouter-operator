@@ -33,7 +33,7 @@ import (
 // before AfterAll and before DeferCleanup, so the VMs still exist. A failed
 // BeforeAll also counts as a failure of the first spec.
 func dumpKubeVirtDiagnosticsOnFailure() {
-	if e2eCluster != "k3s" || !CurrentSpecReport().Failed() {
+	if E2ECluster != "k3s" || !CurrentSpecReport().Failed() {
 		return
 	}
 
@@ -42,8 +42,8 @@ func dumpKubeVirtDiagnosticsOnFailure() {
 	_, _ = fmt.Fprintf(GinkgoWriter, "guest containerDisk: %q, guest version: %q\n",
 		os.Getenv("E2E_ROUTER_CONTAINERDISK"), os.Getenv("E2E_ROUTER_VERSION"))
 
-	dumpKubectl("get", "vm,vmi", "-A", "-o", "wide")
-	dumpKubectl("describe", "vmi", "-A")
+	DumpKubectl("get", "vm,vmi", "-A", "-o", "wide")
+	DumpKubectl("describe", "vmi", "-A")
 
 	out, err := utils.Run(exec.Command("kubectl", "get", "pod", "-A",
 		"-l", "kubevirt.io=virt-launcher",
@@ -56,20 +56,20 @@ func dumpKubeVirtDiagnosticsOnFailure() {
 		if len(fields) != 2 {
 			continue
 		}
-		dumpKubectl("-n", fields[0], "describe", "pod", fields[1])
-		dumpKubectl("-n", fields[0], "logs", fields[1], "--all-containers", "--tail=200")
+		DumpKubectl("-n", fields[0], "describe", "pod", fields[1])
+		DumpKubectl("-n", fields[0], "logs", fields[1], "--all-containers", "--tail=200")
 	}
 
-	dumpKubectl("-n", "kubevirt", "logs", "-l", "kubevirt.io=virt-handler",
+	DumpKubectl("-n", "kubevirt", "logs", "-l", "kubevirt.io=virt-handler",
 		"--all-containers", "--tail=100")
-	dumpKubectl("-n", namespace, "logs", "deployment/vrouter-operator-controller-manager",
+	DumpKubectl("-n", OperatorNamespace, "logs", "deployment/vrouter-operator-controller-manager",
 		"--all-containers", "--tail=300")
-	dumpKubectl("get", "events", "-A", "--sort-by=.lastTimestamp")
+	DumpKubectl("get", "events", "-A", "--sort-by=.lastTimestamp")
 }
 
-// dumpKubectl runs kubectl with args and writes its output, or its error, to the
+// DumpKubectl runs kubectl with args and writes its output, or its error, to the
 // GinkgoWriter.
-func dumpKubectl(args ...string) {
+func DumpKubectl(args ...string) {
 	out, err := utils.Run(exec.Command("kubectl", args...))
 	_, _ = fmt.Fprintf(GinkgoWriter, "----- kubectl %s -----\n", strings.Join(args, " "))
 	if err != nil {

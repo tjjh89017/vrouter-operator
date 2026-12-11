@@ -60,18 +60,18 @@ import (
 // windows instead of drifting copies. NEVER assert once against a live
 // cluster — every check that reads these uses Eventually/Consistently.
 const (
-	// vmReadyTimeout is the generous first-boot budget: guest boot +
+	// VMReadyTimeout is the generous first-boot budget: guest boot +
 	// qemu-guest-agent coming up on hardware-accelerated KVM.
-	vmReadyTimeout = 10 * time.Minute
-	// applyTimeout is the generous apply budget. The guest's router unit is a
+	VMReadyTimeout = 10 * time.Minute
+	// ApplyTimeout is the generous apply budget. The guest's router unit is a
 	// oneshot that only settles to active(exited) ~15s AFTER AgentConnected,
 	// and CheckReady polls SubState until "exited" before dispatching — so the
 	// operator may legitimately spend minutes before Applied.
-	applyTimeout = 10 * time.Minute
-	applyPoll    = 15 * time.Second
+	ApplyTimeout = 10 * time.Minute
+	ApplyPoll    = 15 * time.Second
 	// failTimeout is the failure-path budget. A genuine commit-time rejection
 	// surfaces within seconds of the operator dispatching the exec, so the
-	// generous 10m applyTimeout only wastes CI time here — 4m still absorbs
+	// generous 10m ApplyTimeout only wastes CI time here — 4m still absorbs
 	// scheduling/QGA latency while failing fast if the config is wrong.
 	failTimeout = 4 * time.Minute
 )
@@ -119,7 +119,7 @@ var _ = Describe("KubeVirt provider data path", Ordered, Label("kubevirt-e2e"), 
 	)
 
 	BeforeAll(func() {
-		if e2eCluster != "k3s" {
+		if E2ECluster != "k3s" {
 			Skip("KubeVirt provider e2e requires E2E_CLUSTER=k3s (real KubeVirt + KVM); skipping on the default Kind suite")
 		}
 
@@ -132,7 +132,7 @@ var _ = Describe("KubeVirt provider data path", Ordered, Label("kubevirt-e2e"), 
 		// This suite is designed to be run on its own (the k3s CI job focuses
 		// --label=kubevirt-e2e), so it deploys the operator itself rather than
 		// depending on the Kind-oriented "Manager" suite's ordering.
-		deployOperator()
+		DeployOperator()
 
 		launcherPod = bootRouterVM(kvNamespace, vmName, routerContainerDisk)
 	})
@@ -142,7 +142,7 @@ var _ = Describe("KubeVirt provider data path", Ordered, Label("kubevirt-e2e"), 
 	JustAfterEach(dumpKubeVirtDiagnosticsOnFailure)
 
 	AfterAll(func() {
-		if e2eCluster != "k3s" {
+		if E2ECluster != "k3s" {
 			return
 		}
 		By("deleting the VRouterConfig")
@@ -167,25 +167,25 @@ var _ = Describe("KubeVirt provider data path", Ordered, Label("kubevirt-e2e"), 
 
 	It("drives the guest to Applied/Ready and applies the config in-guest", func() {
 		By("creating the VRouterTarget that identifies the VM by name")
-		Expect(applyManifest(vrouterTargetManifest(targetName, kvNamespace, vmName))).
+		Expect(ApplyManifest(vrouterTargetManifest(targetName, kvNamespace, vmName))).
 			To(Succeed(), "Failed to create the VRouterTarget")
 
 		By("creating the VRouterConfig that sets a deterministic system host-name")
-		Expect(applyManifest(vrouterConfigManifest(configName, kvNamespace, targetName, appliedHostname))).
+		Expect(ApplyManifest(VRouterConfigManifest(configName, kvNamespace, targetName, appliedHostname))).
 			To(Succeed(), "Failed to create the VRouterConfig")
 
 		By("waiting for the VRouterConfig Applied condition to become True and observedGeneration to catch up")
 		Eventually(func(g Gomega) {
-			generation := getJSONPath(g, configName, "{.metadata.generation}")
-			observedGeneration := getJSONPath(g, configName, "{.status.observedGeneration}")
-			appliedStatus := getJSONPath(g, configName,
+			generation := GetJSONPath(g, configName, "{.metadata.generation}")
+			observedGeneration := GetJSONPath(g, configName, "{.status.observedGeneration}")
+			appliedStatus := GetJSONPath(g, configName,
 				`{.status.conditions[?(@.type=="Applied")].status}`)
 
 			g.Expect(observedGeneration).NotTo(BeEmpty(), "observedGeneration not set yet")
 			g.Expect(observedGeneration).To(Equal(generation),
 				"status.observedGeneration has not caught up with metadata.generation")
 			g.Expect(appliedStatus).To(Equal("True"), "Applied condition is not True yet")
-		}, applyTimeout, applyPoll).Should(Succeed())
+		}, ApplyTimeout, ApplyPoll).Should(Succeed())
 
 		By("verifying the applied host-name is present in the guest via QGA")
 		Eventually(func(g Gomega) {
@@ -193,7 +193,7 @@ var _ = Describe("KubeVirt provider data path", Ordered, Label("kubevirt-e2e"), 
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(strings.TrimSpace(out)).To(Equal(appliedHostname),
 				"guest hostname does not reflect the applied config yet")
-		}, applyTimeout, applyPoll).Should(Succeed())
+		}, ApplyTimeout, ApplyPoll).Should(Succeed())
 
 		By("verifying that the apply script removed its file, in a directory closed to other users")
 		out, err := qgaGuestExec(kvNamespace, launcherPod, qgaDomain, "/usr/bin/find",
@@ -207,7 +207,7 @@ var _ = Describe("KubeVirt provider data path", Ordered, Label("kubevirt-e2e"), 
 
 	It("applies only the oldest VRouterConfig of a target, and the next one after the oldest is deleted", func() {
 		By("creating a second VRouterConfig for the same VRouterTarget")
-		Expect(applyManifest(vrouterConfigManifest(secondConfigName, kvNamespace, targetName, secondHostname))).
+		Expect(ApplyManifest(VRouterConfigManifest(secondConfigName, kvNamespace, targetName, secondHostname))).
 			To(Succeed(), "Failed to create the second VRouterConfig")
 		DeferCleanup(func() {
 			_, _ = utils.Run(exec.Command(
@@ -217,19 +217,19 @@ var _ = Describe("KubeVirt provider data path", Ordered, Label("kubevirt-e2e"), 
 
 		By("waiting for the second config to report the target conflict, naming the first config")
 		Eventually(func(g Gomega) {
-			reason := getJSONPath(g, secondConfigName, `{.status.conditions[?(@.type=="Applied")].reason}`)
-			message := getJSONPath(g, secondConfigName, `{.status.conditions[?(@.type=="Applied")].message}`)
+			reason := GetJSONPath(g, secondConfigName, `{.status.conditions[?(@.type=="Applied")].reason}`)
+			message := GetJSONPath(g, secondConfigName, `{.status.conditions[?(@.type=="Applied")].message}`)
 			g.Expect(reason).To(Equal("TargetConflict"), "Applied reason; message %q", message)
 			g.Expect(message).To(ContainSubstring(kvNamespace + "/" + configName))
-			g.Expect(getJSONPath(g, secondConfigName, "{.status.phase}")).To(Equal("Pending"))
-		}, applyTimeout, applyPoll).Should(Succeed())
+			g.Expect(GetJSONPath(g, secondConfigName, "{.status.phase}")).To(Equal("Pending"))
+		}, ApplyTimeout, ApplyPoll).Should(Succeed())
 
 		By("verifying the guest keeps the host-name of the first config")
 		Consistently(func(g Gomega) {
 			out, err := qgaGuestExec(kvNamespace, launcherPod, qgaDomain, "/bin/hostname")
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(strings.TrimSpace(out)).To(Equal(appliedHostname))
-			g.Expect(getJSONPath(g, secondConfigName, "{.status.execPID}")).To(BeEmpty())
+			g.Expect(GetJSONPath(g, secondConfigName, "{.status.execPID}")).To(BeEmpty())
 		}, 15*time.Second, 5*time.Second).Should(Succeed())
 
 		By("deleting the first config")
@@ -238,19 +238,19 @@ var _ = Describe("KubeVirt provider data path", Ordered, Label("kubevirt-e2e"), 
 
 		By("waiting for the second config to be applied in the guest")
 		Eventually(func(g Gomega) {
-			g.Expect(getJSONPath(g, secondConfigName, `{.status.conditions[?(@.type=="Applied")].status}`)).
+			g.Expect(GetJSONPath(g, secondConfigName, `{.status.conditions[?(@.type=="Applied")].status}`)).
 				To(Equal("True"))
 			out, err := qgaGuestExec(kvNamespace, launcherPod, qgaDomain, "/bin/hostname")
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(strings.TrimSpace(out)).To(Equal(secondHostname))
-		}, applyTimeout, applyPoll).Should(Succeed())
+		}, ApplyTimeout, ApplyPoll).Should(Succeed())
 	})
 
 	// The failure-path spec runs after the configs above are deleted, so its
 	// config is the only one of the target and is applied.
 	It("marks the config Failed with Applied=False on a commit failure and does not auto-retry", func() {
 		By("creating a VRouterConfig whose commands pass `set` but fail at `commit` in-guest")
-		Expect(applyManifest(vrouterFailingConfigManifest(failConfigName, kvNamespace, targetName))).
+		Expect(ApplyManifest(vrouterFailingConfigManifest(failConfigName, kvNamespace, targetName))).
 			To(Succeed(), "Failed to create the failing VRouterConfig")
 		DeferCleanup(func() {
 			_, _ = utils.Run(exec.Command(
@@ -260,28 +260,28 @@ var _ = Describe("KubeVirt provider data path", Ordered, Label("kubevirt-e2e"), 
 
 		By("waiting for the VRouterConfig to reach phase=Failed with Applied=False")
 		Eventually(func(g Gomega) {
-			phase := getJSONPath(g, failConfigName, "{.status.phase}")
-			appliedStatus := getJSONPath(g, failConfigName,
+			phase := GetJSONPath(g, failConfigName, "{.status.phase}")
+			appliedStatus := GetJSONPath(g, failConfigName,
 				`{.status.conditions[?(@.type=="Applied")].status}`)
 			// Capture the live reason/message too so a timeout log shows the
 			// config's ACTUAL observed state (e.g. it wrongly reached Applied)
 			// instead of a bare "timed out" — the last poll's diag is what
 			// Gomega prints on failure.
-			appliedReason := getJSONPath(g, failConfigName,
+			appliedReason := GetJSONPath(g, failConfigName,
 				`{.status.conditions[?(@.type=="Applied")].reason}`)
-			appliedMessage := getJSONPath(g, failConfigName,
+			appliedMessage := GetJSONPath(g, failConfigName,
 				`{.status.conditions[?(@.type=="Applied")].message}`)
 			diag := fmt.Sprintf(
 				"last observed: phase=%q Applied.status=%q Applied.reason=%q Applied.message=%q",
 				phase, appliedStatus, appliedReason, appliedMessage)
 			g.Expect(phase).To(Equal("Failed"), "phase has not reached Failed yet; %s", diag)
 			g.Expect(appliedStatus).To(Equal("False"), "Applied condition is not False; %s", diag)
-		}, failTimeout, applyPoll).Should(Succeed())
+		}, failTimeout, ApplyPoll).Should(Succeed())
 
 		By("recording the observedGeneration stamped for the failed dispatch")
 		var failedObservedGeneration string
 		Eventually(func(g Gomega) {
-			failedObservedGeneration = getJSONPath(g, failConfigName, "{.status.observedGeneration}")
+			failedObservedGeneration = GetJSONPath(g, failConfigName, "{.status.observedGeneration}")
 			g.Expect(failedObservedGeneration).NotTo(BeEmpty(), "observedGeneration not set yet")
 		}).Should(Succeed())
 
@@ -294,9 +294,9 @@ var _ = Describe("KubeVirt provider data path", Ordered, Label("kubevirt-e2e"), 
 		// stays empty, observedGeneration does not advance.
 		By("verifying the operator does not auto-retry the Failed config over a stable window")
 		Consistently(func(g Gomega) {
-			phase := getJSONPath(g, failConfigName, "{.status.phase}")
-			execPID := getJSONPath(g, failConfigName, "{.status.execPID}")
-			observedGeneration := getJSONPath(g, failConfigName, "{.status.observedGeneration}")
+			phase := GetJSONPath(g, failConfigName, "{.status.phase}")
+			execPID := GetJSONPath(g, failConfigName, "{.status.execPID}")
+			observedGeneration := GetJSONPath(g, failConfigName, "{.status.observedGeneration}")
 			g.Expect(phase).To(Equal("Failed"), "phase left Failed — operator re-dispatched")
 			g.Expect(execPID).To(BeEmpty(), "execPID re-populated — operator re-dispatched an exec")
 			g.Expect(observedGeneration).To(Equal(failedObservedGeneration),
@@ -305,7 +305,7 @@ var _ = Describe("KubeVirt provider data path", Ordered, Label("kubevirt-e2e"), 
 	})
 })
 
-// deployOperator installs the CRDs and deploys the controller-manager, then
+// DeployOperator installs the CRDs and deploys the controller-manager, then
 // waits for its Deployment to report condition=Available. Shared by every
 // k3s-only e2e suite's BeforeAll (kubevirt-e2e and rollout-e2e): each suite is
 // designed to run standalone (the k3s CI job focuses one ginkgo label at a
@@ -314,13 +314,13 @@ var _ = Describe("KubeVirt provider data path", Ordered, Label("kubevirt-e2e"), 
 // idempotent `kubectl apply`s (make deploy also creates the operator
 // namespace), so calling this from more than one suite in the same run is
 // safe.
-func deployOperator() {
+func DeployOperator() {
 	By("installing CRDs")
 	_, err := utils.Run(exec.Command("make", "install"))
 	Expect(err).NotTo(HaveOccurred(), "Failed to install CRDs")
 
 	By("deploying the controller-manager")
-	_, err = utils.Run(exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", projectImage)))
+	_, err = utils.Run(exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", ProjectImage)))
 	Expect(err).NotTo(HaveOccurred(), "Failed to deploy the controller-manager")
 
 	By("waiting for the controller-manager deployment to be Available")
@@ -328,7 +328,7 @@ func deployOperator() {
 		cmd := exec.Command("kubectl", "wait",
 			"deployment.apps/vrouter-operator-controller-manager",
 			"--for", "condition=Available",
-			"--namespace", namespace,
+			"--namespace", OperatorNamespace,
 			"--timeout", "60s",
 		)
 		_, err := utils.Run(cmd)
@@ -344,43 +344,43 @@ func deployOperator() {
 // reboot-re-dispatch spec, so the (generous, hardware-KVM-sized) boot budget
 // and polling behavior can never drift between callers.
 func bootRouterVM(ns, vmName, image string) string { //nolint:unparam // ns kept explicit for reuse
-	return bootRouterVMOn("", ns, vmName, image)
+	return BootRouterVMOn("", ns, vmName, image)
 }
 
-// bootRouterVMOn is bootRouterVM against the cluster in kubeconfig; an empty
+// BootRouterVMOn is bootRouterVM against the cluster in kubeconfig; an empty
 // kubeconfig means the default cluster.
-func bootRouterVMOn(kubeconfig, ns, vmName, image string) string {
+func BootRouterVMOn(kubeconfig, ns, vmName, image string) string {
 	By(fmt.Sprintf("creating the guest virtual-router VirtualMachine %s from %s (guest version %q)",
 		vmName, image, os.Getenv("E2E_ROUTER_VERSION")))
-	Expect(applyManifestTo(kubeconfig, virtualMachineManifest(vmName, ns, image))).
+	Expect(ApplyManifestTo(kubeconfig, virtualMachineManifest(vmName, ns, image))).
 		To(Succeed(), fmt.Sprintf("Failed to create the VirtualMachine %s", vmName))
 
 	By(fmt.Sprintf("waiting for %s to become Ready (VMI created + running)", vmName))
 	Eventually(func(g Gomega) {
-		cmd := kubectlCmd(kubeconfig, "-n", ns, "wait",
+		cmd := KubectlCmd(kubeconfig, "-n", ns, "wait",
 			fmt.Sprintf("vm/%s", vmName),
 			"--for", "condition=Ready",
 			"--timeout", "60s",
 		)
 		_, err := utils.Run(cmd)
 		g.Expect(err).NotTo(HaveOccurred())
-	}, vmReadyTimeout, 15*time.Second).Should(Succeed())
+	}, VMReadyTimeout, 15*time.Second).Should(Succeed())
 
 	By(fmt.Sprintf("waiting for the qemu-guest-agent to connect on %s (VMI AgentConnected)", vmName))
 	Eventually(func(g Gomega) {
-		cmd := kubectlCmd(kubeconfig, "-n", ns, "wait",
+		cmd := KubectlCmd(kubeconfig, "-n", ns, "wait",
 			fmt.Sprintf("vmi/%s", vmName),
 			"--for", "condition=AgentConnected",
 			"--timeout", "60s",
 		)
 		_, err := utils.Run(cmd)
 		g.Expect(err).NotTo(HaveOccurred())
-	}, vmReadyTimeout, 15*time.Second).Should(Succeed())
+	}, VMReadyTimeout, 15*time.Second).Should(Succeed())
 
 	var launcherPod string
 	By(fmt.Sprintf("locating the virt-launcher pod for %s (QGA verification)", vmName))
 	Eventually(func(g Gomega) {
-		cmd := kubectlCmd(kubeconfig, "-n", ns, "get", "pod",
+		cmd := KubectlCmd(kubeconfig, "-n", ns, "get", "pod",
 			"-l", fmt.Sprintf("vm.kubevirt.io/name=%s", vmName),
 			"-o", "jsonpath={.items[0].metadata.name}",
 		)
@@ -475,7 +475,7 @@ spec:
 
 // vrouterTemplateManifest renders a VRouterTemplate whose commands render a
 // system host-name from a `hostname` param — the binding-driven counterpart
-// to vrouterConfigManifest's direct `commands`, used by the rollout-e2e specs
+// to VRouterConfigManifest's direct `commands`, used by the rollout-e2e specs
 // (test/e2e/rollout_e2e_test.go) together with vrouterTargetWithParamsManifest
 // and vrouterBindingManifest.
 func vrouterTemplateManifest(name, ns string) string {
@@ -527,14 +527,14 @@ func rolloutFixedIntervalFragment(waitInterval string) string {
 	return fmt.Sprintf("  rollout:\n    mode: FixedInterval\n    waitInterval: %s\n", waitInterval)
 }
 
-// vrouterConfigManifest renders a VRouterConfig that sets a deterministic system
+// VRouterConfigManifest renders a VRouterConfig that sets a deterministic system
 // host-name via the commands field (mirroring config/samples). The commands
 // block is injected into the provider's internal vbash apply script,
 // committed (and saved) in-guest; the resulting live hostname is what the QGA
 // check asserts.
 //
 //nolint:unparam // ns mirrors vrouterTargetManifest's signature
-func vrouterConfigManifest(name, ns, targetName, hostname string) string {
+func VRouterConfigManifest(name, ns, targetName, hostname string) string {
 	return fmt.Sprintf(`apiVersion: vrouter.kojuro.date/v1
 kind: VRouterConfig
 metadata:
@@ -581,33 +581,33 @@ spec:
 `, name, ns, targetName)
 }
 
-// applyManifest pipes a rendered manifest into `kubectl apply -f -`.
-func applyManifest(manifest string) error {
-	return applyManifestTo("", manifest)
+// ApplyManifest pipes a rendered manifest into `kubectl apply -f -`.
+func ApplyManifest(manifest string) error {
+	return ApplyManifestTo("", manifest)
 }
 
-// applyManifestTo is applyManifest against the cluster in kubeconfig; an empty
+// ApplyManifestTo is ApplyManifest against the cluster in kubeconfig; an empty
 // kubeconfig means the default cluster from KUBECONFIG.
-func applyManifestTo(kubeconfig, manifest string) error {
-	cmd := kubectlCmd(kubeconfig, "apply", "-f", "-")
+func ApplyManifestTo(kubeconfig, manifest string) error {
+	cmd := KubectlCmd(kubeconfig, "apply", "-f", "-")
 	cmd.Stdin = strings.NewReader(manifest)
 	_, err := utils.Run(cmd)
 	return err
 }
 
-// kubectlCmd builds a kubectl command for the cluster in kubeconfig. utils.Run
+// KubectlCmd builds a kubectl command for the cluster in kubeconfig. utils.Run
 // replaces cmd.Env, so the cluster is passed as a flag, not as KUBECONFIG. An
 // empty kubeconfig means the default cluster.
-func kubectlCmd(kubeconfig string, args ...string) *exec.Cmd {
+func KubectlCmd(kubeconfig string, args ...string) *exec.Cmd {
 	if kubeconfig != "" {
 		args = append([]string{"--kubeconfig", kubeconfig}, args...)
 	}
 	return exec.Command("kubectl", args...)
 }
 
-// getJSONPath reads a jsonpath expression off the named VRouterConfig, failing
+// GetJSONPath reads a jsonpath expression off the named VRouterConfig, failing
 // the enclosing Eventually block (via the supplied Gomega) on error.
-func getJSONPath(g Gomega, configName, jsonpath string) string {
+func GetJSONPath(g Gomega, configName, jsonpath string) string {
 	cmd := exec.Command("kubectl", "-n", "default", "get", "vrouterconfig", configName,
 		"-o", fmt.Sprintf("jsonpath=%s", jsonpath))
 	out, err := utils.Run(cmd)
@@ -615,7 +615,7 @@ func getJSONPath(g Gomega, configName, jsonpath string) string {
 	return strings.TrimSpace(out)
 }
 
-// getJSONPathTolerant behaves like getJSONPath but returns "" instead of
+// GetJSONPathTolerant behaves like GetJSONPath but returns "" instead of
 // failing the enclosing Eventually/Consistently block when the named
 // VRouterConfig does not exist (yet, or ever) — used by rollout-e2e's
 // Consistently windows that sample a downstream target's generated config
@@ -624,7 +624,7 @@ func getJSONPath(g Gomega, configName, jsonpath string) string {
 // --ignore-not-found makes kubectl exit 0 with empty output for a missing
 // object instead of erroring, so a genuine kubectl failure (bad flag,
 // unreachable apiserver) still fails the assertion via g.Expect(err).
-func getJSONPathTolerant(g Gomega, configName, jsonpath string) string {
+func GetJSONPathTolerant(g Gomega, configName, jsonpath string) string {
 	cmd := exec.Command("kubectl", "-n", "default", "get", "vrouterconfig", configName,
 		"--ignore-not-found", "-o", fmt.Sprintf("jsonpath=%s", jsonpath))
 	out, err := utils.Run(cmd)
@@ -634,7 +634,7 @@ func getJSONPathTolerant(g Gomega, configName, jsonpath string) string {
 
 // getBindingField reads a jsonpath expression off the named VRouterBinding,
 // failing the enclosing Eventually/Consistently block (via the supplied
-// Gomega) on error. Sibling of getJSONPath, which reads VRouterConfigs.
+// Gomega) on error. Sibling of GetJSONPath, which reads VRouterConfigs.
 func getBindingField(g Gomega, name, jsonpath string) string {
 	cmd := exec.Command("kubectl", "-n", "default", "get", "vrouterbinding", name,
 		"-o", fmt.Sprintf("jsonpath=%s", jsonpath))
@@ -643,13 +643,13 @@ func getBindingField(g Gomega, name, jsonpath string) string {
 	return strings.TrimSpace(out)
 }
 
-// guestExecCommand is a qemu-guest-agent guest-exec request.
-type guestExecCommand struct {
+// GuestExecCommand is a qemu-guest-agent guest-exec request.
+type GuestExecCommand struct {
 	Execute   string             `json:"execute"`
-	Arguments guestExecArguments `json:"arguments"`
+	Arguments GuestExecArguments `json:"arguments"`
 }
 
-type guestExecArguments struct {
+type GuestExecArguments struct {
 	Path          string   `json:"path"`
 	Arg           []string `json:"arg,omitempty"`
 	CaptureOutput bool     `json:"capture-output"`
@@ -662,15 +662,15 @@ type guestExecArguments struct {
 //
 //nolint:unparam // path kept for other guest commands
 func qgaGuestExec(ns, launcher, domain, path string, args ...string) (string, error) {
-	return qgaGuestExecOn("", ns, launcher, domain, path, args...)
+	return QGAGuestExecOn("", ns, launcher, domain, path, args...)
 }
 
-// qgaGuestExecOn is qgaGuestExec against the cluster in kubeconfig; an empty
+// QGAGuestExecOn is qgaGuestExec against the cluster in kubeconfig; an empty
 // kubeconfig means the default cluster.
-func qgaGuestExecOn(kubeconfig, ns, launcher, domain, path string, args ...string) (string, error) {
-	payload, err := json.Marshal(guestExecCommand{
+func QGAGuestExecOn(kubeconfig, ns, launcher, domain, path string, args ...string) (string, error) {
+	payload, err := json.Marshal(GuestExecCommand{
 		Execute: "guest-exec",
-		Arguments: guestExecArguments{
+		Arguments: GuestExecArguments{
 			Path:          path,
 			Arg:           args,
 			CaptureOutput: true,
@@ -680,7 +680,7 @@ func qgaGuestExecOn(kubeconfig, ns, launcher, domain, path string, args ...strin
 		return "", fmt.Errorf("marshal guest-exec command: %w", err)
 	}
 
-	resp, err := virshQGAOn(kubeconfig, ns, launcher, domain, string(payload))
+	resp, err := VirshQGAOn(kubeconfig, ns, launcher, domain, string(payload))
 	if err != nil {
 		return "", fmt.Errorf("guest-exec dispatch: %w", err)
 	}
@@ -698,7 +698,7 @@ func qgaGuestExecOn(kubeconfig, ns, launcher, domain, path string, args ...strin
 
 	for range 120 {
 		statusPayload := fmt.Sprintf(`{"execute":"guest-exec-status","arguments":{"pid":%d}}`, pidResp.Return.Pid)
-		statusResp, err := virshQGAOn(kubeconfig, ns, launcher, domain, statusPayload)
+		statusResp, err := VirshQGAOn(kubeconfig, ns, launcher, domain, statusPayload)
 		if err != nil {
 			return "", fmt.Errorf("guest-exec-status: %w", err)
 		}
@@ -738,13 +738,13 @@ func qgaGuestExecOn(kubeconfig, ns, launcher, domain, path string, args ...strin
 	return "", fmt.Errorf("guest-exec %s timed out waiting for exit", path)
 }
 
-// virshQGAOn issues a raw qemu-guest-agent JSON command via `virsh
+// VirshQGAOn issues a raw qemu-guest-agent JSON command via `virsh
 // qemu-agent-command` inside the virt-launcher `compute` container — exactly how
 // the operator's KubeVirt provider talks to the guest.
 //
 // An empty kubeconfig means the default cluster.
-func virshQGAOn(kubeconfig, ns, launcher, domain, agentJSON string) (string, error) {
-	cmd := kubectlCmd(kubeconfig, "-n", ns, "exec", launcher, "-c", "compute", "--",
+func VirshQGAOn(kubeconfig, ns, launcher, domain, agentJSON string) (string, error) {
+	cmd := KubectlCmd(kubeconfig, "-n", ns, "exec", launcher, "-c", "compute", "--",
 		"virsh", "qemu-agent-command", domain, agentJSON)
 	return utils.Run(cmd)
 }
