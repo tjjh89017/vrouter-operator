@@ -43,7 +43,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/tjjh89017/vrouter-operator/internal/provider/endpoint"
-	"github.com/tjjh89017/vrouter-operator/internal/provider/flavor"
 	"github.com/tjjh89017/vrouter-operator/internal/provider/qga"
 	providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
 )
@@ -100,6 +99,9 @@ type Provider struct {
 	noEndpointProbes bool
 	// now returns the operator time; nil means time.Now.
 	now func() time.Time
+	// pollInterval is the wait between two status reads of a short guest
+	// command. Zero means qga.CapturePollInterval.
+	pollInterval time.Duration
 }
 
 func (p *Provider) clock() time.Time {
@@ -164,92 +166,39 @@ func (p *Provider) IsVMRunning(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-// CheckReady verifies QGA responds to ping, detects the guest OS flavor, then
-// polls the SubState of that flavor's router service until it reports "exited"
-// — the service is a oneshot unit that runs to completion, so readiness is
-// "has finished", not "is-active/running".
+// CheckReady checks that the guest agent answers, detects the guest OS
+// flavor and waits for the router service unit of that flavor to finish
+// (qga.CheckReady).
 func (p *Provider) CheckReady(ctx context.Context) error {
-	if _, err := p.runQGA(ctx, qga.CmdPing); err != nil {
-		return fmt.Errorf("QGA not responding: %w", err)
-	}
-
-	fl, err := p.detectFlavor(ctx)
-	if err != nil {
-		return fmt.Errorf("detect guest OS flavor: %w", err)
-	}
-	unit := fl.RouterServiceUnit()
-
-	out, err := p.runGuestExecCapture(ctx, fmt.Sprintf(qga.CmdExecServiceSubState, unit))
-	if err != nil {
-		return fmt.Errorf("service substate check: %w", err)
-	}
-	substate := strings.TrimSpace(out)
-	if substate != "exited" {
-		return fmt.Errorf("%s not ready (substate=%s)", unit, providertypes.Truncate(substate, providertypes.MaxEmbeddedText))
-	}
-	return nil
+	return qga.CheckReady(ctx, guest{p}, p.pollInterval)
 }
 
-// detectFlavor reads /etc/os-release from the guest via QGA and resolves the
-// guest OS flavor from its ID field. An unmappable ID is surfaced as an error.
-func (p *Provider) detectFlavor(ctx context.Context) (flavor.Flavor, error) {
-	out, err := p.runGuestExecCapture(ctx, qga.CmdExecOSRelease)
-	if err != nil {
-		return nil, fmt.Errorf("read /etc/os-release: %w", err)
-	}
-	id := parseOSReleaseID(out)
-	if id == "" {
-		return nil, fmt.Errorf("no ID field in /etc/os-release")
-	}
-	return flavor.ByID(id)
+// runGuestExecCapture runs argv in the guest, polls its status until it
+// exits, and returns its stdout. A process that does not exit normally with
+// code 0 is reported as an error.
+func (p *Provider) runGuestExecCapture(ctx context.Context, argv []string) (string, error) {
+	return qga.RunCapture(ctx, guest{p}, argv, p.pollInterval)
 }
 
-// runGuestExecCapture runs a guest-exec QGA command, polls guest-exec-status
-// until the process exits, and returns its base64-decoded stdout. A process
-// that does not exit normally with code 0 is reported as an error.
-func (p *Provider) runGuestExecCapture(ctx context.Context, execCmd string) (string, error) {
-	resp, err := p.runQGA(ctx, execCmd)
-	if err != nil {
-		return "", err
-	}
-	pid, err := startedPID(resp)
-	if err != nil {
-		return "", err
-	}
+// guest is the guest agent of the VM of p, reached through virsh
+// qemu-agent-command.
+type guest struct{ p *Provider }
 
-	// Poll until the process exits (completes quickly in practice).
-	for {
-		st, err := p.GetExecStatus(ctx, pid)
-		if err != nil {
-			return "", err
-		}
-		if st.Exited {
-			if !st.Succeeded() {
-				return "", fmt.Errorf("guest-exec failed (%s)", st.ExitText())
-			}
-			return st.Stdout, nil
-		}
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-time.After(500 * time.Millisecond):
-		}
-	}
+func (g guest) Ping(ctx context.Context) error {
+	_, err := g.p.runQGA(ctx, qga.CmdPing)
+	return err
 }
 
-// parseOSReleaseID extracts the ID field from /etc/os-release content. Values
-// may be quoted; surrounding quotes and whitespace are stripped. It matches
-// only the exact "ID=" key, never "ID_LIKE=".
-func parseOSReleaseID(content string) string {
-	for _, line := range strings.Split(content, "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "ID=") {
-			continue
-		}
-		val := strings.TrimSpace(strings.TrimPrefix(line, "ID="))
-		return strings.Trim(val, `"'`)
+func (g guest) StartCapture(ctx context.Context, argv []string) (int64, error) {
+	resp, err := g.p.runQGA(ctx, qga.GuestExec(argv, true))
+	if err != nil {
+		return 0, err
 	}
-	return ""
+	return startedPID(resp)
+}
+
+func (g guest) ExecStatus(ctx context.Context, pid int64) (*providertypes.ExecStatus, error) {
+	return g.p.execStatus(ctx, pid)
 }
 
 // maxArgStrlen is the longest execve argument Linux accepts, without its
@@ -396,6 +345,16 @@ func (p *Provider) removeFiles(ctx context.Context, argv []string) {
 // restarted or already reported the process as exited, gives an error that
 // wraps providertypes.ErrExecResultLost.
 func (p *Provider) GetExecStatus(ctx context.Context, pid int64) (*providertypes.ExecStatus, error) {
+	st, err := p.execStatus(ctx, pid)
+	if err != nil {
+		return nil, err
+	}
+	qga.MarkApplyBusy(st)
+	return st, nil
+}
+
+// execStatus reads the state of the guest process pid.
+func (p *Provider) execStatus(ctx context.Context, pid int64) (*providertypes.ExecStatus, error) {
 	resp, err := p.runQGA(ctx, fmt.Sprintf(qga.CmdExecStatus, pid))
 	if err != nil {
 		if unknownPID(err) {
@@ -421,7 +380,6 @@ func (p *Provider) GetExecStatus(ctx context.Context, pid int64) (*providertypes
 	if st.Exited {
 		st.ExitCode, st.Signal = qga.ExitResult(result.Return.ExitCode, result.Return.Signal)
 	}
-	qga.MarkApplyBusy(st)
 	return st, nil
 }
 

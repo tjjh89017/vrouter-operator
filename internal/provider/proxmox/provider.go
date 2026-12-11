@@ -67,6 +67,9 @@ type Provider struct {
 	// transferTimeout bounds the requests of one apply transfer in parts.
 	// Zero means qga.TransferTimeout.
 	transferTimeout time.Duration
+	// pollInterval is the wait between two status reads of a short guest
+	// command. Zero means qga.CapturePollInterval.
+	pollInterval time.Duration
 }
 
 // New creates a Proxmox provider bound to the given VM.
@@ -347,48 +350,37 @@ func (p *Provider) IsVMRunning(ctx context.Context) (bool, error) {
 	return result.Data.Status == "running", nil
 }
 
-// CheckReady verifies QGA responds to ping, then polls the SubState of
-// vyos-router.service until it reports "exited" — the service is a oneshot
-// unit that runs to completion, so readiness is "has finished", not
-// "is-active/running".
+// CheckReady checks that the guest agent answers, detects the guest OS
+// flavor and waits for the router service unit of that flavor to finish
+// (qga.CheckReady).
 func (p *Provider) CheckReady(ctx context.Context) error {
 	node, err := p.resolveNode(ctx)
 	if err != nil {
 		return err
 	}
+	return qga.CheckReady(ctx, guest{p: p, node: node}, p.pollInterval)
+}
 
-	if err := p.agentPing(ctx, node); err != nil {
-		return fmt.Errorf("QGA not responding: %w", err)
-	}
+// guest is the guest agent of the VM of p on node, reached through the
+// agent endpoints of the PVE API.
+type guest struct {
+	p    *Provider
+	node string
+}
 
-	pid, err := p.agentExec(ctx, node, safeToRepeat, []string{
-		"/usr/bin/systemctl", "show", "-p", "SubState", "--value", qga.VyOSService,
-	})
-	if err != nil {
-		return fmt.Errorf("service substate check: %w", err)
-	}
+func (g guest) Ping(ctx context.Context) error {
+	return g.p.agentPing(ctx, g.node)
+}
 
-	for {
-		status, err := p.agentExecStatus(ctx, node, pid)
-		if err != nil {
-			return fmt.Errorf("service substate status: %w", err)
-		}
-		if status.Exited {
-			if !status.Succeeded() {
-				return fmt.Errorf("systemctl show failed (%s)", status.ExitText())
-			}
-			substate := strings.TrimSpace(status.Stdout)
-			if substate != "exited" {
-				return fmt.Errorf("%s not ready (substate=%s)", qga.VyOSService, substate)
-			}
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(500 * time.Millisecond):
-		}
-	}
+// StartCapture starts argv through agent/exec, which always captures the
+// output. The commands of the readiness check only read, so the request is
+// safe to repeat.
+func (g guest) StartCapture(ctx context.Context, argv []string) (int64, error) {
+	return g.p.agentExec(ctx, g.node, safeToRepeat, argv)
+}
+
+func (g guest) ExecStatus(ctx context.Context, pid int64) (*providertypes.ExecStatus, error) {
+	return g.p.agentExecStatus(ctx, g.node, pid)
 }
 
 const (

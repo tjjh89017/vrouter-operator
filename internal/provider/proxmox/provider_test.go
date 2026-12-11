@@ -22,9 +22,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -158,6 +160,33 @@ func execStatusResponse(exited bool, exitCode int, stdout, stderr string) []byte
 	return out
 }
 
+// osReleasePID is the pid that readyExec gives the read of /etc/os-release.
+const osReleasePID = 122
+
+// readyExec answers agent/exec of the readiness check: pid osReleasePID for
+// the read of /etc/os-release and pid 123 for any other command.
+func readyExec(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	if strings.Contains(string(body), "/etc/os-release") {
+		_, _ = fmt.Fprintf(w, `{"data":{"pid":%d}}`, osReleasePID)
+		return
+	}
+	_, _ = w.Write([]byte(`{"data":{"pid":123}}`))
+}
+
+// readyStatus answers agent/exec-status of the readiness check: the
+// os-release of a VyOS guest for osReleasePID, and substate for any other
+// pid.
+func readyStatus(substate http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("pid") == strconv.Itoa(osReleasePID) {
+			_, _ = w.Write(execStatusResponse(true, 0, "NAME=\"VyOS\"\nID=vyos\n", ""))
+			return
+		}
+		substate(w, r)
+	}
+}
+
 func newCachedNodeProvider(handler http.Handler) (*Provider, *httptest.Server) {
 	srv := httptest.NewServer(handler)
 	p := &Provider{
@@ -180,12 +209,10 @@ func TestCheckReady_Success(t *testing.T) {
 	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/ping", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"data":{}}`))
 	})
-	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"data":{"pid":123}}`))
-	})
-	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec-status", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec", testNode, testVMID), readyExec)
+	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec-status", testNode, testVMID), readyStatus(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(execStatusResponse(true, 0, "exited", ""))
-	})
+	}))
 	p, srv := newCachedNodeProvider(mux)
 	defer srv.Close()
 
@@ -226,12 +253,10 @@ func TestCheckReady_SubstateCheckNonZeroExit(t *testing.T) {
 	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/ping", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"data":{}}`))
 	})
-	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"data":{"pid":123}}`))
-	})
-	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec-status", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec", testNode, testVMID), readyExec)
+	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec-status", testNode, testVMID), readyStatus(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(execStatusResponse(true, 1, "", "systemctl: command not found"))
-	})
+	}))
 	p, srv := newCachedNodeProvider(mux)
 	defer srv.Close()
 
@@ -239,7 +264,7 @@ func TestCheckReady_SubstateCheckNonZeroExit(t *testing.T) {
 	if err == nil {
 		t.Fatalf("CheckReady() returned nil error, want an error for a non-zero substate-check exit code")
 	}
-	if !strings.Contains(err.Error(), "systemctl show failed") {
+	if !strings.Contains(err.Error(), "service substate check: guest-exec failed") {
 		t.Fatalf("error = %q, want it to mention the failed substate check", err.Error())
 	}
 }
@@ -252,12 +277,10 @@ func TestCheckReady_SubstateNotExited_Rejected(t *testing.T) {
 	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/ping", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"data":{}}`))
 	})
-	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"data":{"pid":123}}`))
-	})
-	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec-status", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec", testNode, testVMID), readyExec)
+	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec-status", testNode, testVMID), readyStatus(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(execStatusResponse(true, 0, "running", ""))
-	})
+	}))
 	p, srv := newCachedNodeProvider(mux)
 	defer srv.Close()
 
@@ -279,16 +302,14 @@ func TestCheckReady_PollsUntilSubstateCheckExits(t *testing.T) {
 	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/ping", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"data":{}}`))
 	})
-	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"data":{"pid":123}}`))
-	})
-	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec-status", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec", testNode, testVMID), readyExec)
+	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec-status", testNode, testVMID), readyStatus(func(w http.ResponseWriter, r *http.Request) {
 		if pollCount.Add(1) == 1 {
 			_, _ = w.Write(execStatusResponse(false, 0, "", ""))
 			return
 		}
 		_, _ = w.Write(execStatusResponse(true, 0, "exited", ""))
-	})
+	}))
 	p, srv := newCachedNodeProvider(mux)
 	defer srv.Close()
 
@@ -307,14 +328,12 @@ func TestCheckReady_ContextCanceledWhilePolling(t *testing.T) {
 	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/ping", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"data":{}}`))
 	})
-	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"data":{"pid":123}}`))
-	})
-	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec-status", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec", testNode, testVMID), readyExec)
+	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec-status", testNode, testVMID), readyStatus(func(w http.ResponseWriter, r *http.Request) {
 		// Always "still running" so CheckReady would poll forever without a
 		// working context-cancellation check.
 		_, _ = w.Write(execStatusResponse(false, 0, "", ""))
-	})
+	}))
 	p, srv := newCachedNodeProvider(mux)
 	defer srv.Close()
 
@@ -574,12 +593,10 @@ func TestCheckReady_SubstateCheckKilledBySignal(t *testing.T) {
 	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/ping", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"data":{}}`))
 	})
-	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"data":{"pid":123}}`))
-	})
-	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec-status", testNode, testVMID), func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec", testNode, testVMID), readyExec)
+	mux.HandleFunc(fmt.Sprintf("/api2/json/nodes/%s/qemu/%d/agent/exec-status", testNode, testVMID), readyStatus(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(killedStatus))
-	})
+	}))
 	p, srv := newCachedNodeProvider(mux)
 	defer srv.Close()
 
