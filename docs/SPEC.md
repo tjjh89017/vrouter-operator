@@ -428,26 +428,39 @@ func mergeParams(base, override apiextensionsv1.JSON) (map[string]interface{}, e
 ### 5.1 Configuration
 
 ```go
-import "github.com/Masterminds/sprig/v3"
+import "github.com/tjjh89017/vrouter-operator/internal/template"
 
-func renderTemplate(templateStr string, data map[string]interface{}) (string, error) {
-    tmpl, err := template.New("config").
-        Funcs(sprig.TxtFuncMap()).
-        Parse(templateStr)
-    if err != nil {
-        return "", err
-    }
-    var buf bytes.Buffer
-    err = tmpl.Execute(&buf, data)
-    return buf.String(), err
-}
+// Render parses templateStr with template.Funcs() (sprig's TxtFuncMap with
+// the changes below) and executes it into a writer that fails past
+// template.MaxRenderedBytes.
+out, err := template.Render(templateStr, data)
 ```
 
-**Function denylist**: templates render inside the operator process, so the full sprig function map is not exposed as-is. `env`, `expandenv`, and `getHostByName` are removed before parsing — an unrestricted template could otherwise read the operator pod's environment (potentially including injected secrets/tokens) via `{{ env "X" }}`/`{{ expandenv "$X" }}`, or trigger arbitrary DNS lookups via `getHostByName`. All other sprig helpers (`default`, `has`, `range`, etc.) are unaffected. This filtered function map is the single source of truth for both controller-side rendering and the VRouterTemplate validating webhook's admission-time syntax check (§6.2), so a template calling a denied function is rejected at admission with "function ... not defined" instead of only failing later at reconcile.
+**Function denylist**: templates render inside the operator process, with its permissions and its CPU and memory, so the full sprig function map is not exposed as-is. These functions are removed before parsing:
+
+- `env`, `expandenv`, `getHostByName`: an unrestricted template could otherwise read the operator pod's environment (potentially including injected secrets/tokens) via `{{ env "X" }}`/`{{ expandenv "$X" }}`, or trigger arbitrary DNS lookups via `getHostByName`.
+- `genPrivateKey`, `genCA`, `genCAWithKey`, `genSelfSignedCert`, `genSelfSignedCertWithKey`, `genSignedCert`, `genSignedCertWithKey`, `buildCustomCert`, `bcrypt`, `htpasswd`, `derivePassword`, `encryptAES`, `decryptAES`: key generation, password hashing and `derivePassword` (scrypt) cost seconds of CPU or tens of MiB of memory per call, so a template with many calls stalls the operator. `buildCustomCert` only builds the CA argument of `genSignedCert`, and the AES functions go with them; a router configuration has no use for any of them.
+
+This filtered function map is the single source of truth for both controller-side rendering and the VRouterTemplate validating webhook's admission-time syntax check (§6.2), so a template calling a removed function is rejected at admission with `function "<name>" not defined` instead of only failing later at reconcile.
+
+**Bounds**: a render fails with a clear error instead of exhausting the operator's memory:
+
+- **Output**: one render (one `config` or `commands` field of one template for one target) writes at most `MaxRenderedBytes` = 4 MiB. The write that would pass it fails the render with `rendered output passes the limit of 4194304 bytes`. No provider accepts a larger configuration: the vrouter-daemon provider takes the most, a payload under its 4 MiB gRPC receive limit; the KubeVirt and Proxmox providers take an apply script of at most 256 KiB.
+- **`repeat`, `indent`, `nindent`, `randAlphaNum`, `randAlpha`, `randAscii`, `randNumeric`, `randBytes`**: a result longer than 4 MiB (the count of `repeat` times the length of its string; the spaces of `indent` times the number of lines, plus the input) fails the render before it is built. Such a value could never reach the output. A negative count fails too (sprig panics on it).
+- **`until`, `untilStep`, `seq`**: a list of more than 65536 elements fails the render before it is built. 65536 covers every 16-bit range that a router configuration iterates over, such as all port numbers or all VLAN IDs. Sprig v3.3.0 bounds none of these functions; its `untilStep` also loops without end when the loop variable overflows near the end of the int range, and the bounded form counts the elements first, so it cannot.
+
+The bounded forms give the same result as sprig below the limits. **Not bounded**, on purpose:
+
+- CPU time. A template can loop for a long time without output, for example two nested `range until 65536` (4 billion steps). `text/template` has no step counter and `Execute` takes no context, so the render cannot be stopped from outside; a timeout around it would leave the goroutine running. Such a template stalls the binding reconcile that renders it.
+- Values built by composition. Each function result is bounded by its inputs, but a chain can grow a value step by step, for example `printf "%s%s" $x $x` or `replace "a" $big $big` in a loop. Bounding this would need a size check in every function, the `text/template` builtins included.
+
+Only the author of a VRouterTemplate can write such a template; the pod memory limit of the operator stays the last bound.
+
+**Values that change at every render**: `now`, `date`/`dateInZone` of `now`, `htmlDate`, `ago`, `randAlphaNum`, `randAlpha`, `randAscii`, `randNumeric`, `randBytes`, `randInt`, `shuffle` and `uuidv4` stay available, but each render gives a new value. A template that uses one of them produces a new configuration at every render, so the binding writes a new VRouterConfig spec and the router applies the configuration again at every reconcile of the binding: any change of the binding, its templates, params or targets, every controller restart, and every requeue of a rollout (`pollInterval`, `waitInterval`). Pass such a value through `params` instead when it must stay the same.
 
 ### 5.2 Common sprig Functions
 
-The function set is sprig v3's `TxtFuncMap()` minus the denylist in §5.1 (`env`, `expandenv`, `getHostByName`). Note that `required` and `toYaml` are **not** available — those are Helm-specific additions, not sprig functions, and are not implemented by this operator.
+The function set is sprig v3's `TxtFuncMap()` minus the denylist in §5.1, with the bounded forms of §5.1. Note that `required` and `toYaml` are **not** available — those are Helm-specific additions, not sprig functions, and are not implemented by this operator.
 
 | Function | Purpose | Example |
 |----------|---------|---------|
@@ -472,7 +485,7 @@ Performs cross-field validation and reference checks that kubebuilder JSON schem
 | VRouterTarget | `provider.kubevirt` (with non-empty `name`) must be set when `type=kubevirt`; if `provider.kubevirt.kubeconfig` is set, `kubeconfig.secretRef.name` and `kubeconfig.secretRef.key` must be non-empty (the webhook does not check that the Secret exists or parse the kubeconfig; the provider does that at reconcile time, §9.6.1); `provider.proxmox` must be set when `type=proxmox`; `provider.daemon` (with non-empty `address` and `agentID`) must be set when `type=vrouter-daemon`; for Proxmox, `clusterRef.name` is mandatory and `clusterRef.namespace`, if set, must equal the VRouterTarget's own namespace (cross-namespace references are rejected); for KubeVirt without `kubeconfig`, `kubevirt.namespace`, if set, must equal the VRouterTarget's own namespace (with `kubeconfig` it names a namespace of the remote cluster and is not restricted). On **delete**, rejected if any VRouterBinding's `targetRefs` or any VRouterConfig's `targetRef` in the same namespace still resolves to this VRouterTarget (error names one referencing object and, if more exist, how many others) — VRouterTarget and VRouterParams (below) are the only two CRDs in this table whose webhooks register the `delete` verb. This check fails closed: a `List` error on either kind blocks the deletion rather than letting it through, and a referencing object that is itself already terminating (non-nil `deletionTimestamp`) still counts as a blocker until its own finalizer is removed |
 | VRouterConfig | `spec.targetRef` must resolve to an existing VRouterTarget; `spec.targetRef.namespace`, if set, must equal the VRouterConfig's own namespace (cross-namespace references are rejected). VRouterConfig does **not** carry its own `provider` block, so there is no provider cross-field validation here — only the targetRef checks above. On create, and on an update that changes `spec.targetRef`, an admission **warning** (never a rejection) names another VRouterConfig that already uses the same target, and says which of the two is applied by the controller order (older `creationTimestamp`, then namespace, then name; a new config counts as the youngest) (§7.2 "One VRouterConfig per target"). |
 | VRouterBinding | `spec.targetRefs` must not be empty; at least one of `spec.templateRef` (deprecated) or `spec.templateRefs` must be set; every entry in `spec.templateRef`, `spec.templateRefs[]`, `spec.paramsRefs[]`, and `spec.targetRefs[]` must resolve to an existing object, and each entry's `namespace`, if set, must equal the VRouterBinding's own namespace (cross-namespace references are rejected); `spec.paramsRefs` is optional — an empty or absent list is valid and simply skips this check. `spec.rollout` (§7.1): a nil `rollout`, an empty `rollout: {}`, or an explicit `mode: Disabled` skip every check below entirely — an otherwise-invalid Disabled rollout must never block a create/update. Only the fields belonging to the *selected* mode are checked; fields belonging to the other mode are ignored regardless of their value. `mode: FixedInterval` requires `waitInterval` greater than zero; `mode: WaitForApplied` requires `pollInterval` and `waitAfterApplied` to not be negative (both default and are otherwise unconstrained). On create, and on an update for each `targetRefs` entry that the update adds, an admission **warning** (never a rejection) is returned for an entry that a VRouterConfig not owned by this binding already uses (that older config stays applied, so the config of this binding for the target is not applied), or else that another VRouterBinding of the namespace also lists (neutral: the configs of both bindings may not exist yet, so the webhook does not say which one is applied) (§7.2 "One VRouterConfig per target") |
-| VRouterTemplate | `spec.config` and `spec.commands`, when set, must each parse as valid Go `text/template` syntax (parsed with the same sprig FuncMap used at render time — see §5.1); a syntax error is rejected at admission instead of surfacing later as a render failure |
+| VRouterTemplate | `spec.config` and `spec.commands`, when set, must each parse as valid Go `text/template` syntax (parsed with the same sprig FuncMap used at render time — see §5.1); a syntax error, or a call of a function that §5.1 removes (the error names it), is rejected at admission instead of surfacing later as a render failure. The bounds of §5.1 apply at render time only |
 | ProxmoxCluster | `spec.endpoints` must be non-empty, and no entry may be an empty string; `spec.syncInterval` must be greater than zero; `spec.credentialsRef.name` must be non-empty |
 | VRouterParams | `ValidateCreate`/`ValidateUpdate` are no-ops — the schemaless `params` block has no cross-field constraints to check. On **delete**, rejected if any VRouterBinding's `spec.paramsRefs` in the same namespace still resolves to this VRouterParams (error names one referencing binding and, if more exist, how many others); unlike VRouterTarget, no other CRD references a VRouterParams, so only bindings are checked. This check fails closed the same way as VRouterTarget's delete check above (a `List` error blocks the deletion) |
 
@@ -497,6 +510,8 @@ If multiple namespaces need to target VMs on the same Proxmox cluster, co-locate
 These admission rules reject objects that v1.3.2 accepted. An existing object keeps working until its next create or update, which the webhook then rejects. Check and fix these objects before or right after the upgrade:
 
 - **KubeVirt target in another namespace.** A VRouterTarget without `provider.kubevirt.kubeconfig` whose `provider.kubevirt.namespace` is set and differs from the VRouterTarget's own namespace is rejected. Move the VRouterTarget (and its VRouterConfigs and VRouterBindings) into the namespace of the VM, or remove `kubevirt.namespace`. A remote target (with `kubeconfig`) is not affected.
+- **Removed template functions.** A VRouterTemplate that calls `genPrivateKey`, `genCA`, `genCAWithKey`, `genSelfSignedCert`, `genSelfSignedCertWithKey`, `genSignedCert`, `genSignedCertWithKey`, `buildCustomCert`, `bcrypt`, `htpasswd`, `derivePassword`, `encryptAES` or `decryptAES` is rejected at its next create or update, and an existing one fails to render: the binding reports the render error and keeps the VRouterConfigs it wrote before. Remove the call; put a key, certificate or password hash that the router needs into `params`.
+- **Template bounds.** A render whose output passes 4 MiB fails, and so does a `repeat`, `indent`, `nindent` or random string past 4 MiB and an `until`, `untilStep` or `seq` past 65536 elements (§5.1).
 
 ---
 

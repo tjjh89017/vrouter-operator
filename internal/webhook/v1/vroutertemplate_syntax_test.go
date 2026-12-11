@@ -18,6 +18,7 @@ package v1
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -113,8 +114,8 @@ func TestVRouterTemplateValidateUpdate_InvalidSyntax_Rejected(t *testing.T) {
 
 // TestVRouterTemplateValidateCreate_DeniedFunc_Rejected asserts that a
 // template calling a sprig function removed from the render-time FuncMap
-// (env, expandenv, getHostByName — see internal/template.Funcs) is rejected
-// at admission. Before this test, the webhook parsed templates with the full,
+// (see internal/template.Funcs) is rejected at admission, with an error that
+// names the function. Before this test, the webhook parsed templates with the full,
 // unfiltered sprig.TxtFuncMap(), so such a template was accepted here and
 // only failed later at reconcile with a "function ... not defined" error,
 // although admission must parse with the same sprig FuncMap used at render
@@ -127,6 +128,16 @@ func TestVRouterTemplateValidateCreate_DeniedFunc_Rejected(t *testing.T) {
 		{name: "env", config: `{{ env "HOME" }}`},
 		{name: "expandenv", config: `{{ expandenv "$HOME" }}`},
 		{name: "getHostByName", config: `{{ getHostByName "localhost" }}`},
+		{name: "genPrivateKey", config: `{{ genPrivateKey "rsa" }}`},
+		{name: "genCA", config: `{{ genCA "ca" 365 }}`},
+		{name: "genSelfSignedCert", config: `{{ genSelfSignedCert "x" nil nil 365 }}`},
+		{name: "genSignedCertWithKey", config: `{{ genSignedCertWithKey "x" nil nil 365 . . }}`},
+		{name: "buildCustomCert", config: `{{ buildCustomCert "a" "b" }}`},
+		{name: "bcrypt", config: `{{ bcrypt "pw" }}`},
+		{name: "htpasswd", config: `{{ htpasswd "user" "pw" }}`},
+		{name: "derivePassword", config: `{{ derivePassword 1 "long" "pw" "user" "site" }}`},
+		{name: "encryptAES", config: `{{ encryptAES "key" "text" }}`},
+		{name: "decryptAES", config: `{{ decryptAES "key" "text" }}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tmpl := &vrouterv1.VRouterTemplate{
@@ -143,7 +154,26 @@ func TestVRouterTemplateValidateCreate_DeniedFunc_Rejected(t *testing.T) {
 			if !strings.Contains(err.Error(), "spec.config: invalid template syntax") {
 				t.Fatalf("error = %q, want substring %q", err.Error(), "spec.config: invalid template syntax")
 			}
+			if want := fmt.Sprintf("function %q not defined", tc.name); !strings.Contains(err.Error(), want) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), want)
+			}
 		})
+	}
+}
+
+// TestVRouterTemplateValidateCreate_BoundedFuncs_Accepted asserts that the
+// functions that render replaces with bounded forms still parse at admission.
+func TestVRouterTemplateValidateCreate_BoundedFuncs_Accepted(t *testing.T) {
+	tmpl := &vrouterv1.VRouterTemplate{
+		ObjectMeta: metaObj("tmpl-bounded-funcs"),
+		Spec: vrouterv1.VRouterTemplateSpec{
+			Config: `{{ repeat 2 "x" }}{{ range until 3 }}{{ end }}{{ range untilStep 0 4 2 }}{{ end }}{{ seq 3 }}` +
+				`{{ indent 2 "x" }}{{ nindent 2 "x" }}{{ randAlpha 3 }}{{ randBytes 3 }}{{ now }}{{ uuidv4 }}`,
+		},
+	}
+	v := &VRouterTemplateCustomValidator{}
+	if _, err := v.ValidateCreate(context.Background(), tmpl); err != nil {
+		t.Fatalf("expected the bounded functions to be accepted, got error: %v", err)
 	}
 }
 
