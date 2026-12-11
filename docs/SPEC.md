@@ -872,7 +872,7 @@ onChange():
        CheckReady cannot keep the config in Applying forever just because
        step 4 is never reached. Otherwise: if phase was Applied, reset
        phase=Pending and set condition Applied=False (reason=RouterNotReady,
-       message includes the CheckReady error) in the same status patch, since
+       message includes the CheckReady error) in the same status write, since
        a previously-Applied result can no longer be trusted once the router
        stops answering ready checks (commonly a mid-reboot window). If phase
        was not Applied, status is left untouched (nothing to invalidate).
@@ -1131,8 +1131,9 @@ kubectl wait --for=condition=Applied vrouterconfig/myconfig --timeout=60s
    interval in the future (a clock set back) does not hold the poll back.
 
 2. Read credentials from Secret (api-token-id + api-token-secret)
-   → missing: set Synced=False (only when the condition changes), return
-     the error; no poll
+   → Secret not readable: Synced=False, reason=CredentialsNotFound; a key
+     missing or empty: Synced=False, reason=InvalidCredentials. Written
+     only when the condition changes; return the error; no poll
    Select the shared HTTP client for insecureSkipTLSVerify (see §2.4)
 
 2b. Record the attempt: status.lastAttemptTime = now, written before the
@@ -1173,7 +1174,7 @@ kubectl wait --for=condition=Applied vrouterconfig/myconfig --timeout=60s
      d. If the status changes: write VRouterTarget.status
         (write "record Proxmox node and reboot time")
 
-5. Set status.lastSyncTime = now, update Synced condition
+5. Set status.lastSyncTime = now, Synced=True, reason=SyncSucceeded
    (write "record sync result")
    Return RequeueAfter(syncInterval); after any failed write, return the
    errors instead (the next reconcile waits in step 1)
@@ -1580,8 +1581,10 @@ type VRouterTargetStatus struct {
     // +optional
     VMRunning bool `json:"vmRunning,omitempty"`
     // Conditions: Ready=False with reason UnresolvedReference while
-    // provider.proxmox.clusterRef names another namespace (§7.6); a target
-    // that is used has no Ready condition.
+    // provider.proxmox.clusterRef names another namespace, or while
+    // provider.New refuses the target as invalid (an in-cluster KubeVirt
+    // target whose kubevirt.namespace names another namespace) (§7.6); a
+    // target that is used has no Ready condition.
     // +listType=map
     // +listMapKey=type
     // +optional
@@ -1688,6 +1691,7 @@ type RolloutStatus struct {
 //+kubebuilder:subresource:status
 //+kubebuilder:resource:shortName={vrc,vrouterconfig}
 //+kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+//+kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Applied")].reason`
 //+kubebuilder:printcolumn:name="Target",type=string,JSONPath=`.spec.targetRef.name`
 //+kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 type VRouterConfig struct {
@@ -1752,8 +1756,10 @@ type VRouterConfigStatus struct {
 ### 9.5 Shared Types
 
 ```go
-// NameRef is a reference to a resource by name, optionally in another namespace.
-// When Namespace is empty, the namespace of the referencing resource is used.
+// NameRef is a reference to a resource by name. When Namespace is empty, the
+// namespace of the referencing resource is used; a Namespace that names
+// another namespace is rejected by the webhook and refused by the
+// controllers (§6.2).
 type NameRef struct {
     // +optional
     Namespace string `json:"namespace,omitempty"`
@@ -1836,7 +1842,7 @@ type KubeconfigRef struct {
 - 30s (`kubevirt.RemoteExecTimeout`) bounds each pod exec through a context deadline. `rest.Config.Timeout` does not apply to the exec stream. The exec uses WebSocket only (§2.3), and the deadline cancels it cleanly in every phase: the WebSocket dialer applies the deadline to the connect and the handshake, and after the upgrade the executor returns on the deadline and closes the connection. client-go's WebSocket heartbeat goroutine notices the closed connection at its next ping and exits within 5s; no goroutine stays behind. Each exec runs one short QGA command (one `virsh qemu-agent-command`), so 30s, the same bound as one Proxmox QGA API call, leaves ample margin.
 - 1 MiB (`kubevirt.RemoteExecOutputLimit`) bounds the bytes kept from each of stdout and stderr of a remote pod exec, so a server that completes the upgrade and streams output until the timeout cannot exhaust the operator's memory. Passing the limit stops the exec at once with a "pod exec output too large" error. The largest legitimate output is one `guest-exec-status` reply that carries the apply script's base64-encoded output, which stays far below 1 MiB for a router config commit. The local path has no output limit.
 - A consequence of the 1 MiB cap: base64 grows data by 4/3, so an apply script whose raw stdout and stderr together pass about 768 KiB makes the `guest-exec-status` reply pass the cap. On a remote cluster, the first status poll that finds the exec exited fails with the output-too-large error. The guest agent has given out the result with that reply and forgets the pid, so the next poll gets its unknown-pid error, which the provider reports as a lost result (§2.2): the controller dispatches the same configuration again, the new run gives the same output, and the third such dispatch ends in Failed with reason ResultLost. Keep `commands` output small on remote targets.
-- Text from the router or a server goes into a status or condition message only in bounded form, with a "...(truncated, N bytes total)" marker: at most 2 KiB (`types.MaxEmbeddedText`) of a virsh stderr, a QGA error description, a unit substate or an apply script's stderr, and at most 8 KiB (`types.MaxStatusMessage`) for the whole VRouterConfig `status.message`, its `Applied` condition message, and the ProxmoxCluster `Synced` condition message. The CRD limits a condition message to 32768 characters, and the API server rejects a longer one, so the status patch would fail.
+- Text from the router or a server goes into a status or condition message only in bounded form, with a "...(truncated, N bytes total)" marker: at most 2 KiB (`types.MaxEmbeddedText`) of a virsh stderr, a QGA error description, a unit substate or an apply script's stderr, and at most 8 KiB (`types.MaxStatusMessage`) for the whole VRouterConfig `status.message`, its `Applied` condition message, and the ProxmoxCluster `Synced` condition message. The CRD limits a condition message to 32768 characters, and the API server rejects a longer one, so the status write would fail.
 
 `kubevirt.namespace` is optional and defaults to the VRouterTarget's own namespace when omitted (applied consistently by `provider.New`, and by the VMI-watch mapping functions in VRouterTargetController and VRouterConfigController). Without `kubeconfig` the VM is in the operator's own cluster, and the validating webhook rejects a value that differs from the VRouterTarget's own namespace (§6.2); `provider.New` refuses such a target too, with an error that wraps `types.ErrInvalidTarget`, for a target admitted before the webhook rule or with the webhooks off: the operator reaches the VM with its own cluster-wide permission, so another namespace would let a user of one namespace run the apply script as root in a VM of another namespace. With `kubeconfig` the value names a namespace of the remote cluster and any value is accepted.
 
@@ -1847,9 +1853,10 @@ type KubeconfigRef struct {
 // Credentials and endpoint live in the referenced ProxmoxCluster resource.
 type ProxmoxConfig struct {
     // VMID of the virtual machine on Proxmox.
+    // +kubebuilder:validation:Minimum=100
     VMID int `json:"vmid"`
     // ClusterRef references a ProxmoxCluster resource that holds endpoint and credentials.
-    // Namespace may be omitted to use the same namespace as the VRouterTarget.
+    // Namespace may be omitted; if set, it must be the namespace of the VRouterTarget.
     ClusterRef NameRef `json:"clusterRef"`
 }
 ```
@@ -1869,6 +1876,7 @@ type DaemonConfig struct {
     // TimeoutSeconds is the maximum time to wait for a config apply to complete.
     // +optional
     // +kubebuilder:default=60
+    // +kubebuilder:validation:Minimum=1
     TimeoutSeconds int32 `json:"timeoutSeconds,omitempty"`
 }
 ```
@@ -1967,17 +1975,26 @@ const (
     PhaseFailed   = "Failed"
 )
 
-const ConditionApplied = "Applied"  // VRouterConfig
-const ConditionReady   = "Ready"    // VRouterBinding
+const ConditionApplied       = "Applied"       // VRouterConfig
+const ConditionApplyDeferred = "ApplyDeferred" // VRouterConfig
+const ConditionReady         = "Ready"         // VRouterBinding, VRouterTarget
 
 // Reason of Applied=False on a VRouterConfig, and of Ready=False on a
 // VRouterBinding, when an older VRouterConfig uses the same VRouterTarget.
 const ReasonTargetConflict = "TargetConflict"
 
 // Reason of Ready=False on a VRouterBinding when the controller cannot use
-// one of its references (§7.1).
+// one of its references (§7.1), of Ready=False on a VRouterTarget that the
+// controllers do not use (§7.6), and of Applied=False on a VRouterConfig
+// whose targetRef or target cannot be used (§7.2).
 const ReasonUnresolvedReference = "UnresolvedReference"
+
+// Reason of Ready=False on a VRouterBinding when a VRouterConfig with a
+// generated name exists and the binding does not control it (§7.1).
+const ReasonConfigNotControlled = "ConfigNotControlled"
 ```
+
+The other reasons are constants of `internal/controller` (§7.1, §7.2, §7.3).
 
 ### 9.11 QGA Constants
 
@@ -1996,6 +2013,7 @@ const (
 
     LegacyScriptPath   = "/tmp/vrouter-apply.sh" // removed by the stale-file sweep
     StaleScriptMinutes = 60
+    ApplyLockPath      = "/run/vrouter-apply.lock" // guest lock of the apply script (§7.4)
 )
 ```
 
