@@ -115,9 +115,23 @@ Upgrade the CRDs together with the operator. The chart carries the CRDs as templ
 
 #### Uninstall
 
-```bash
-helm uninstall vrouter-operator --namespace vrouter-system
-```
+The chart keeps the CRDs on `helm uninstall` (`helm.sh/resource-policy: keep`): deleting a CRD deletes every object of it, and an object with a finalizer then stays in deletion, because the operator that removes the finalizer is gone. Uninstall in this order:
+
+1. Delete the custom resources while the operator still runs, so it removes their finalizers. Delete the bindings and configs first: the webhook rejects the delete of a VRouterTarget or VRouterParams that a binding or config still references. `kubectl delete` waits until the objects are gone.
+   ```bash
+   kubectl delete vrouterbindings,vrouterconfigs --all --all-namespaces
+   kubectl delete vroutertargets,vrouterparams,vroutertemplates,proxmoxclusters --all --all-namespaces
+   ```
+2. Uninstall the release:
+   ```bash
+   helm uninstall vrouter-operator --namespace vrouter-system
+   ```
+3. Delete the CRDs by hand if you no longer want them:
+   ```bash
+   kubectl delete crd vrouterbindings.vrouter.kojuro.date vrouterconfigs.vrouter.kojuro.date \
+     vroutertargets.vrouter.kojuro.date vroutertemplates.vrouter.kojuro.date \
+     vrouterparams.vrouter.kojuro.date proxmoxclusters.vrouter.kojuro.date
+   ```
 
 ### Kustomize / raw manifests
 
