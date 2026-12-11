@@ -77,7 +77,7 @@ func TestParseBootID_Invalid(t *testing.T) {
 
 // should run one guest-exec of /bin/cat on the boot ID file and /proc/uptime,
 // with captured output.
-func TestCmdExecBootID(t *testing.T) {
+func TestBootIDCommand(t *testing.T) {
 	var cmd struct {
 		Execute   string `json:"execute"`
 		Arguments struct {
@@ -86,11 +86,12 @@ func TestCmdExecBootID(t *testing.T) {
 			CaptureOutput bool     `json:"capture-output"`
 		} `json:"arguments"`
 	}
-	if err := json.Unmarshal([]byte(CmdExecBootID), &cmd); err != nil {
-		t.Fatalf("CmdExecBootID is not JSON: %v", err)
+	arg := GuestExec(BootIDCommand, true)
+	if err := json.Unmarshal([]byte(arg), &cmd); err != nil {
+		t.Fatalf("the boot ID guest-exec is not JSON: %v", err)
 	}
 	if cmd.Execute != "guest-exec" || cmd.Arguments.Path != "/bin/cat" || !cmd.Arguments.CaptureOutput ||
 		len(cmd.Arguments.Arg) != 2 || cmd.Arguments.Arg[0] != BootIDPath || cmd.Arguments.Arg[1] != "/proc/uptime" {
-		t.Fatalf("CmdExecBootID = %s", CmdExecBootID)
+		t.Fatalf("boot ID guest-exec = %s", arg)
 	}
 }

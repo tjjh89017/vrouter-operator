@@ -31,18 +31,17 @@ import (
 // the guest agent does not change it.
 const BootIDPath = "/proc/sys/kernel/random/boot_id"
 
-// CmdExecBootID reads the boot ID and /proc/uptime in one guest-exec, so both
-// values come from the same boot. The first field of /proc/uptime counts the
-// seconds since that boot on CLOCK_BOOTTIME, which a guest clock step does
-// not move.
-const CmdExecBootID = `{"execute":"guest-exec","arguments":{"path":"/bin/cat","arg":["` +
-	BootIDPath + `","/proc/uptime"],"capture-output":true}}`
+// BootIDCommand reads the boot ID and /proc/uptime in one guest command, so
+// both values come from the same boot. The first field of /proc/uptime
+// counts the seconds since that boot on CLOCK_BOOTTIME, which a guest clock
+// step does not move.
+var BootIDCommand = []string{"/bin/cat", BootIDPath, "/proc/uptime"}
 
 // maxUptime bounds a parsed uptime far above any real one, so that the
 // conversion to a time.Duration cannot overflow.
 const maxUptime = 100 * 365 * 24 * time.Hour
 
-// ParseBootID parses the output of CmdExecBootID: a boot ID line and a
+// ParseBootID parses the output of BootIDCommand: a boot ID line and a
 // /proc/uptime line. It returns the boot ID in lower case and the uptime.
 func ParseBootID(out string) (string, time.Duration, error) {
 	lines := strings.Split(strings.TrimSpace(strings.ReplaceAll(out, "\r", "")), "\n")

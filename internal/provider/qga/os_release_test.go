@@ -14,14 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package kubevirt
+package qga
 
 import (
 	"strings"
 	"testing"
 )
 
-// TestParseOSReleaseID verifies parseOSReleaseID extracts the ID field from
+// TestParseOSReleaseID verifies ParseOSReleaseID extracts the ID field from
 // /etc/os-release text: it strips surrounding quotes and whitespace, matches
 // only the exact "ID=" key (never "ID_LIKE="), and returns "" when absent.
 func TestParseOSReleaseID(t *testing.T) {
@@ -91,11 +91,11 @@ func TestParseOSReleaseID(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// Act
-			got := parseOSReleaseID(tt.content)
+			got := ParseOSReleaseID(tt.content)
 
 			// Assert
 			if got != tt.want {
-				t.Fatalf("parseOSReleaseID(%q) = %q, want %q", tt.content, got, tt.want)
+				t.Fatalf("ParseOSReleaseID(%q) = %q, want %q", tt.content, got, tt.want)
 			}
 		})
 	}

@@ -265,8 +265,12 @@ func guestServer(t *testing.T, lose bool, starts *atomic.Int32, wrap func(http.H
 			return
 		}
 		switch {
+		case isExec && strings.Contains(string(body), "/etc/os-release"):
+			_, _ = w.Write([]byte(`{"data":{"pid":4241}}`))
 		case isExec:
 			_, _ = w.Write([]byte(`{"data":{"pid":4242}}`))
+		case strings.HasSuffix(r.URL.Path, "/agent/exec-status") && r.URL.Query().Get("pid") == "4241":
+			_, _ = w.Write([]byte(`{"data":{"exited":1,"exitcode":0,"out-data":"ID=vyos\n"}}`))
 		case strings.HasSuffix(r.URL.Path, "/agent/exec-status"):
 			_, _ = w.Write([]byte(`{"data":{"exited":1,"exitcode":0,"out-data":"exited\n"}}`))
 		default:
@@ -292,8 +296,8 @@ func TestCheckReady_FailsOverAfterALostAnswer(t *testing.T) {
 	if err := p.CheckReady(context.Background()); err != nil {
 		t.Fatalf("CheckReady() = %v, want the answers of the second endpoint", err)
 	}
-	if n := starts.Load(); n != 1 {
-		t.Fatalf("the second endpoint ran %d commands, want the one read-only command", n)
+	if n := starts.Load(); n != 2 {
+		t.Fatalf("the second endpoint ran %d commands, want the two read-only commands", n)
 	}
 }
 

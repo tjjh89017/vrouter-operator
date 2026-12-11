@@ -56,7 +56,7 @@ func TestRunGuestExecCapture_RefusesNonPositivePID(t *testing.T) {
 				return `{"return":{"exited":true,"exitcode":0}}`
 			}}
 			p := New(qgaClients(t, f.server(t)), "vm1", "ns")
-			out, err := p.runGuestExecCapture(t.Context(), `{"execute":"guest-exec"}`)
+			out, err := p.runGuestExecCapture(t.Context(), []string{"/bin/true"})
 			if err == nil || !strings.Contains(err.Error(), "process ID") {
 				t.Fatalf("runGuestExecCapture = %q, %v; want an error about the process ID", out, err)
 			}
