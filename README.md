@@ -594,7 +594,7 @@ How the script reaches the router:
 | [VyOS](https://vyos.io/) | `vyos` | `vyos-router.service` | Validated on Harvester and Proxmox VE |
 | [DozenOS](https://dozenos.github.io/dozenos-nightly-build/) | `dozenos` | `dozenos-router.service` | Community 1:1 rebuild of VyOS rolling with freely downloadable nightly images; used by the CI e2e suite |
 
-The KubeVirt provider auto-detects the guest flavor by reading `/etc/os-release` over QGA and resolves the router service unit from its `ID` field; an unknown ID fails loudly instead of guessing. Both flavors share the same vbash/commit semantics, so templates and bindings work unchanged on either.
+The KubeVirt and Proxmox VE providers auto-detect the guest flavor by reading `/etc/os-release` over QGA and resolve the router service unit from its `ID` field; an unknown ID fails loudly instead of guessing. The detection on Proxmox VE has not been run against a real Proxmox VE host. Both flavors share the same vbash/commit semantics, so templates and bindings work unchanged on either.
 
 ---
 

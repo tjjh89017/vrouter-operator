@@ -102,7 +102,7 @@ This is a **kubebuilder/operator-sdk** operator (Go module: `github.com/tjjh8901
 | `api/v1/` | CRD type definitions (flat, no subfolders) |
 | `internal/controller/` | Reconcilers for all 6 CRDs |
 | `internal/webhook/v1/` | Defaulting + validating webhooks for all 6 CRDs |
-| `internal/provider/` | Provider interface (`types/`), factory (`provider.go`), KubeVirt impl (`kubevirt/`), Proxmox impl (`proxmox/`), vrouter-daemon gRPC impl (`daemon/`), shared QGA constants (`qga/`), endpoint state shared by the providers (`endpoint/`) |
+| `internal/provider/` | Provider interface (`types/`), factory (`provider.go`), KubeVirt impl (`kubevirt/`), Proxmox impl (`proxmox/`), vrouter-daemon gRPC impl (`daemon/`), shared QGA code (`qga/`: commands, apply script, transfer, the readiness check that KubeVirt and Proxmox share), guest OS flavors (`flavor/`), endpoint state shared by the providers (`endpoint/`) |
 | `config/` | Kustomize manifests (CRDs, RBAC, webhook config) |
 | `cmd/main.go` | Manager entrypoint; registers all controllers and webhooks |
 

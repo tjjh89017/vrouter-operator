@@ -42,10 +42,12 @@ type Provider interface {
     // IsVMRunning checks whether the underlying VM is in a running (non-stopped) state.
     IsVMRunning(ctx context.Context) (bool, error)
     // CheckReady verifies the router is reachable and ready to accept config.
-    // KubeVirt/Proxmox: QGA responds to ping, then polls
-    // `systemctl show -p SubState vyos-router.service` until it exits and
-    // reports substate "exited" — vyos-router is a oneshot unit that runs to
-    // completion, so readiness is "has finished", not "is-active/running".
+    // KubeVirt/Proxmox: QGA responds to ping, the guest OS flavor is read
+    // from the ID of /etc/os-release, then `systemctl show -p SubState
+    // <unit>` of that flavor's router unit (vyos-router.service,
+    // dozenos-router.service) must exit and report substate "exited" — the
+    // unit is a oneshot that runs to completion, so readiness is "has
+    // finished", not "is-active/running".
     // vrouter-daemon: no-op (a successful IsVMRunning already implies the
     // agent connection is up and ready).
     CheckReady(ctx context.Context) error
@@ -68,7 +70,7 @@ type ExecStatus struct {
 }
 ```
 
-`ExecStatus.Succeeded()` is true only for a normal exit with code 0 (`Exited`, `Signal == 0`, `ExitCode == 0`). A QGA `guest-exec-status` reply for a process that a signal ended has `signal` and no `exitcode` (QEMU `qga/commands.c`, `WIFSIGNALED`). The KubeVirt and Proxmox providers read `exitcode` as optional: a missing `exitcode` gives `ExitCode = -1`, never 0, and `signal` fills `Signal`. The vrouter-daemon agent reports a signal death as exit code -1 (Go `exec.ExitError.ExitCode()`), so the daemon provider needs no signal field. The readiness probes (`CheckReady`, flavor detection) use the same rule: a probe command that a signal ended fails the probe even if its partial output looks ready.
+`ExecStatus.Succeeded()` is true only for a normal exit with code 0 (`Exited`, `Signal == 0`, `ExitCode == 0`). A QGA `guest-exec-status` reply for a process that a signal ended has `signal` and no `exitcode` (QEMU `qga/commands.c`, `WIFSIGNALED`). The KubeVirt and Proxmox providers read `exitcode` as optional: a missing `exitcode` gives `ExitCode = -1`, never 0, and `signal` fills `Signal`. The vrouter-daemon agent reports a signal death as exit code -1 (Go `exec.ExitError.ExitCode()`), so the daemon provider needs no signal field. The readiness probes (`CheckReady`, flavor detection) use the same rule: a probe command that a signal ended fails the probe even if its partial output looks ready. Both providers run one shared readiness check (`qga.CheckReady` over the `qga.Guest` interface: ping, start of a command with captured output, status read); only the transport differs. An `/etc/os-release` ID without a flavor (`internal/provider/flavor`) fails the check instead of guessing a unit. The flavor detection on Proxmox has not run against a real Proxmox VE host; it uses the same `agent/exec` and `agent/exec-status` calls as the substate read.
 
 **Lost exec result (KubeVirt, Proxmox).** The guest agent forgets a process when the agent restarts (also with a guest reboot) and when it has reported the process as exited once: `guest-exec-status` removes a finished process from its list in the same reply that carries its result (QEMU `qga/commands.c`). A later `guest-exec-status` for that pid gets an agent error with class `GenericError` and the description `Invalid parameter 'pid'` (QEMU before 8.2, `QERR_INVALID_PARAMETER`) or `PID ld does not exist` (QEMU 8.2 and later; the format lacks its `%`, so the text holds the letters of `PRId64`, `ld` or `lld`, instead of the number). The description is the only part that tells this error from other failures of the command. Both providers match it whole and return an error that wraps `ErrExecResultLost`, so the controller dispatches the configuration again (§7.2 step 4); any other text stays a plain error:
 
@@ -145,7 +147,7 @@ HTTP client: the operator keeps two shared Proxmox API clients for the life of t
 |---------|-------|
 | GET: cluster resources, VM status, `agent/exec-status` | safe to repeat |
 | `agent/ping` | safe to repeat |
-| `agent/exec` of a read-only command (the `systemctl show` of `CheckReady`; the `cat /proc/uptime` of the ProxmoxCluster sync) | safe to repeat |
+| `agent/exec` of a read-only command (the `cat /etc/os-release` and the `systemctl show` of `CheckReady`; the `cat /proc/uptime` of the ProxmoxCluster sync) | safe to repeat |
 | `agent/exec` of `rm -f` of script or part files that no run uses | safe to repeat: a second run removes nothing more |
 | `agent/file-write` of the apply script or of a part | once: the start that follows reads the file, and a second write still in progress could change it |
 | `agent/exec` that starts the apply script (`vbash` or the start command of a transfer in parts) | once |
@@ -1380,7 +1382,7 @@ One pod exec of a QGA command took about 0.15 s in CI (`kubectl exec` from the r
 
 **Restart of a remote KubeVirt VM (experimental)**: no VMI event reaches the operator from a remote cluster, and a VM that restarts between two polls is running at both, so `vmRunning` does not change, and a config that is `Applied` is not reconciled again. With `save: false` the router then runs its saved configuration. Step 5 detects the restart by a guest boot ID instead:
 
-- The read is one guest call: `guest-exec` of `/bin/cat /proc/sys/kernel/random/boot_id /proc/uptime` and its `guest-exec-status` (`qga.CmdExecBootID`), bounded to 10s. The boot ID is a random UUID that the guest kernel makes at each boot. The boot time is the operator time after the read minus the uptime (the first field of `/proc/uptime`, `CLOCK_BOOTTIME`), so the guest clock is not used; the value lies at most the read's duration after the real boot.
+- The read is one guest call: `guest-exec` of `/bin/cat /proc/sys/kernel/random/boot_id /proc/uptime` and its `guest-exec-status` (`qga.BootIDCommand`), bounded to 10s. The boot ID is a random UUID that the guest kernel makes at each boot. The boot time is the operator time after the read minus the uptime (the first field of `/proc/uptime`, `CLOCK_BOOTTIME`), so the guest clock is not used; the value lies at most the read's duration after the real boot.
 - A changed ID sets `lastRebootTime`, and VRouterConfigController applies the active config of the target once (§7.2 step 5). A config that a target conflict blocks is not applied: the conflict check before each dispatch (§7.2 step 7) stops it, also for a reboot. A config that already applied in the new boot on its own — its `CheckReady` failed while the guest booted, which resets an `Applied` config to Pending — is not applied a second time, because its dispatch stamped the dispatch time (§7.2 step 7). The result is one apply per detected boot.
 - Delay: up to one poll interval (60s) after the guest agent answers again, plus `CheckReady` and the apply. Several restarts between two polls count as one.
 - No false reboot: a guest clock step changes neither the boot ID nor `CLOCK_BOOTTIME`; a live migration moves the running kernel to another pod, so the ID stays (a read during the handover fails and changes nothing); a restart of the guest agent does not restart the kernel; `status.bootID` survives a restart of the operator; a failed read (agent not up yet, a timeout, output that is not a UUID and an uptime) changes nothing and is not a reconcile error. A stopped VM is not read, and it keeps its recorded ID, so the next boot shows as a change.
@@ -1926,8 +1928,6 @@ const ReasonUnresolvedReference = "UnresolvedReference"
 
 ```go
 const (
-    VyOSService = "vyos-router.service"
-
     // Apply script file per dispatch: ScriptDir/ScriptPrefix<hex>ScriptSuffix (NewScriptPath)
     ScriptDir    = "/root"
     ScriptPrefix = "vrouter-apply-"
@@ -1944,7 +1944,7 @@ const (
 )
 ```
 
-QGA command templates: `CmdPing`, `CmdFileOpen`, `CmdFileWrite`, `CmdFileClose`, `CmdExecServiceSubState`, `CmdExecOSRelease`, `CmdExecStatus`, `CmdExecBootID` (reads `BootIDPath` and `/proc/uptime`; `ParseBootID` parses its output); `GuestExec(argv, capture)` builds a `guest-exec` command for an argument list (the start and the removal of a transfer).
+QGA command templates: `CmdPing`, `CmdFileOpen`, `CmdFileWrite`, `CmdFileClose`, `CmdExecStatus`; `GuestExec(argv, capture)` builds a `guest-exec` command for an argument list (the start and the removal of a transfer, and on KubeVirt the guest commands below). Guest commands as argument lists: `OSReleaseCommand`, `ServiceSubStateCommand(unit)`, `BootIDCommand` (reads `BootIDPath` and `/proc/uptime`; `ParseBootID` parses its output). The router service unit comes from the guest OS flavor (`internal/provider/flavor`).
 
 ### 9.12 VRouterParams Types
 

@@ -65,7 +65,7 @@ func TestRunGuestExecCapture_SignalIsAnError(t *testing.T) {
 		return statusKilled
 	}}
 	p := New(qgaClients(t, f.server(t)), "vm1", "ns")
-	out, err := p.runGuestExecCapture(t.Context(), `{"execute":"guest-exec"}`)
+	out, err := p.runGuestExecCapture(t.Context(), []string{"/bin/true"})
 	if err == nil || !strings.Contains(err.Error(), "signal 9") {
 		t.Fatalf("runGuestExecCapture = %q, %v; want an error that names signal 9", out, err)
 	}
