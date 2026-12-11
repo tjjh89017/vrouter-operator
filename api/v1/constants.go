@@ -36,14 +36,15 @@ const (
 // phase=Applying (reason Applying), when phase=Failed (reasons such as
 // ConfigFailed, ApplyTimeout, ApplyRejected, TransferFailed and
 // ConfigTooLarge), and when phase=Pending because the config is in target
-// conflict (reason TargetConflict), the router is not ready again after an
-// apply (reason RouterNotReady), the VM of a local KubeVirt target stopped
-// after an apply (reason VMNotRunning), or a younger config of the target ran
-// on the router and this one must apply again (reason ReapplyRequested). A
-// new config has no Applied condition until its first dispatch. The
-// condition's observedGeneration is the generation of the spec that the
-// result belongs to: a reader compares it with metadata.generation to tell a
-// result of the current spec from one of an older spec.
+// conflict (reason TargetConflict), its VRouterTarget does not exist (reason
+// TargetNotFound), the router is not ready again after an apply (reason
+// RouterNotReady), the VM of a local KubeVirt target stopped after an apply
+// (reason VMNotRunning), or a younger config of the target ran on the router
+// and this one must apply again (reason ReapplyRequested). A new config has
+// no Applied condition until its first dispatch. The condition's
+// observedGeneration is the generation of the spec that the result belongs
+// to: a reader compares it with metadata.generation to tell a result of the
+// current spec from one of an older spec.
 const ConditionApplied = "Applied"
 
 // ConditionApplyDeferred is True on a VRouterConfig while its dispatches cannot

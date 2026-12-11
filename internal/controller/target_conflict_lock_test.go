@@ -44,7 +44,7 @@ func reconcileOnLock(t *testing.T, r *VRouterConfigReconciler, api client.Client
 	if done, err := r.stopOnTargetConflict(t.Context(), cfg); done || err != nil {
 		return err
 	}
-	if err := r.clearTargetConflict(t.Context(), cfg); err != nil {
+	if err := r.clearTargetReport(t.Context(), cfg); err != nil {
 		return err
 	}
 	_, err := r.checkReadyAndDispatch(t.Context(), cfg, prov, &vrouterv1.VRouterTarget{})
