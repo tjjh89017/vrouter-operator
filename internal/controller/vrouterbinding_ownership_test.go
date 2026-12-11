@@ -27,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -577,6 +578,41 @@ func TestBindingWrite_FixedInterval_RefusedWriteAfterStampKeepsFrontier(t *testi
 	if !ok || cfg.Spec.Config != "hand-made" || metav1.GetControllerOf(cfg) != nil {
 		t.Errorf("config b.t1 = %+v, want the hand-made config unchanged", cfg)
 	}
+}
+
+// Mode FixedInterval: the create of a config that the cache had not seen
+// fails with AlreadyExists. It is the same refusal: the frontier stays at the
+// previous target, Ready reports it, and the next reconcile, with the config
+// in the cache, names its cause.
+func TestBindingWrite_FixedInterval_AlreadyExistsOnCreateKeepsFrontier(t *testing.T) {
+	inWay := configOf("b.t1", "t1", nil, handMadeSpec("t1"))
+	cl, r, binding := refusedWriteFixture(t, interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if obj.GetName() == "b.t1" {
+				if err := c.Create(ctx, inWay.DeepCopy()); err != nil {
+					return err
+				}
+				return apierrors.NewAlreadyExists(schema.GroupResource{Group: vrouterv1.GroupVersion.Group, Resource: "vrouterconfigs"}, "b.t1")
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+
+	if _, err := r.onChange(t.Context(), reconcile.Request{}, binding); err != nil {
+		t.Fatalf("first reconcile: %v", err)
+	}
+	backdateFrontier(t, cl, binding, 2*time.Minute)
+	stampT0 := binding.Status.Rollout.LastUpdateTime
+
+	res, err := r.onChange(t.Context(), reconcile.Request{}, binding)
+	assertNoRequeue(t, res, err)
+	stored := assertStoredFrontier(t, cl, binding, stampT0)
+	assertNotControlledReady(t, stored, "b.t1", []string{"created by another writer"})
+
+	res, err = r.onChange(t.Context(), reconcile.Request{}, stored)
+	assertNoRequeue(t, res, err)
+	assertStoredFrontier(t, cl, binding, stampT0)
+	assertNotControlledReady(t, stored, "b.t1", refusedCases()[0].message)
 }
 
 // Mode FixedInterval: a stamp left on a refused target (the status update
