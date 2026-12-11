@@ -19,6 +19,7 @@ package controller
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -133,4 +134,41 @@ func TestOnChange_TargetNotFound_DropsExec(t *testing.T) {
 		t.Fatalf("reconcile: %v", err)
 	}
 	expectNotApplicable(t, fetchConfig(t, cl, "c1"), reasonTargetNotFound, "VRouterTarget default/r1")
+}
+
+// A config whose target cannot be used (missing, or a reference to another
+// namespace) waits for an outside change, not for a timer: it has no apply
+// to retry. A retry hold left from an earlier busy or daemon result must not
+// delay the dispatch once the cause is gone, and must not stay in memory.
+func TestWaitsForNoRetry_TargetReports(t *testing.T) {
+	for _, reason := range []string{reasonTargetNotFound, vrouterv1.ReasonUnresolvedReference, vrouterv1.ReasonTargetConflict} {
+		cfg := appliedLocalConfig()
+		cfg.Status.Phase = vrouterv1.PhasePending
+		cfg.Status.Conditions[0].Status = metav1.ConditionFalse
+		cfg.Status.Conditions[0].Reason = reason
+		r, _ := newFakeReconciler(t, cfg)
+		r.dispatchHolds.hold(client.ObjectKeyFromObject(cfg), cfg.Generation, time.Now().Add(time.Hour))
+		if !waitsForNoRetry(cfg) || r.dispatchWait(cfg) != 0 {
+			t.Fatalf("%s: waitsForNoRetry = %v, dispatchWait = %v; want true and no wait",
+				reason, waitsForNoRetry(cfg), r.dispatchWait(cfg))
+		}
+	}
+}
+
+// The reconcile that records a reference to another namespace removes the
+// retry hold of the config.
+func TestReconcile_RefusedConfigReleasesHold(t *testing.T) {
+	cfg := appliedLocalConfig()
+	cfg.Spec.TargetRef.Namespace = "other"
+	r, _ := newLocalKubeVirtReconciler(t, cfg)
+	key := client.ObjectKeyFromObject(cfg)
+	now := time.Now()
+	r.dispatchHolds.hold(key, cfg.Generation, now.Add(time.Hour))
+
+	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if left := r.dispatchHolds.remaining(key, cfg.Generation, now); left != 0 {
+		t.Fatalf("hold left after the refusal: %s", left)
+	}
 }
