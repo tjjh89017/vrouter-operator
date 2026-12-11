@@ -97,10 +97,11 @@ type silentUntilRevived struct {
 }
 
 func (s *silentUntilRevived) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	waitUntilGone(r, s.revived)
 	select {
 	case <-s.revived:
 		s.next.ServeHTTP(w, r)
-	case <-r.Context().Done():
+	default:
 	}
 }
 

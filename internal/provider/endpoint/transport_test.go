@@ -17,6 +17,7 @@ limitations under the License.
 package endpoint
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -175,10 +176,7 @@ func TestAnswersAreNotHeld(t *testing.T) {
 func TestCallerDeadlineOnAnOpenConnectionIsNotAFailure(t *testing.T) {
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
+		waitUntilGone(r, release)
 	}))
 	defer srv.Close()
 	defer close(release)
@@ -198,10 +196,12 @@ func TestCallerDeadlineOnAnOpenConnectionIsNotAFailure(t *testing.T) {
 }
 
 func TestRequestThatWaitsItsFullTimeoutIsAFailure(t *testing.T) {
+	stop := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		<-r.Context().Done()
+		waitUntilGone(r, stop)
 	}))
 	defer srv.Close()
+	defer close(stop)
 	r := NewRegistry(Options{})
 	c := gatedClient(r, 300*time.Millisecond, nil)
 	if err := get(context.Background(), c, srv.URL); !errors.Is(err, ErrUnreachable) {
@@ -291,5 +291,19 @@ func TestKey(t *testing.T) {
 		if got := Key(u); got != want {
 			t.Errorf("Key(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// waitUntilGone waits until the client ends r or stop is closed. It reads
+// the body first and puts a copy back for a later handler: the server
+// cancels the context of a request only once its body was read, so a
+// handler that waits on an unread POST body would never end, and the
+// server's Close would wait for it for ever.
+func waitUntilGone(r *http.Request, stop <-chan struct{}) {
+	body, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	select {
+	case <-r.Context().Done():
+	case <-stop:
 	}
 }
