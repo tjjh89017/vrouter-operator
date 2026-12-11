@@ -19,6 +19,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -36,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
 	"github.com/tjjh89017/vrouter-operator/internal/provider/endpoint"
@@ -87,9 +89,9 @@ func (e *eventViewCache) client(api client.WithWatch) client.Client {
 // reconcile B is queued by the first status write of A and reads that copy
 // from the cache. It returns the fake router, the error of B and the writes
 // of A.
-func staleDispatchRun(t *testing.T, cfg *vrouterv1.VRouterConfig) (*scriptCountingProxmox, error, int) {
+func staleDispatchRun(t *testing.T, cfg *vrouterv1.VRouterConfig) (pve *scriptCountingProxmox, writesA int, errB error) {
 	t.Helper()
-	pve := &scriptCountingProxmox{}
+	pve = &scriptCountingProxmox{}
 	srv := httptest.NewServer(pve)
 	t.Cleanup(srv.Close)
 	scheme := runtime.NewScheme()
@@ -106,11 +108,11 @@ func staleDispatchRun(t *testing.T, cfg *vrouterv1.VRouterConfig) (*scriptCounti
 		t.Fatalf("reconcile A: %v", err)
 	}
 	ev.mu.Lock()
-	writesA := len(ev.writes)
+	writesA = len(ev.writes)
 	ev.view = ev.writes[0].DeepCopy()
 	ev.mu.Unlock()
 
-	_, errB := r.Reconcile(t.Context(), req)
+	_, errB = r.Reconcile(t.Context(), req)
 	ev.mu.Lock()
 	ev.view = nil
 	ev.mu.Unlock()
@@ -122,7 +124,7 @@ func staleDispatchRun(t *testing.T, cfg *vrouterv1.VRouterConfig) (*scriptCounti
 	if got := readC1(t, api); got.Status.Phase != vrouterv1.PhaseApplied {
 		t.Fatalf("final phase %q, want Applied", got.Status.Phase)
 	}
-	return pve, errB, writesA
+	return pve, writesA, errB
 }
 
 // A reconcile that dispatches writes the status once, with the record of the
@@ -147,7 +149,7 @@ func TestDispatch_ReportRemovalIsPartOfTheDispatchRecord(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cfg := pendingConfig()
 			report(cfg)
-			pve, errB, writesA := staleDispatchRun(t, cfg)
+			pve, writesA, errB := staleDispatchRun(t, cfg)
 			pve.mu.Lock()
 			busy := len(pve.busyPIDs)
 			pve.mu.Unlock()
@@ -272,18 +274,163 @@ func (p labelingProvider) ExecScript(ctx context.Context, config, commands strin
 // has the report that this reconcile removed without a write. The record is
 // still written there, and it removes the report.
 func TestDispatchRecord_NewerCopyWithRemovedReport(t *testing.T) {
+	cases := map[string]struct {
+		report func(*vrouterv1.VRouterConfig)
+		has    func(*vrouterv1.VRouterConfig) bool
+	}{
+		"endpoint report": {
+			report: func(c *vrouterv1.VRouterConfig) {
+				setEndpointUnreachable(c, &endpoint.UnreachableError{
+					Endpoint: "https://silent:8006", Since: time.Now().Add(-15 * time.Second), Cause: "no connection within 10s",
+				})
+			},
+			has: hasEndpointReport,
+		},
+		"target report": {
+			report: func(c *vrouterv1.VRouterConfig) {
+				meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
+					Type: vrouterv1.ConditionApplied, Status: metav1.ConditionFalse,
+					Reason: reasonTargetNotFound, Message: "VRouterTarget r1 not found",
+				})
+			},
+			has: hasTargetReport,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := pendingConfig()
+			tc.report(cfg)
+			r, cl := newFakeReconciler(t, cfg)
+			cur := fetchConfig(t, cl, "c1")
+			// onChange removes a target report in memory before the dispatch.
+			removeTargetReport(cur)
+			prov := labelingProvider{staticPidProvider: staticPidProvider{pid: 77}, t: t, cl: cl}
+			if _, err := r.checkReadyAndDispatch(t.Context(), cur, prov, &vrouterv1.VRouterTarget{}); err != nil {
+				t.Fatalf("checkReadyAndDispatch: %v", err)
+			}
+			got := fetchConfig(t, cl, "c1")
+			if got.Status.ExecPID != 77 || tc.has(got) || got.Status.Phase != vrouterv1.PhaseApplying {
+				t.Fatalf("status %+v, want the dispatch of pid 77 recorded and the report removed", got.Status)
+			}
+		})
+	}
+}
+
+// A refused dispatch record on a stale copy that still carries the report of
+// an endpoint wait: the earlier record removed that report, so no further
+// write is made, and the reconcile ends without an error.
+func TestDispatchRecord_RefusedWithEndpointReportOnStaleCopy(t *testing.T) {
 	cfg := pendingConfig()
 	setEndpointUnreachable(cfg, &endpoint.UnreachableError{
 		Endpoint: "https://silent:8006", Since: time.Now().Add(-15 * time.Second), Cause: "no connection within 10s",
 	})
-	r, cl := newFakeReconciler(t, cfg)
-	cur := fetchConfig(t, cl, "c1")
-	prov := labelingProvider{staticPidProvider: staticPidProvider{pid: 77}, t: t, cl: cl}
-	if _, err := r.checkReadyAndDispatch(t.Context(), cur, prov, &vrouterv1.VRouterTarget{}); err != nil {
-		t.Fatalf("checkReadyAndDispatch: %v", err)
+	res, got, firstPID, err := staleSecondDispatch(t.Context(), t, cfg, false)
+	if err != nil || res.RequeueAfter != execPollInterval {
+		t.Fatalf("second reconcile = %+v, %v; want no error and a poll after %s", res, err, execPollInterval)
 	}
-	got := fetchConfig(t, cl, "c1")
-	if got.Status.ExecPID != 77 || hasEndpointReport(got) || got.Status.Phase != vrouterv1.PhaseApplying {
-		t.Fatalf("status %+v, want the dispatch of pid 77 recorded and the report removed", got.Status)
+	if got.Status.ExecPID != firstPID || hasEndpointReport(got) {
+		t.Fatalf("status %+v, want the first handle %d and no endpoint report", got.Status, firstPID)
+	}
+}
+
+// staleSecondDispatch reconciles a Pending config once, then once more from
+// the copy that was read before the first dispatch, as a cache that has not
+// caught up serves it. sticky keeps that copy in the cache after the
+// conflict, so the newer copy never arrives.
+func staleSecondDispatch(ctx context.Context, t *testing.T, cfg *vrouterv1.VRouterConfig,
+	sticky bool) (res ctrl.Result, got *vrouterv1.VRouterConfig, firstPID int64, err error) {
+	t.Helper()
+	pve := &scriptCountingProxmox{}
+	srv := httptest.NewServer(pve)
+	t.Cleanup(srv.Close)
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = vrouterv1.AddToScheme(scheme)
+	api := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&vrouterv1.VRouterConfig{}).
+		WithObjects(append([]client.Object{cfg}, proxmoxTargetObjects(srv.URL)...)...).Build()
+	ev := &eventViewCache{}
+	r := &VRouterConfigReconciler{Client: ev.client(api), Scheme: scheme}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cfg)}
+	before := readC1(t, api)
+	if _, err := r.Reconcile(t.Context(), req); err != nil {
+		t.Fatalf("reconcile A: %v", err)
+	}
+	firstPID = readC1(t, api).Status.ExecPID
+	ev.mu.Lock()
+	ev.view = before
+	ev.mu.Unlock()
+	if sticky {
+		r.Client = interceptor.NewClient(ev.client(api).(client.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+				opts ...client.GetOption) error {
+				if out, ok := obj.(*vrouterv1.VRouterConfig); ok {
+					before.DeepCopyInto(out)
+					return nil
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+	}
+	res, err = r.Reconcile(ctx, req)
+	return res, readC1(t, api), firstPID, err
+}
+
+// A dispatch whose record is refused because a newer copy already records a
+// dispatch of the same generation is not an error: the first handle stays,
+// and the config is polled after the exec poll interval.
+func TestDispatchRecord_RefusedByEarlierDispatchIsNoError(t *testing.T) {
+	logs := &logRecorder{}
+	res, got, firstPID, err := staleSecondDispatch(logf.IntoContext(t.Context(), logs.logger()), t, pendingConfig(), false)
+	if err != nil || res.RequeueAfter != execPollInterval {
+		t.Fatalf("second reconcile = %+v, %v; want no error and a poll after %s", res, err, execPollInterval)
+	}
+	if got.Status.ExecPID != firstPID {
+		t.Fatalf("execPID %d, want the first handle %d", got.Status.ExecPID, firstPID)
+	}
+	// The fake router gives every guest command a pid, so the pid of the
+	// second script is not known here; the line names the first one.
+	line := fmt.Sprintf(`"recordedPID"=%d "generation"=1`, firstPID)
+	if n := logs.count(line); n != 1 {
+		t.Fatalf("%d log lines with %s, want 1; logs: %q", n, line, logs.msgs)
+	}
+}
+
+// When the newer copy does not arrive within the retry budget, the record of
+// the dispatch is lost, and that stays an error.
+func TestDispatchRecord_RetryBudgetEndedIsError(t *testing.T) {
+	saved := factRetry
+	factRetry.Steps = 2
+	t.Cleanup(func() { factRetry = saved })
+	_, got, firstPID, err := staleSecondDispatch(t.Context(), t, pendingConfig(), true)
+	if err == nil || !apierrors.IsConflict(err) {
+		t.Fatalf("second reconcile error %v, want the conflict of the record", err)
+	}
+	if got.Status.ExecPID != firstPID {
+		t.Fatalf("execPID %d, want the first handle %d", got.Status.ExecPID, firstPID)
+	}
+}
+
+// A newer copy that records a dispatch of another generation does not show
+// that this dispatch was a repeat of it: the refused record stays an error.
+func TestDispatchRecord_RefusedByOtherGenerationIsError(t *testing.T) {
+	cfg := lockTestConfig(vrouterv1.PhasePending, 0)
+	cfg.Status.ObservedGeneration = 0
+	r, api := newFakeReconciler(t, cfg)
+	stale := readC1(t, api)
+	bumpSpec(t, api, "set system host-name generation-3", 3)
+	cur := readC1(t, api)
+	cur.Status.ExecPID = 50
+	cur.Status.ObservedGeneration = 3
+	cur.Status.Phase = vrouterv1.PhaseApplying
+	if err := api.Status().Update(t.Context(), cur); err != nil {
+		t.Fatal(err)
+	}
+	_, err := r.checkReadyAndDispatch(t.Context(), stale, newGuestLockProvider(), &vrouterv1.VRouterTarget{})
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("dispatch from the stale copy of generation 1 = %v, want the conflict of its record", err)
+	}
+	if got := readC1(t, api); got.Status.ExecPID != 50 {
+		t.Fatalf("execPID %d, want 50 of generation 3", got.Status.ExecPID)
 	}
 }
