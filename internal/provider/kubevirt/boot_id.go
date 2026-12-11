@@ -36,7 +36,7 @@ func (p *Provider) BootID(ctx context.Context) (string, time.Time, error) {
 	ctx, cancel := context.WithTimeout(ctx, bootIDReadTimeout)
 	defer cancel()
 	out, err := p.runGuestExecCapture(ctx, qga.CmdExecBootID)
-	observedAt := time.Now()
+	observedAt := p.clock()
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("read guest boot ID: %w", err)
 	}
