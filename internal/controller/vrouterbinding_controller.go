@@ -840,6 +840,48 @@ func (r *VRouterBindingReconciler) reportNotControlled(ctx context.Context, bind
 	return r.setReadyCondition(ctx, binding, metav1.ConditionFalse, vrouterv1.ReasonConfigNotControlled, err.Error())
 }
 
+// reportFrontierWait names the reason of the wait in Ready when the walk of
+// mode WaitForApplied waits on a frontier config of this binding whose
+// target cannot be used. It reads the frontier config from the cache; a
+// frontier that left targetRefs gates by time only and needs no report.
+func (r *VRouterBindingReconciler) reportFrontierWait(ctx context.Context, binding *vrouterv1.VRouterBinding,
+	mode string, frontier *vrouterv1.RolloutStatus) error {
+	if mode != vrouterv1.RolloutModeWaitForApplied || frontier == nil ||
+		!inTargetRefs(binding, frontier.LastUpdatedTarget) {
+		return nil
+	}
+	cfg, err := r.getExistingConfig(ctx, binding, generatedConfigName(binding.Name, frontier.LastUpdatedTarget))
+	if err != nil {
+		return err
+	}
+	r.reportUnusableTarget(ctx, binding, cfg)
+	return nil
+}
+
+// reportUnusableTarget sets Ready=False, reason RolloutInProgress, with a
+// message that names cfg and the reason of its Applied condition, when cfg
+// is a config of this binding that is not applied because its target does
+// not exist (TargetNotFound) or names a ProxmoxCluster of another namespace
+// (UnresolvedReference). The walk keeps waiting on such a config, as on any
+// frontier that is not Applied: a create of the target or a fix of the
+// reference lets it continue without a change of the binding. Without the
+// message, Ready would show only the progress of the last stamp. The write
+// error is ignored: the caller always schedules a poll, which decides the
+// report again.
+func (r *VRouterBindingReconciler) reportUnusableTarget(ctx context.Context, binding *vrouterv1.VRouterBinding,
+	cfg *vrouterv1.VRouterConfig) {
+	if cfg == nil || !metav1.IsControlledBy(cfg, binding) {
+		return
+	}
+	cond := meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionApplied)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.ObservedGeneration != cfg.Generation ||
+		(cond.Reason != reasonTargetNotFound && cond.Reason != vrouterv1.ReasonUnresolvedReference) {
+		return
+	}
+	_ = r.setReadyCondition(ctx, binding, metav1.ConditionFalse, ReasonRolloutInProgress,
+		fmt.Sprintf("waiting for VRouterConfig %q, which is not applied (%s): %s", cfg.Name, cond.Reason, cond.Message))
+}
+
 // firstNotAppliedConfig scans desired in targetRefs order and returns the
 // first desiredConfig whose generated VRouterConfig is not Applied for its
 // current generation (per appliedConditionForGeneration) -- the walk-
@@ -946,6 +988,9 @@ func (r *VRouterBindingReconciler) runRollout(ctx context.Context, binding *vrou
 				return ctrl.Result{}, err
 			}
 			if wait > 0 {
+				if err := r.reportFrontierWait(ctx, binding, mode, frontier); err != nil {
+					return ctrl.Result{}, err
+				}
 				return ctrl.Result{RequeueAfter: wait}, nil
 			}
 
@@ -980,6 +1025,9 @@ func (r *VRouterBindingReconciler) runRollout(ctx context.Context, binding *vrou
 		// Spec matches AND this is the frontier: wait out its interval
 		// before advancing past it.
 		if remaining := frontierRemaining(mode, binding.Spec.Rollout, existing, frontier, now); remaining > 0 {
+			if mode == vrouterv1.RolloutModeWaitForApplied {
+				r.reportUnusableTarget(ctx, binding, existing)
+			}
 			return ctrl.Result{RequeueAfter: remaining}, nil
 		}
 	}
