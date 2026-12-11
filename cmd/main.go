@@ -42,6 +42,7 @@ import (
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
 	"github.com/tjjh89017/vrouter-operator/internal/controller"
 	"github.com/tjjh89017/vrouter-operator/internal/provider"
+	"github.com/tjjh89017/vrouter-operator/internal/provider/endpoint"
 	webhookv1 "github.com/tjjh89017/vrouter-operator/internal/webhook/v1"
 	// +kubebuilder:scaffold:imports
 )
@@ -207,6 +208,11 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Shared by the controllers that call a Proxmox API, a remote API server
+	// or a vrouter-daemon, so an endpoint that one of them found dead is
+	// skipped by all of them.
+	endpoints := endpoint.NewRegistry(endpoint.Options{})
+
 	// Shared by the VRouterTarget and VRouterConfig controllers so both reuse
 	// one client set per remote KubeVirt kubeconfig Secret.
 	kubeVirtClients := provider.NewKubeVirtClientCache(mgr.GetScheme())
@@ -248,6 +254,7 @@ func main() {
 		Scheme:          mgr.GetScheme(),
 		RestConfig:      mgr.GetConfig(),
 		KubeVirtClients: kubeVirtClients,
+		Endpoints:       endpoints,
 		SkipVMIWatch:    !localKubeVirt,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "VRouterTarget")
@@ -265,6 +272,7 @@ func main() {
 		Scheme:          mgr.GetScheme(),
 		RestConfig:      mgr.GetConfig(),
 		KubeVirtClients: kubeVirtClients,
+		Endpoints:       endpoints,
 		SkipVMIWatch:    !localKubeVirt,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "VRouterConfig")
@@ -306,8 +314,9 @@ func main() {
 		}
 	}
 	if err := (&controller.ProxmoxClusterReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:    mgr.GetClient(),
+		Scheme:    mgr.GetScheme(),
+		Endpoints: endpoints,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ProxmoxCluster")
 		os.Exit(1)

@@ -20,6 +20,8 @@ import (
 	"crypto/tls"
 	"net/http"
 	"time"
+
+	"github.com/tjjh89017/vrouter-operator/internal/provider/endpoint"
 )
 
 // requestTimeout bounds each Proxmox API request.
@@ -63,4 +65,21 @@ func HTTPClient(insecureSkipTLSVerify bool) *http.Client {
 		return insecureClient
 	}
 	return verifiedClient
+}
+
+// GatedHTTPClient returns a Proxmox API client that shares the pooled
+// transport of HTTPClient(insecureSkipTLSVerify) and sends each request
+// through the gate of endpoints: a request to an endpoint that did not
+// answer a recent request fails at once. timeout bounds each request; zero
+// means the default of 30 s. A nil endpoints gives no gate.
+func GatedHTTPClient(insecureSkipTLSVerify bool, endpoints *endpoint.Registry, timeout time.Duration) *http.Client {
+	shared := HTTPClient(insecureSkipTLSVerify)
+	if timeout <= 0 {
+		timeout = requestTimeout
+	}
+	if endpoints == nil {
+		return &http.Client{Transport: shared.Transport, Timeout: timeout}
+	}
+	// The gate bounds each request itself; see endpoint.WrapTransport.
+	return &http.Client{Transport: endpoints.WrapTransport(shared.Transport, timeout)}
 }

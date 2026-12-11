@@ -21,6 +21,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
@@ -29,6 +30,7 @@ import (
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
 	"github.com/tjjh89017/vrouter-operator/internal/provider/daemon"
+	"github.com/tjjh89017/vrouter-operator/internal/provider/endpoint"
 	"github.com/tjjh89017/vrouter-operator/internal/provider/kubevirt"
 	"github.com/tjjh89017/vrouter-operator/internal/provider/proxmox"
 	"github.com/tjjh89017/vrouter-operator/internal/provider/types"
@@ -46,6 +48,22 @@ type KubeVirtClientCache = kubevirt.RemoteClientCache
 // contain the KubeVirt and core/v1 types.
 func NewKubeVirtClientCache(scheme *runtime.Scheme) *KubeVirtClientCache {
 	return kubevirt.NewRemoteClientCache(scheme)
+}
+
+// Options holds what New needs besides the target and the client.
+type Options struct {
+	// RestConfig is the manager's config, for the pod exec of a VM in the
+	// operator's own cluster.
+	RestConfig *rest.Config
+	// KubeVirtClients caches the clients of remote KubeVirt clusters; it may
+	// be nil only when no target uses a kubeconfig.
+	KubeVirtClients *KubeVirtClientCache
+	// Endpoints is the shared state of the endpoints that did not answer.
+	// The Proxmox provider sends its calls through it; nil gives no gate.
+	Endpoints *endpoint.Registry
+	// ProxmoxRequestTimeout bounds each Proxmox API request; zero means the
+	// default of 30 s.
+	ProxmoxRequestTimeout time.Duration
 }
 
 // GetProxmoxCluster fetches the ProxmoxCluster referenced by cfg from Kubernetes.
@@ -67,12 +85,8 @@ func GetProxmoxCluster(ctx context.Context, cfg *vrouterv1.ProxmoxConfig, fallba
 // For the Proxmox provider it fetches the referenced ProxmoxCluster and uses
 // target.Status.ProxmoxNode as the cached node to avoid redundant API calls.
 // For the KubeVirt provider with provider.kubevirt.kubeconfig set, it gets the
-// remote cluster clients from kvCache; kvCache may be nil only when no target
-// uses a kubeconfig.
-func New(
-	ctx context.Context, target *vrouterv1.VRouterTarget, cl client.Client, restCfg *rest.Config,
-	kvCache *KubeVirtClientCache,
-) (Provider, error) {
+// remote cluster clients from opts.KubeVirtClients.
+func New(ctx context.Context, target *vrouterv1.VRouterTarget, cl client.Client, opts Options) (Provider, error) {
 	cfg := target.Spec.Provider
 	switch cfg.Type {
 	case vrouterv1.ProviderProxmox:
@@ -83,7 +97,8 @@ func New(
 		if err != nil {
 			return nil, err
 		}
-		return proxmox.New(ctx, cfg.Proxmox, cluster, target.Status.ProxmoxNode, cl)
+		httpClient := proxmox.GatedHTTPClient(cluster.Spec.InsecureSkipTLSVerify, opts.Endpoints, opts.ProxmoxRequestTimeout)
+		return proxmox.New(ctx, cfg.Proxmox, cluster, target.Status.ProxmoxNode, cl, httpClient)
 
 	case vrouterv1.ProviderVRouterDaemon:
 		if cfg.Daemon == nil {
@@ -103,7 +118,7 @@ func New(
 		if ns == "" {
 			ns = target.Namespace
 		}
-		clients, err := kubeVirtClients(ctx, target, cl, restCfg, kvCache)
+		clients, err := kubeVirtClients(ctx, target, cl, opts.RestConfig, opts.KubeVirtClients)
 		if err != nil {
 			return nil, err
 		}
@@ -120,7 +135,9 @@ func kubeVirtClients(
 ) (kubevirt.Clients, error) {
 	kc := target.Spec.Provider.KubeVirt.Kubeconfig
 	if kc == nil {
-		return kubevirt.LocalClients(cl, restCfg)
+		clients, err := kubevirt.LocalClients(cl, restCfg)
+		clients.ExecTimeout = kubevirt.LocalExecTimeout
+		return clients, err
 	}
 	if kvCache == nil {
 		return kubevirt.Clients{}, fmt.Errorf("provider.kubevirt.kubeconfig is set but no remote client cache is configured")
