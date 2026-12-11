@@ -26,7 +26,7 @@ import (
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
 )
 
-// These tests cover validateBinding's handling of spec.rollout, per issue #35:
+// These tests cover validateBinding's handling of spec.rollout:
 // mode: FixedInterval requires waitInterval > 0; fields belonging to the other
 // mode are ignored; Disabled (absent/empty/unset mode) skips rollout checks
 // entirely. They reuse newTestClient/metaObj/testNamespace from crossns_test.go.

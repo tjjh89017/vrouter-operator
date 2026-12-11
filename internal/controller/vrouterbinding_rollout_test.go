@@ -37,8 +37,8 @@ import (
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
 )
 
-// These tests cover the issue #35 Phase 1 serial rollout walk for
-// mode: FixedInterval in onChange/runFixedIntervalRollout. They use a fake
+// These tests cover the serial rollout walk for mode: FixedInterval in
+// onChange/runRollout. They use a fake
 // client (as the existing TestOnChange_* tests in vrouterbinding_controller_test.go
 // do) rather than envtest, so status.rollout.lastUpdateTime can be pushed
 // backward directly through the status subresource to fast-forward the
@@ -187,8 +187,8 @@ func markConfigApplied(t *testing.T, cl client.Client, targetName string, transi
 }
 
 // TestOnChange_RolloutDisabled_WritesAllTargetsInOnePass pins that both an
-// absent rollout and an explicit empty rollout ({}) preserve pre-#35
-// behavior: every target's VRouterConfig is written in the same reconcile,
+// absent rollout and an explicit empty rollout ({}) keep the behavior from
+// before rollout modes existed: every target's VRouterConfig is written in the same reconcile,
 // with no frontier bookkeeping.
 func TestOnChange_RolloutDisabled_WritesAllTargetsInOnePass(t *testing.T) {
 	cases := []struct {
@@ -233,7 +233,7 @@ func TestOnChange_RolloutDisabled_WritesAllTargetsInOnePass(t *testing.T) {
 }
 
 // TestOnChange_FixedInterval_StaggersWritesAndCompletesAcrossReconciles is
-// the primary Phase 1 walk test: it drives a fresh 3-target FixedInterval
+// the primary FixedInterval walk test: it drives a fresh 3-target FixedInterval
 // rollout end to end, pinning (a) only target[0] is written on the first
 // reconcile, with the frontier stamped and Ready=False/RolloutInProgress in
 // that same reconcile; (b) a reconcile before the interval elapses writes
@@ -636,16 +636,16 @@ func TestOnChange_FixedInterval_CrashBetweenStampAndWrite_RetriesSameTarget(t *t
 	}
 }
 
-// These tests cover the issue #35 Phase 2 WaitForApplied health gate:
-// frontierRemaining/gateRemaining's WaitForApplied branches, layered on the
-// Phase 1 walk (runRollout) which is otherwise unchanged and shared between
-// both modes. The all-Failed halt and the three-state Ready/all-Applied
-// completion check are explicitly out of scope for this slice (next items).
+// These tests cover the WaitForApplied health gate:
+// frontierRemaining/gateRemaining's WaitForApplied branches of the walk
+// (runRollout) that both modes share. The any-Failed halt and the
+// all-Applied completion check have their own tests further below.
 
 // markConfigFailed sets the generated VRouterConfig "b.<targetName>"'s
 // status.phase to Failed, simulating a failed apply (e.g. a non-zero exit
-// from the apply script, or the controller-side ApplyTimeout) for the issue
-// #35 "Error handling (WaitForApplied)" halt tests. It does not touch the
+// from the apply script, or the controller-side ApplyTimeout) for the
+// WaitForApplied halt tests. The Applied condition carries the config's
+// current generation, as after a real dispatch. It does not touch the
 // config's Spec -- callers that need the "spec differs" resume case update
 // the spec (via the source template/target) separately.
 func markConfigFailed(t *testing.T, cl client.Client, targetName string) { //nolint:unparam // every halt test in this file happens to fail "t0", but the helper stays general like markConfigApplied
@@ -1032,11 +1032,10 @@ func TestOnChange_WaitForApplied_FrontierEvictedFromTargetRefs_TimeDegradedGate(
 	}
 }
 
-// These tests cover the issue #35 "Error handling (WaitForApplied)" any-
-// Failed halt: firstHaltingFailedConfig plus its wiring at the top of
-// runRollout. The three-state Ready completion overhaul (all-Applied
-// verification at walk completion) is explicitly out of scope here -- these
-// tests only pin the halt/resume mechanics.
+// These tests cover the WaitForApplied any-Failed halt:
+// firstHaltingFailedConfig plus its wiring at the top of runRollout. They
+// pin the halt and resume mechanics only; the all-Applied verification at
+// walk completion has its own tests further below.
 
 // TestOnChange_WaitForApplied_HaltsWhenFrontierFails pins the primary halt
 // path: the frontier target's generated VRouterConfig flips to Failed
@@ -1263,7 +1262,7 @@ func TestOnChange_WaitForApplied_ReRenderChangingFailedConfigSpec_ResumesByOverw
 }
 
 // TestOnChange_WaitForApplied_ReRenderChangingOnlyOtherTarget_StaysHalted
-// pins the precise boundary the issue calls out: a new render that changes
+// pins the boundary of the resume rule: a new render that changes
 // only OTHER targets' specs does NOT resume the rollout -- the halting
 // Failed config's own spec is unchanged, so firstHaltingFailedConfig still
 // halts on it and no target is written, even the other target whose desired
@@ -1415,8 +1414,8 @@ func TestOnChange_WaitForApplied_PendingForeverFrontier_BlocksIndefinitely(t *te
 	}
 }
 
-// These tests cover the issue #35 "Ready becomes a fleet-level wait
-// primitive (WaitForApplied)" three-state completion semantics: the
+// These tests cover the WaitForApplied completion semantics, where Ready
+// waits for the whole fleet (in progress, halted, completed): the
 // all-Applied verification runRollout performs once the walk finds no
 // mismatch and the frontier's wait has elapsed, before setting Ready=True.
 // The any-Failed halt (RolloutHalted) and the in-walk frontier Applied gate
@@ -1451,9 +1450,9 @@ func clearConfigApplied(t *testing.T, cl client.Client, targetName string) {
 // matches the desired render and the frontier (the last-written target) has
 // itself reached Applied and soaked, the rollout must not report Ready=True
 // while an earlier, already-passed target is not Applied for its current
-// generation. This is the "final consistency verification, not the primary
-// detection path" the issue calls out -- distinct from the any-Failed halt,
-// since the earlier target here is Pending, not Failed.
+// generation. This final consistency check is not the primary failure
+// detection -- that is the any-Failed halt -- and catches what the halt
+// cannot: the earlier target here is Pending, not Failed.
 func TestOnChange_WaitForApplied_CompletionRequiresAllConfigsApplied(t *testing.T) {
 	t0, t1, t2 := rolloutTarget("t0"), rolloutTarget("t1"), rolloutTarget("t2")
 	tmpl := rolloutTemplate("cfg")
@@ -1556,7 +1555,7 @@ func TestOnChange_WaitForApplied_CompletionTrueWhenAllConfigsApplied(t *testing.
 }
 
 // TestOnChange_WaitForApplied_ReRenderFlipsStaleReadyTrueInSameReconcileAsFirstWrite
-// pins the "stale True" guard the issue calls out explicitly: without the
+// pins the guard against a stale True: without the
 // write-ahead RolloutInProgress stamp, a completed rollout's stale
 // Ready=True would let `kubectl wait --for=condition=Ready` pass immediately
 // against a binding that has just started re-rolling out a new render. This

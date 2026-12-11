@@ -30,8 +30,18 @@ const (
 	PhaseFailed   = "Failed"
 )
 
-// ConditionApplied is the condition type used for kubectl wait support.
-// Status=True when phase=Applied; Status=False when phase=Failed or Applying.
+// ConditionApplied is the condition type of a VRouterConfig that tells
+// whether its spec is applied on the router, for kubectl wait. Status=True,
+// reason ConfigApplied, when phase=Applied. Status=False otherwise: while
+// phase=Applying (reason Applying), when phase=Failed (reasons such as
+// ConfigFailed, ApplyTimeout, ApplyRejected, TransferFailed and
+// ConfigTooLarge), and when phase=Pending because the config is in target
+// conflict (reason TargetConflict) or the router is not ready again after
+// an apply (reason RouterNotReady). A new config has no Applied condition
+// until its first dispatch. The condition's observedGeneration is the
+// generation of the spec that the result belongs to: a reader compares it
+// with metadata.generation to tell a result of the current spec from one
+// of an older spec.
 const ConditionApplied = "Applied"
 
 // ConditionApplyDeferred is True on a VRouterConfig while its dispatches cannot
@@ -55,8 +65,16 @@ const ReasonTargetConflict = "TargetConflict"
 // reference is fixed or the object exists.
 const ReasonUnresolvedReference = "UnresolvedReference"
 
-// ConditionReady is the condition type for VRouterBinding.
-// Status=True when all VRouterConfigs were reconciled successfully; Status=False on any reconcile error.
+// ConditionReady is the condition type of a VRouterBinding. Status=True,
+// reason ReconcileSucceeded, depends on spec.rollout.mode: with Disabled,
+// every generated VRouterConfig was written; with FixedInterval, the
+// staggered writes of the current render finished, with no check of the
+// apply; with WaitForApplied, every generated VRouterConfig is Applied for
+// its current generation. Status=False with reason RolloutInProgress while
+// the rollout walk runs, RolloutHalted when it stops, TargetConflict when a
+// generated VRouterConfig is not applied because an older one uses the same
+// VRouterTarget, UnresolvedReference when a reference cannot be used, and
+// ReconcileError on a render or orphan cleanup error.
 const ConditionReady = "Ready"
 
 // BoolValue resolves a pointer bool field to a concrete value: nil means

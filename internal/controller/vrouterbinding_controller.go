@@ -41,14 +41,15 @@ import (
 	vrotemplate "github.com/tjjh89017/vrouter-operator/internal/template"
 )
 
-// ReasonRolloutInProgress is the Ready=False condition reason set while a
-// rollout mode's serial walk (issue #35) is between the first write and
-// completion.
+// ReasonRolloutInProgress is the Ready=False condition reason set while the
+// serial walk of mode FixedInterval or WaitForApplied is between its first
+// write and completion.
 const ReasonRolloutInProgress = "RolloutInProgress"
 
-// ReasonRolloutHalted is the Ready=False condition reason set when
-// mode: WaitForApplied halts because some generated VRouterConfig is Failed
-// (see issue #35 "Error handling (WaitForApplied)").
+// ReasonRolloutHalted is the Ready=False condition reason set when the walk
+// writes nothing more: in mode WaitForApplied because a generated
+// VRouterConfig is Failed for its current generation or is in target
+// conflict, and in mode FixedInterval because waitInterval is not positive.
 const ReasonRolloutHalted = "RolloutHalted"
 
 // VRouterBindingReconciler reconciles a VRouterBinding object.
@@ -472,11 +473,15 @@ func failedForGeneration(cfg *vrouterv1.VRouterConfig) bool {
 }
 
 // frontierRemaining returns how much longer the walk must wait before
-// advancing past the current frontier target. Mirrors the issue #35
-// pseudocode's frontierRemaining. A missing frontier config (cfg == nil, e.g.
-// deleted while it was the frontier) is treated the same as "not yet Applied"
-// in WaitForApplied — it just keeps polling rather than erroring — since the
-// config controller will recreate it via createOrUpdateOne on the next write.
+// advancing past the current frontier target: FixedInterval waits
+// waitInterval from the frontier stamp; WaitForApplied waits for the
+// frontier config to be Applied for its current generation, then for
+// waitAfterApplied. A missing frontier config (cfg == nil, e.g. deleted while
+// it was the frontier) counts as not yet Applied in WaitForApplied: the walk
+// keeps polling rather than erroring. The binding controller writes that
+// config again (createOrUpdateOne) when the walk reaches the frontier as a
+// first mismatch; a first mismatch before the frontier waits until the
+// config exists again.
 func frontierRemaining(mode string, rollout *vrouterv1.RolloutSpec, cfg *vrouterv1.VRouterConfig, frontier *vrouterv1.RolloutStatus, now time.Time) time.Duration {
 	switch mode {
 	case vrouterv1.RolloutModeFixedInterval:
@@ -500,10 +505,9 @@ func frontierRemaining(mode string, rollout *vrouterv1.RolloutSpec, cfg *vrouter
 	}
 }
 
-// gateRemaining implements the "universal write gate" from the issue #35
-// pseudocode: before writing ANY first-mismatch target — not only when
-// advancing past the frontier — the same wait that would apply to the
-// frontier must first be satisfied. This stops a re-render's first write
+// gateRemaining implements the universal write gate: before writing ANY
+// first-mismatch target — not only when advancing past the frontier — the
+// same wait that would apply to the frontier must first be satisfied. This stops a re-render's first write
 // from overlapping with a still in-flight previous-render frontier commit.
 func (r *VRouterBindingReconciler) gateRemaining(ctx context.Context, binding *vrouterv1.VRouterBinding, mode string, frontier *vrouterv1.RolloutStatus, next desiredConfig, now time.Time) (time.Duration, error) {
 	if frontier == nil || frontier.LastUpdatedTarget == "" {
@@ -548,8 +552,8 @@ func rolloutWaitDuration(mode string, rollout *vrouterv1.RolloutSpec) time.Durat
 // the rollout walk writes a config. FixedInterval requeues at waitInterval —
 // the full stagger gap, since it never re-checks health in between.
 // WaitForApplied requeues at pollInterval — a short check of whether the
-// just-written config has reached Applied yet, per the pseudocode's
-// time-based Applied polling.
+// just-written config has reached Applied yet, since the binding does not
+// watch the status of its configs.
 func postWriteRequeueInterval(mode string, rollout *vrouterv1.RolloutSpec) time.Duration {
 	if mode == vrouterv1.RolloutModeWaitForApplied {
 		return pollInterval(rollout)
@@ -589,15 +593,13 @@ func (r *VRouterBindingReconciler) stampRolloutFrontier(ctx context.Context, bin
 // first generated VRouterConfig that is Failed for its current generation
 // (failedForGeneration) AND whose existing spec
 // already matches the desired render for its target -- the halting
-// condition for mode: WaitForApplied (see issue #35 "Error handling
-// (WaitForApplied)"). The scan covers every desired target, not just the
+// condition for mode: WaitForApplied. The scan covers every desired target, not just the
 // frontier, so a completed earlier target that later flips to Failed halts
 // the rollout the moment the walk sees it, exactly like a Failed frontier.
 //
 // A Failed config whose spec differs from the new render is deliberately
-// NOT treated as halting: that is the documented resume path ("a new render
-// changes the failed config's spec ... it becomes a first mismatch and is
-// overwritten directly"). The normal first-mismatch walk picks it up like
+// NOT treated as halting: a new render that changes the spec of the failed
+// config is how a halted rollout resumes. The normal first-mismatch walk picks it up like
 // any other write, gated by gateRemaining exactly as usual -- if it happens
 // to be the current frontier, gateRemaining's "first mismatch IS the
 // frontier itself" case lets it through immediately.
@@ -676,8 +678,8 @@ func (r *VRouterBindingReconciler) setReadyUnlessConflict(ctx context.Context, b
 // firstNotAppliedConfig scans desired in targetRefs order and returns the
 // first desiredConfig whose generated VRouterConfig is not Applied for its
 // current generation (per appliedConditionForGeneration) -- the walk-
-// completion verification for mode: WaitForApplied (see issue #35 "Ready
-// becomes a fleet-level wait primitive (WaitForApplied)"). This is a final
+// completion verification for mode: WaitForApplied, where Ready=True means
+// that every router of the binding applied the current render. This is a final
 // consistency check, not the primary detection path: the any-Failed halt
 // above already covers the common failure case; this additionally catches
 // e.g. a target that is Pending (never Applied, never Failed) even though
@@ -696,17 +698,18 @@ func (r *VRouterBindingReconciler) firstNotAppliedConfig(ctx context.Context, bi
 }
 
 // runRollout implements the serial "update only the first mismatch per
-// reconcile" walk shared by mode: FixedInterval and mode: WaitForApplied (see
-// issue #35: "Reuses the phase-1 skeleton unchanged" for Phase 2). It visits
+// reconcile" walk shared by mode: FixedInterval and mode: WaitForApplied. It visits
 // desired targets in order, writes at most one config (the first whose
 // rendered spec differs from the existing generated VRouterConfig, once the
 // universal write gate is satisfied), and requeues rather than looping in
 // memory. The wait is always computed from persisted state — status.rollout,
 // or (WaitForApplied) the frontier config's Applied condition — never from
 // in-memory state, so the stagger is a hard guarantee across operator
-// restarts and unrelated watch events. Mode-specific behavior lives entirely
-// in frontierRemaining/gateRemaining/postWriteRequeueInterval; this walk
-// itself has no mode branches.
+// restarts and unrelated watch events. The waits of each mode live in
+// frontierRemaining/gateRemaining/postWriteRequeueInterval; the walk itself
+// branches on the mode only for the checks before it (waitInterval of
+// FixedInterval, the halt of WaitForApplied) and for the completion check
+// of WaitForApplied.
 func (r *VRouterBindingReconciler) runRollout(ctx context.Context, binding *vrouterv1.VRouterBinding, desired []desiredConfig) (ctrl.Result, error) {
 	mode := binding.Spec.Rollout.EffectiveMode()
 	now := r.now()
@@ -722,8 +725,8 @@ func (r *VRouterBindingReconciler) runRollout(ctx context.Context, binding *vrou
 				"so no VRouterConfig is written", wait))
 	}
 
-	// Any-Failed halt (WaitForApplied only, per issue #35 "Error handling
-	// (WaitForApplied)"): checked before the walk writes anything. FixedInterval
+	// Any-Failed halt (WaitForApplied only): checked before the walk writes
+	// anything, so no further router gets a config while one has failed. FixedInterval
 	// ignores Failed by definition -- a failed target does not stop that mode's
 	// rollout, so this check is skipped entirely there.
 	if mode == vrouterv1.RolloutModeWaitForApplied {
@@ -790,8 +793,8 @@ func (r *VRouterBindingReconciler) runRollout(ctx context.Context, binding *vrou
 		// any-Failed halt above is): Ready only becomes the fleet-level
 		// "rollout completed" True once every generated config -- not just
 		// the frontier the walk just finished waiting on -- is Applied for
-		// its current generation. See issue #35 "Ready becomes a fleet-level
-		// wait primitive (WaitForApplied)".
+		// its current generation, so that kubectl wait on Ready waits for the
+		// whole fleet.
 		notApplied, err := r.firstNotAppliedConfig(ctx, binding, desired)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -818,7 +821,7 @@ func (r *VRouterBindingReconciler) runRollout(ctx context.Context, binding *vrou
 
 func (r *VRouterBindingReconciler) onChange(ctx context.Context, _ ctrl.Request, binding *vrouterv1.VRouterBinding) (ctrl.Result, error) {
 	// Render the desired VRouterConfig for every target first, then clean up
-	// orphans, before any writes — see the issue #35 pseudocode. Every
+	// orphans, before any writes, so a render error writes nothing. Every
 	// reconcile re-renders and walks from the top regardless of mode, which
 	// is what lets a mid-rollout spec change "restart" the walk implicitly
 	// (the universal write gate then preserves the stagger across renders).
