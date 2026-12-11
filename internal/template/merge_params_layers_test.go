@@ -22,7 +22,7 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 )
 
-// These tests pin the merge priority required by issue #34: paramsRefs (in
+// These tests pin the merge priority of the params layers: paramsRefs (in
 // list order) are the lowest-priority layer, binding.Params overrides them,
 // and target.Params overrides everything. MergeParamsLayers is the fold
 // helper that implements this by repeatedly calling MergeParams in order.

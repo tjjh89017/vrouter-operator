@@ -302,7 +302,7 @@ func TestOnChange_SaveUnset_PropagatesNilWithoutForcingDefault(t *testing.T) {
 }
 
 // TestOnChange_ParamsRefsMergePriority exercises the full onChange path
-// (paramsRef resolution + MergeParamsLayers + render) for issue #34: a
+// (paramsRef resolution + MergeParamsLayers + render): a
 // binding with paramsRefs, its own Params, and a target with Params must
 // render a VRouterConfig where target.Params wins over binding.Params, which
 // in turn wins over the merged paramsRefs, while a key set only by a
@@ -492,11 +492,10 @@ func TestOnChange_MissingParamsRef_ReportedLikeMissingTemplate(t *testing.T) {
 	}
 }
 
-// TestBindingsForParams pins the mapping-function semantics required by
-// issue #34: editing a shared VRouterParams must re-render every binding
-// that references it via spec.paramsRefs. It mirrors the (currently
-// untested) bindingsForTemplate/bindingsForTarget full-list-and-filter
-// pattern: a matching binding (same name, resolved namespace) is enqueued,
+// TestBindingsForParams pins the mapping-function semantics: editing a
+// shared VRouterParams must re-render every binding that references it via
+// spec.paramsRefs. It uses the same full-list-and-filter pattern as
+// bindingsForTemplate/bindingsForTarget: a matching binding (same name, resolved namespace) is enqueued,
 // a binding referencing a different name or the same name in a different
 // namespace is not, and multiple matching bindings are all enqueued.
 func TestBindingsForParams(t *testing.T) {
