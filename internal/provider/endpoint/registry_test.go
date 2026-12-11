@@ -411,7 +411,7 @@ func TestLateAnswerDoesNotEndTheHold(t *testing.T) {
 	if err := inFlight.End(context.Background(), Reached, nil); err != nil {
 		t.Fatal(err)
 	}
-	held(t, r)
+	_ = held(t, r)
 
 	c.Advance(HoldInitial)
 	probe := late(t, r)
