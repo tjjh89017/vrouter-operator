@@ -29,7 +29,6 @@ import (
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -42,7 +41,8 @@ import (
 
 // The VRouterTarget controller decides vmRunning from a cached copy. When
 // another writer changed the status since that copy, the write is rejected
-// and the newer status stays; the next reconcile decides again.
+// and the newer status stays. The conflict is no reconcile error: the
+// target is polled again soon and decides again on a newer copy.
 func TestVRouterTargetReconcile_StaleCopyWriteIsRejected(t *testing.T) {
 	pve := &syncAPI{uptime: 100000}
 	srv := httptest.NewServer(pve)
@@ -60,9 +60,10 @@ func TestVRouterTargetReconcile_StaleCopyWriteIsRejected(t *testing.T) {
 	newer = readTarget(t, api, "r1")
 
 	r := &VRouterTargetReconciler{Client: cache.client(api), Scheme: scheme}
-	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(newer)})
-	if !apierrors.IsConflict(err) {
-		t.Fatalf("reconcile on a stale target copy returned %v, want a conflict", err)
+	res, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(newer)})
+	if err != nil || res.RequeueAfter != pollAfterWriteConflict {
+		t.Fatalf("reconcile on a stale target copy returned (%+v, %v), want RequeueAfter %v and no error",
+			res, err, pollAfterWriteConflict)
 	}
 	if got := readTarget(t, api, "r1"); got.ResourceVersion != newer.ResourceVersion {
 		t.Fatalf("status changed from %+v to %+v: the stale copy wrote it", newer.Status, got.Status)

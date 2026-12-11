@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"strconv"
 	"sync"
@@ -191,8 +192,9 @@ func TestWriteStatusFact_SkipsCopyWithRejectedVersion(t *testing.T) {
 }
 
 // The poll of a remote target writes vmRunning, bootID and lastRebootTime
-// in one status write. A conflict drops it; the next poll reads the boot ID
-// again and takes the same decision: no reboot is lost and none counts twice.
+// in one status write. A conflict drops it and polls again soon; the next
+// poll reads the boot ID again and takes the same decision: no reboot is
+// lost and none counts twice.
 func TestPoll_BootWriteConflictLeadsToTheSameDecision(t *testing.T) {
 	staleRead := func(t *testing.T, cl client.Client) *vrouterv1.VRouterTarget {
 		t.Helper()
@@ -207,8 +209,10 @@ func TestPoll_BootWriteConflictLeadsToTheSameDecision(t *testing.T) {
 	pollConflict := func(t *testing.T, r *VRouterTargetReconciler, cl client.Client, prov *fakeBootProvider) {
 		t.Helper()
 		before := pollRead(t, cl)
-		if _, err := r.poll(t.Context(), staleRead(t, cl), prov); !apierrors.IsConflict(err) {
-			t.Fatalf("poll on a stale copy returned %v, want the conflict", err)
+		res, err := r.poll(t.Context(), staleRead(t, cl), prov)
+		if err != nil || res.RequeueAfter != pollAfterWriteConflict {
+			t.Fatalf("poll on a stale copy returned (%+v, %v), want RequeueAfter %v and no error",
+				res, err, pollAfterWriteConflict)
 		}
 		after := pollRead(t, cl)
 		if after.Status.BootID != before.Status.BootID || !after.Status.LastRebootTime.Equal(before.Status.LastRebootTime) {
@@ -263,6 +267,23 @@ func TestPoll_BootWriteConflictLeadsToTheSameDecision(t *testing.T) {
 			t.Fatalf("status = %+v, want boot ID A and no reboot: the apply in this boot covers it", got.Status)
 		}
 	})
+}
+
+// A status write of the poll that fails for another reason than a conflict
+// is returned, so the controller retries it with its rate limiter.
+func TestPoll_WriteErrorOtherThanConflictIsReturned(t *testing.T) {
+	r, cl := newTargetReconciler(t, remoteTarget(vrouterv1.VRouterTargetStatus{VMRunning: true, BootID: bootA}))
+	unavailable := apierrors.NewServiceUnavailable("etcd is down")
+	r.Client = interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object,
+			opts ...client.SubResourceUpdateOption) error {
+			return unavailable
+		},
+	})
+	prov := &fakeBootProvider{running: true, reads: []bootRead{{id: bootB, bootTime: time.Unix(5000, 0)}}}
+	if _, err := r.poll(t.Context(), pollRead(t, cl), prov); !errors.Is(err, unavailable) {
+		t.Fatalf("poll returned %v, want the write error", err)
+	}
 }
 
 func pollRead(t *testing.T, cl client.Client) *vrouterv1.VRouterTarget {
