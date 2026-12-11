@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -24,6 +25,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
 )
@@ -102,38 +104,56 @@ func TestOnChange_TargetWithCrossNamespaceClusterRefRefused(t *testing.T) {
 	expectQuiet(t, r, cl, "c1")
 }
 
+// countClusterReads makes r read through a client that counts the reads of a
+// ProxmoxCluster: building a Proxmox provider is the only such read of the
+// VRouterTarget controller.
+func countClusterReads(r *VRouterTargetReconciler, cl client.Client) *int {
+	reads := new(int)
+	r.Client = interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+			opts ...client.GetOption) error {
+			if _, ok := obj.(*vrouterv1.ProxmoxCluster); ok {
+				*reads++
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	return reads
+}
+
 // The VRouterTarget controller does not poll a target whose clusterRef names
-// another namespace. It reports Ready=False with reason UnresolvedReference
-// once, does not requeue, and removes the report when the reference is
-// fixed.
+// another namespace, on any reconcile: it builds no provider from the
+// ProxmoxCluster of the other namespace. It reports Ready=False with reason
+// UnresolvedReference once, does not requeue, and removes the report when
+// the reference is fixed.
 func TestTargetReconcile_CrossNamespaceClusterRefRefused(t *testing.T) {
 	target := crossNamespaceProxmoxTarget()
 	r, cl := newTargetReconciler(t, target)
+	reads := countClusterReads(r, cl)
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(target)}
 
-	res, err := r.Reconcile(t.Context(), req)
-	if err != nil || res.RequeueAfter != 0 {
-		t.Fatalf("reconcile = %+v, %v; want no requeue and no error", res, err)
-	}
 	var got vrouterv1.VRouterTarget
-	if err := cl.Get(t.Context(), req.NamespacedName, &got); err != nil {
-		t.Fatal(err)
-	}
-	cond := meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionReady)
-	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != vrouterv1.ReasonUnresolvedReference ||
-		!strings.Contains(cond.Message, "other/pve") || cond.ObservedGeneration != got.Generation {
-		t.Fatalf("Ready = %+v, want False/%s naming other/pve", cond, vrouterv1.ReasonUnresolvedReference)
-	}
-
-	rv := got.ResourceVersion
-	if _, err := r.Reconcile(t.Context(), req); err != nil {
-		t.Fatalf("second reconcile: %v", err)
-	}
-	if err := cl.Get(t.Context(), req.NamespacedName, &got); err != nil {
-		t.Fatal(err)
-	}
-	if got.ResourceVersion != rv {
-		t.Fatalf("second reconcile wrote the target again: resourceVersion %s -> %s", rv, got.ResourceVersion)
+	var rv string
+	for i := 1; i <= 3; i++ {
+		res, err := r.Reconcile(t.Context(), req)
+		if err != nil || res.RequeueAfter != 0 {
+			t.Fatalf("reconcile %d = %+v, %v; want no requeue and no error", i, res, err)
+		}
+		if *reads != 0 {
+			t.Fatalf("reconcile %d read the ProxmoxCluster %d times, want no provider build", i, *reads)
+		}
+		if err := cl.Get(t.Context(), req.NamespacedName, &got); err != nil {
+			t.Fatal(err)
+		}
+		cond := meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionReady)
+		if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != vrouterv1.ReasonUnresolvedReference ||
+			!strings.Contains(cond.Message, "other/pve") || cond.ObservedGeneration != got.Generation {
+			t.Fatalf("reconcile %d: Ready = %+v, want False/%s naming other/pve", i, cond, vrouterv1.ReasonUnresolvedReference)
+		}
+		if i > 1 && got.ResourceVersion != rv {
+			t.Fatalf("reconcile %d wrote the target again: resourceVersion %s -> %s", i, rv, got.ResourceVersion)
+		}
+		rv = got.ResourceVersion
 	}
 
 	got.Spec.Provider.Proxmox.ClusterRef.Namespace = ""
@@ -142,7 +162,7 @@ func TestTargetReconcile_CrossNamespaceClusterRefRefused(t *testing.T) {
 	}
 	// The ProxmoxCluster does not exist: the provider build fails and the
 	// poll is tried again later, after the report was removed.
-	res, err = r.Reconcile(t.Context(), req)
+	res, err := r.Reconcile(t.Context(), req)
 	if err != nil || res.RequeueAfter != vmRunningPollInterval {
 		t.Fatalf("reconcile after the fix = %+v, %v; want a poll later", res, err)
 	}
