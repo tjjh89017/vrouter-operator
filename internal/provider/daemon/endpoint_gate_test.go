@@ -71,6 +71,17 @@ func gatedDaemon(t *testing.T, addr string, r *endpoint.Registry) *Provider {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The connection pool is per address and lives as long as the process.
+	// A later test can get the same port; it must not get a connection to
+	// the server of this test.
+	t.Cleanup(func() {
+		connMu.Lock()
+		defer connMu.Unlock()
+		if conn, ok := connMap[addr]; ok {
+			_ = conn.Close()
+			delete(connMap, addr)
+		}
+	})
 	p.connectedTimeout = 300 * time.Millisecond
 	return p
 }
