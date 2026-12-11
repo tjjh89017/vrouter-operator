@@ -99,3 +99,35 @@ func TestTargetConflict_ReapplyRequestedLoserAsksActive(t *testing.T) {
 			got.Status.ObservedGeneration, got.Status.Phase)
 	}
 }
+
+// A script that was in flight when the active config was asked to apply
+// again ends with success. Its result does not show Applied=True: the router
+// may get the configuration of the younger config after it, so the config
+// stays Pending with reason ReapplyRequested for its current generation, and
+// the next reconcile dispatches it again.
+func TestRequestReapply_InFlightSuccessIsNotApplied(t *testing.T) {
+	active := appliedLocalConfig()
+	active.Status.Phase = vrouterv1.PhaseApplying
+	active.Status.ExecPID = 4
+	active.Status.Conditions[0].Status = metav1.ConditionFalse
+	active.Status.Conditions[0].Reason = "Applying"
+	r, cl := newFakeReconciler(t, active)
+	if err := r.requestReapply(t.Context(), fetchConfig(t, cl, "c1")); err != nil {
+		t.Fatalf("requestReapply: %v", err)
+	}
+
+	if _, err := r.pollExecStatus(t.Context(), fetchConfig(t, cl, "c1"), exitedOKProvider{}); err != nil {
+		t.Fatalf("pollExecStatus: %v", err)
+	}
+	got := fetchConfig(t, cl, "c1")
+	cond := meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionApplied)
+	if got.Status.Phase != vrouterv1.PhasePending || got.Status.ExecPID != 0 || cond == nil ||
+		cond.Status != metav1.ConditionFalse || cond.Reason != reasonReapplyRequested ||
+		cond.ObservedGeneration != got.Generation {
+		t.Fatalf("status %+v, want Pending with Applied=False/%s for generation %d", got.Status,
+			reasonReapplyRequested, got.Generation)
+	}
+	if !dispatchDue(got, &vrouterv1.VRouterTarget{}) {
+		t.Fatal("dispatchDue = false, want the apply that was asked for")
+	}
+}
