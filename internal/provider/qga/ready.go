@@ -19,6 +19,7 @@ package qga
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -72,7 +73,7 @@ func RunCapture(ctx context.Context, g Guest, argv []string, poll time.Duration)
 		}
 		if st.Exited {
 			if !st.Succeeded() {
-				return "", fmt.Errorf("guest-exec failed (%s)", st.ExitText())
+				return "", &commandFailedError{exit: st.ExitText()}
 			}
 			return st.Stdout, nil
 		}
@@ -84,6 +85,19 @@ func RunCapture(ctx context.Context, g Guest, argv []string, poll time.Duration)
 	}
 }
 
+// commandFailedError reports a guest command that ran and did not exit
+// normally with code 0.
+type commandFailedError struct{ exit string }
+
+func (e *commandFailedError) Error() string { return "guest-exec failed (" + e.exit + ")" }
+
+// noFlavorError reports an /etc/os-release that was read but names no
+// supported flavor.
+type noFlavorError struct{ err error }
+
+func (e *noFlavorError) Error() string { return e.err.Error() }
+func (e *noFlavorError) Unwrap() error { return e.err }
+
 // DetectFlavor reads /etc/os-release from the guest and resolves the guest
 // OS flavor from its ID field. An ID without a flavor is an error, so an
 // unknown guest is never checked with the unit of another flavor.
@@ -94,9 +108,13 @@ func DetectFlavor(ctx context.Context, g Guest, poll time.Duration) (flavor.Flav
 	}
 	id := ParseOSReleaseID(out)
 	if id == "" {
-		return nil, fmt.Errorf("no ID field in /etc/os-release")
+		return nil, &noFlavorError{err: errors.New("no ID field in /etc/os-release")}
 	}
-	return flavor.ByID(id)
+	fl, err := flavor.ByID(id)
+	if err != nil {
+		return nil, &noFlavorError{err: err}
+	}
+	return fl, nil
 }
 
 // CheckReady checks that the guest agent answers, detects the guest OS
@@ -104,20 +122,41 @@ func DetectFlavor(ctx context.Context, g Guest, poll time.Duration) (flavor.Flav
 // that flavor: the unit is a oneshot that runs to completion, so the router
 // is ready when the unit has finished, not while it is active and running.
 func CheckReady(ctx context.Context, g Guest, poll time.Duration) error {
+	return CheckReadyOrDefault(ctx, g, poll, nil)
+}
+
+// CheckReadyOrDefault is CheckReady for a provider whose routers were checked
+// with the unit of def before the flavor detection existed, so that a router
+// that was ready before stays ready. When the read of /etc/os-release ran in
+// the guest but gave no supported flavor (the command failed, for example on
+// a missing file, or the file has no ID or an ID of no supported flavor), the
+// router service unit of def is checked, and an error of that check says
+// that the flavor was not detected and def was used. An error of the guest
+// agent itself stays an error. A nil def is CheckReady.
+func CheckReadyOrDefault(ctx context.Context, g Guest, poll time.Duration, def flavor.Flavor) error {
 	if err := g.Ping(ctx); err != nil {
 		return fmt.Errorf("QGA not responding: %w", err)
 	}
 	fl, err := DetectFlavor(ctx, g, poll)
+	prefix := ""
 	if err != nil {
-		return fmt.Errorf("detect guest OS flavor: %w", err)
+		var failed *commandFailedError
+		var unknown *noFlavorError
+		if def == nil || (!errors.As(err, &failed) && !errors.As(err, &unknown)) {
+			return fmt.Errorf("detect guest OS flavor: %w", err)
+		}
+		fl = def
+		prefix = fmt.Sprintf("guest OS flavor not detected (%s), checked the default %s: ",
+			providertypes.Truncate(err.Error(), providertypes.MaxEmbeddedText), def.RouterServiceUnit())
 	}
 	unit := fl.RouterServiceUnit()
 	out, err := RunCapture(ctx, g, ServiceSubStateCommand(unit), poll)
 	if err != nil {
-		return fmt.Errorf("service substate check: %w", err)
+		return fmt.Errorf("%sservice substate check: %w", prefix, err)
 	}
 	if substate := strings.TrimSpace(out); substate != "exited" {
-		return fmt.Errorf("%s not ready (substate=%s)", unit, providertypes.Truncate(substate, providertypes.MaxEmbeddedText))
+		return fmt.Errorf("%s%s not ready (substate=%s)", prefix, unit,
+			providertypes.Truncate(substate, providertypes.MaxEmbeddedText))
 	}
 	return nil
 }
