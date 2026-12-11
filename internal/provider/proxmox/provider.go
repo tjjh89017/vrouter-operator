@@ -442,9 +442,9 @@ func checkFileWriteSize(content, payload []byte) error {
 // it asynchronously via agent exec.
 // Returns the PID for polling via GetExecStatus.
 //
-// A script that one agent/file-write carries takes this single call, the
-// same requests and the same file handling as before transfers in parts
-// existed. Only a larger script, which that call refuses, goes through
+// A script that one agent/file-write carries takes this single call, with
+// the request format and the file handling of the code before transfers in
+// parts existed. Only a larger script, which that call refuses, goes through
 // execScriptInParts. The two paths exist because the part path (encode=0,
 // several part files, the start command) has not run against a real Proxmox
 // VE host: a wrong assumption there must not break the scripts that fit in
@@ -488,13 +488,13 @@ func (p *Provider) removeScript(ctx context.Context, node, scriptPath string) {
 	_, _ = p.agentExec(ctx, node, safeToRepeat, []string{"/bin/rm", "-f", "--", scriptPath})
 }
 
-// execScriptInParts renders the apply script for a transfer in parts,
-// writes it compressed to new part files for this call only, one
-// agent/file-write per part, and starts it via agent exec with the start
-// command that rebuilds and checks the script before it runs it. It returns
-// a *ScriptTooLargeError above qga.MaxScriptBytes before any request.
+// execScriptInParts renders the apply script, writes it compressed to new
+// part files for this call only, one agent/file-write per part, and starts
+// it via agent exec with the start command that rebuilds and checks the
+// script before it runs it. It returns a *ScriptTooLargeError above
+// qga.MaxScriptBytes before any request.
 func (p *Provider) execScriptInParts(ctx context.Context, config, commands string, save bool) (int64, error) {
-	content, err := qga.RenderTransferScript(config, commands, save)
+	content, err := qga.RenderScript(config, commands, save)
 	if err != nil {
 		return 0, fmt.Errorf("render script: %w", err)
 	}

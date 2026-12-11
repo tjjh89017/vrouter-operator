@@ -5,7 +5,7 @@
       "path": "/api2/json/nodes/nodeA/qemu/100/agent/file-write",
       "contentType": "application/json",
       "bodyLen": 61512,
-      "bodySHA256": "c03b3004788fb7556e5d161639e95e8b013fe559cf086336e16f83858d2da2f2"
+      "bodySHA256": "735133af8469a7955b76afe1aaaf225711edca3930e167d1a4a459407fb4c568"
     },
     {
       "method": "POST",
@@ -22,7 +22,7 @@
       "path": "/api2/json/nodes/nodeA/qemu/100/agent/file-write",
       "contentType": "application/json",
       "bodyLen": 65456,
-      "bodySHA256": "d8d0df152b0d2f3b599b80d0429132d2c52c2c533e973e168a2ce285b7b0ca18"
+      "bodySHA256": "b6b3f290357db92272186417c4cef93a58f91f65140e312a43042fcdbb963332"
     },
     {
       "method": "POST",
@@ -38,9 +38,9 @@
       "method": "POST",
       "path": "/api2/json/nodes/nodeA/qemu/100/agent/file-write",
       "contentType": "application/json",
-      "bodyLen": 860,
-      "bodySHA256": "81841a1b363e0f98c8cc5e4c6bb78052127acad9dd78a7674b1346f13be83c09",
-      "body": "{\"content\":\"#!/bin/vbash\\nif [ \\\"$(id -g -n)\\\" != 'vyattacfg' ] ; then\\n    (umask 077 \\u0026\\u0026 : \\u003e\\u003e '/run/vrouter-apply.lock')\\n    flock -n -o -E 75 '/run/vrouter-apply.lock' sg vyattacfg -c \\\"/bin/vbash $(readlink -f $0) $@\\\"\\n    rc=$?\\n    if [ -e \\\"$0\\\" ] ; then\\n        rm -f -- \\\"$0\\\"\\n    elif [ $rc -eq 75 ] ; then\\n        rc=1\\n    fi\\n    exit $rc\\nfi\\nrm -f -- \\\"$0\\\"\\nfind '/root' '/tmp' -maxdepth 1 -type f \\\\( -path '/root/vrouter-apply-*.sh' -o -path '/tmp/vrouter-apply.sh' \\\\) -mmin +60 -delete 2\\u003e/dev/null\\nsource /opt/vyatta/etc/functions/script-template\\nconfigure\\n\\n# --- config section ---\\nload /dev/stdin \\u003c\\u003c'VROUTER_CONFIG_EOF_DELIM'\\nset system host-name r1\\nVROUTER_CONFIG_EOF_DELIM\\n\\n# --- commands section (optional) ---\\nrun show version\\n\\ncommit\\nsave\\n\",\"file\":\"/root/vrouter-apply-SCRIPT.sh\"}"
+      "bodyLen": 898,
+      "bodySHA256": "f295fa352faa5c11a1258ba7828f4cc4bed46304981342c92e72c27f1dc43676",
+      "body": "{\"content\":\"#!/bin/vbash\\nif [ \\\"$(id -g -n)\\\" != 'vyattacfg' ] ; then\\n    (umask 077 \\u0026\\u0026 : \\u003e\\u003e '/run/vrouter-apply.lock')\\n    flock -n -o -E 75 '/run/vrouter-apply.lock' sg vyattacfg -c \\\"/bin/vbash $(readlink -f $0) $@\\\"\\n    rc=$?\\n    if [ -e \\\"$0\\\" ] ; then\\n        rm -f -- \\\"$0\\\"\\n    elif [ $rc -eq 75 ] ; then\\n        rc=1\\n    fi\\n    exit $rc\\nfi\\nrm -f -- \\\"$0\\\"\\nfind '/root' '/tmp' -maxdepth 1 -type f \\\\( -path '/root/vrouter-apply-*.sh' -o -path '/root/vrouter-apply-*.part' -o -path '/tmp/vrouter-apply.sh' \\\\) -mmin +60 -delete 2\\u003e/dev/null\\nsource /opt/vyatta/etc/functions/script-template\\nconfigure\\n\\n# --- config section ---\\nload /dev/stdin \\u003c\\u003c'VROUTER_CONFIG_EOF_DELIM'\\nset system host-name r1\\nVROUTER_CONFIG_EOF_DELIM\\n\\n# --- commands section (optional) ---\\nrun show version\\n\\ncommit\\nsave\\n\",\"file\":\"/root/vrouter-apply-SCRIPT.sh\"}"
     },
     {
       "method": "POST",

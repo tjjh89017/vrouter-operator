@@ -624,11 +624,6 @@ func scriptOverhead(t *testing.T) int {
 // qga.MaxScriptBytes with ErrScriptTooLarge and no API call.
 func TestExecScript_SizeLimits(t *testing.T) {
 	over := scriptOverhead(t)
-	transfer, err := qga.RenderTransferScript("x", "", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	transferOver := len(transfer) - 1
 	tests := map[string]struct {
 		config string
 		// path is "single", "parts" or "" for ErrScriptTooLarge.
@@ -637,8 +632,8 @@ func TestExecScript_SizeLimits(t *testing.T) {
 		"at the content limit":        {config: strings.Repeat("x", 61440-over), path: "single"},
 		"over the content limit":      {config: strings.Repeat("x", 61440-over+1), path: "parts"},
 		"body over the POST limit":    {config: strings.Repeat(`"`, 61440-over), path: "parts"},
-		"at the transfer limit":       {config: strings.Repeat("x", qga.MaxScriptBytes-transferOver), path: "parts"},
-		"over the transfer limit":     {config: strings.Repeat("x", qga.MaxScriptBytes-transferOver+1)},
+		"at the transfer limit":       {config: strings.Repeat("x", qga.MaxScriptBytes-over), path: "parts"},
+		"over the transfer limit":     {config: strings.Repeat("x", qga.MaxScriptBytes-over+1)},
 		"far over the transfer limit": {config: strings.Repeat("x", 2*qga.MaxScriptBytes)},
 	}
 	for name, tc := range tests {
