@@ -1752,3 +1752,172 @@ func TestOnChange_FixedInterval_CompletionStatusWriteFails_ReturnsErrorInsteadOf
 			"the rollout completed but the Ready=True write was lost with nothing scheduled to retry it", result)
 	}
 }
+
+// markConfigNotApplicable sets the generated VRouterConfig "b.<targetName>"
+// to the state that the config controller writes when the target cannot be
+// used: phase Pending and Applied=False with reason for the current
+// generation.
+func markConfigNotApplicable(t *testing.T, cl client.Client, targetName, reason, message string) {
+	t.Helper()
+	ctx := context.Background()
+	var cfg vrouterv1.VRouterConfig
+	if err := cl.Get(ctx, types.NamespacedName{Name: "b." + targetName, Namespace: "default"}, &cfg); err != nil {
+		t.Fatalf("get VRouterConfig b.%s: %v", targetName, err)
+	}
+	cfg.Status.Phase = vrouterv1.PhasePending
+	meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
+		Type: vrouterv1.ConditionApplied, Status: metav1.ConditionFalse, Reason: reason,
+		Message: message, ObservedGeneration: cfg.Generation,
+	})
+	if err := cl.Status().Update(ctx, &cfg); err != nil {
+		t.Fatalf("update VRouterConfig b.%s status: %v", targetName, err)
+	}
+}
+
+// A WaitForApplied walk whose frontier config cannot be applied because its
+// target is missing or names another namespace keeps waiting (no halt, no
+// further write), and Ready says which config it waits on and why. This holds
+// for the frontier wait and for the write gate of a re-render, and the
+// progress report comes back when the config is applied.
+func TestOnChange_WaitForApplied_FrontierWithUnusableTargetNamesReason(t *testing.T) {
+	for _, reason := range []string{reasonTargetNotFound, vrouterv1.ReasonUnresolvedReference} {
+		t.Run(reason, func(t *testing.T) {
+			t0, t1, t2 := rolloutTarget("t0"), rolloutTarget("t1"), rolloutTarget("t2")
+			tmpl := rolloutTemplate("A")
+			pollInterval := 10 * time.Second
+			binding := rolloutBinding([]string{"t0", "t1", "t2"}, &vrouterv1.RolloutSpec{
+				Mode:         vrouterv1.RolloutModeWaitForApplied,
+				PollInterval: metav1.Duration{Duration: pollInterval},
+			})
+			cl, scheme := newRolloutFixture(t, t0, t1, t2, tmpl, binding)
+			r := &VRouterBindingReconciler{Client: cl, Scheme: scheme}
+			ctx := context.Background()
+
+			if _, err := r.onChange(ctx, reconcile.Request{}, binding); err != nil {
+				t.Fatalf("reconcile 1: %v", err)
+			}
+			markConfigApplied(t, cl, "t0", time.Now())
+			if _, err := r.onChange(ctx, reconcile.Request{}, binding); err != nil {
+				t.Fatalf("reconcile 2: %v", err)
+			}
+			if binding.Status.Rollout.LastUpdatedTarget != "t1" {
+				t.Fatalf("setup: frontier = %q, want t1", binding.Status.Rollout.LastUpdatedTarget)
+			}
+			markConfigNotApplicable(t, cl, "t1", reason, "the cause")
+
+			// Each step starts from another Ready message, so that each wait
+			// path must write the report itself.
+			check := func(step string) {
+				t.Helper()
+				meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{Type: vrouterv1.ConditionReady,
+					Status: metav1.ConditionFalse, Reason: ReasonRolloutInProgress, Message: "before " + step})
+				result, err := r.onChange(ctx, reconcile.Request{}, binding)
+				if err != nil || result.RequeueAfter != pollInterval {
+					t.Fatalf("%s: onChange = %+v, %v; want a poll after %s", step, result, err, pollInterval)
+				}
+				if _, ok := getConfig(t, cl, "t2"); ok {
+					t.Fatalf("%s: VRouterConfig for t2 was written while t1 waits", step)
+				}
+				if cfg, _ := getConfig(t, cl, "t0"); cfg.Spec.Config != "A" {
+					t.Fatalf("%s: t0 config = %q, want it untouched while t1 waits", step, cfg.Spec.Config)
+				}
+				if binding.Status.Rollout.LastUpdatedTarget != "t1" {
+					t.Fatalf("%s: frontier = %q, want t1", step, binding.Status.Rollout.LastUpdatedTarget)
+				}
+				cond := readyCondition(binding)
+				if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != ReasonRolloutInProgress ||
+					!strings.Contains(cond.Message, `"b.t1"`) || !strings.Contains(cond.Message, reason) ||
+					!strings.Contains(cond.Message, "the cause") {
+					t.Fatalf("%s: Ready = %+v, want False/RolloutInProgress naming b.t1, %s and its message", step, cond, reason)
+				}
+			}
+			check("frontier wait")
+			check("frontier wait again")
+
+			// A re-render makes t0 the first mismatch; the write gate of the
+			// frontier t1 holds it.
+			tmpl.Spec.Config = "B"
+			if err := cl.Update(ctx, tmpl); err != nil {
+				t.Fatalf("update template: %v", err)
+			}
+			check("write gate")
+
+			// A reason of an earlier generation says nothing about the
+			// current render, which the config controller has not handled
+			// yet: no report.
+			var cfg vrouterv1.VRouterConfig
+			if err := cl.Get(ctx, types.NamespacedName{Name: "b.t1", Namespace: "default"}, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			cfg.Generation = 1
+			if err := cl.Update(ctx, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{Type: vrouterv1.ConditionReady,
+				Status: metav1.ConditionFalse, Reason: ReasonRolloutInProgress, Message: "before stale"})
+			if _, err := r.onChange(ctx, reconcile.Request{}, binding); err != nil {
+				t.Fatalf("reconcile with a stale reason: %v", err)
+			}
+			if cond := readyCondition(binding); cond == nil || cond.Message != "before stale" {
+				t.Fatalf("Ready with a reason of an earlier generation = %+v, want no report", cond)
+			}
+
+			markConfigApplied(t, cl, "t1", time.Now())
+			if _, err := r.onChange(ctx, reconcile.Request{}, binding); err != nil {
+				t.Fatalf("reconcile after apply: %v", err)
+			}
+			if cond := readyCondition(binding); cond == nil || cond.Message != "1/3 targets updated" {
+				t.Fatalf("Ready after t1 was applied = %+v, want the progress report of the new write", cond)
+			}
+		})
+	}
+}
+
+// The write gate keeps only its time part for a frontier config that the
+// binding does not control, so the walk does not wait on that config, and
+// Ready does not name its reason.
+func TestOnChange_WaitForApplied_UncontrolledFrontierReasonNotReported(t *testing.T) {
+	t0, t1 := rolloutTarget("t0"), rolloutTarget("t1")
+	tmpl := rolloutTemplate("A")
+	pollInterval := 10 * time.Second
+	binding := rolloutBinding([]string{"t0", "t1"}, &vrouterv1.RolloutSpec{
+		Mode:             vrouterv1.RolloutModeWaitForApplied,
+		PollInterval:     metav1.Duration{Duration: pollInterval},
+		WaitAfterApplied: metav1.Duration{Duration: time.Hour},
+	})
+	cl, scheme := newRolloutFixture(t, t0, t1, tmpl, binding)
+	r := &VRouterBindingReconciler{Client: cl, Scheme: scheme}
+	ctx := context.Background()
+
+	if _, err := r.onChange(ctx, reconcile.Request{}, binding); err != nil {
+		t.Fatalf("reconcile 1: %v", err)
+	}
+	markConfigApplied(t, cl, "t0", time.Now().Add(-2*time.Hour))
+	if _, err := r.onChange(ctx, reconcile.Request{}, binding); err != nil {
+		t.Fatalf("reconcile 2: %v", err)
+	}
+	if binding.Status.Rollout.LastUpdatedTarget != "t1" {
+		t.Fatalf("setup: frontier = %q, want t1", binding.Status.Rollout.LastUpdatedTarget)
+	}
+	markConfigNotApplicable(t, cl, "t1", reasonTargetNotFound, "the cause")
+	var cfg vrouterv1.VRouterConfig
+	if err := cl.Get(ctx, types.NamespacedName{Name: "b.t1", Namespace: "default"}, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.OwnerReferences = nil
+	if err := cl.Update(ctx, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	tmpl.Spec.Config = "B"
+	if err := cl.Update(ctx, tmpl); err != nil {
+		t.Fatalf("update template: %v", err)
+	}
+
+	result, err := r.onChange(ctx, reconcile.Request{}, binding)
+	if err != nil || result.RequeueAfter <= 0 {
+		t.Fatalf("onChange = %+v, %v; want the time gate of the frontier stamp", result, err)
+	}
+	if cond := readyCondition(binding); cond != nil && strings.Contains(cond.Message, reasonTargetNotFound) {
+		t.Fatalf("Ready = %+v, want no report of a config that the binding does not control", cond)
+	}
+}
