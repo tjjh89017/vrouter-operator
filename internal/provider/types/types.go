@@ -45,11 +45,6 @@ var ErrExecResultLost = errors.New("exec result lost (handle unknown to provider
 // invalid. The result is final.
 var ErrApplyRejected = errors.New("apply rejected")
 
-// ErrApplyTimedOut is the error that GetExecStatus wraps when the remote
-// service reports that the apply did not finish within its time bound. The
-// result is final, like the controller's own apply timeout.
-var ErrApplyTimedOut = errors.New("apply timed out")
-
 // ErrApplyUnavailable is the error that GetExecStatus wraps when the apply
 // did not reach the router, or its result did not come back, because the
 // remote service or its connection was not available. The provider has

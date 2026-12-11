@@ -167,6 +167,7 @@ func (r *VRouterConfigReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	if err := r.Get(ctx, req.NamespacedName, &cfg); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.dispatchHolds.release(req.NamespacedName)
+			r.unconfirmed.forget(req.NamespacedName)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -429,7 +430,6 @@ func (r *VRouterConfigReconciler) stopOnTargetConflict(ctx context.Context, cfg 
 	// A busy retry of cfg ends here too: the conflict wins, and the
 	// ApplyDeferred condition no longer applies to a config that is not
 	// dispatched. Its count of unconfirmed dispatches ends with it.
-	r.unconfirmed.forget(cfg)
 	cfg.Status.Phase = vrouterv1.PhasePending
 	cfg.Status.ExecPID = 0
 	cfg.Status.ExecStartedTime = nil
@@ -442,7 +442,11 @@ func (r *VRouterConfigReconciler) stopOnTargetConflict(ctx context.Context, cfg 
 		Message:            msg,
 		ObservedGeneration: cfg.Generation,
 	})
-	return true, r.updateStatus(ctx, cfg, "record target conflict")
+	if err := r.updateStatus(ctx, cfg, "record target conflict"); err != nil {
+		return true, err
+	}
+	r.unconfirmed.forget(client.ObjectKeyFromObject(cfg))
+	return true, nil
 }
 
 // ranOnRouter reports whether cfg has started an apply on the router that its
@@ -583,9 +587,12 @@ func (r *VRouterConfigReconciler) handleRouterNotReady(ctx context.Context, cfg 
 }
 
 func (r *VRouterConfigReconciler) onDelete(ctx context.Context, _ ctrl.Request, cfg *vrouterv1.VRouterConfig) (ctrl.Result, error) {
-	r.unconfirmed.forget(cfg)
 	controllerutil.RemoveFinalizer(cfg, vrouterv1.FinalizerName)
-	return ctrl.Result{}, r.updateObject(ctx, cfg, "remove finalizer")
+	if err := r.updateObject(ctx, cfg, "remove finalizer"); err != nil {
+		return ctrl.Result{}, err
+	}
+	r.unconfirmed.forget(client.ObjectKeyFromObject(cfg))
+	return ctrl.Result{}, nil
 }
 
 // failApplyTimeout transitions cfg to Failed with reason ApplyTimeout,
@@ -597,7 +604,6 @@ func (r *VRouterConfigReconciler) onDelete(ctx context.Context, _ ctrl.Request, 
 // has been unreachable past execApplyTimeout while an exec was in flight) so
 // both timeout triggers converge on identical status/condition semantics.
 func (r *VRouterConfigReconciler) failApplyTimeout(ctx context.Context, cfg *vrouterv1.VRouterConfig, msg string) (ctrl.Result, error) {
-	r.unconfirmed.forget(cfg)
 	meta.RemoveStatusCondition(&cfg.Status.Conditions, vrouterv1.ConditionApplyDeferred)
 	cfg.Status.ExecPID = 0
 	cfg.Status.ExecStartedTime = nil
@@ -606,11 +612,11 @@ func (r *VRouterConfigReconciler) failApplyTimeout(ctx context.Context, cfg *vro
 	meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
 		Type:               vrouterv1.ConditionApplied,
 		Status:             metav1.ConditionFalse,
-		Reason:             "ApplyTimeout",
+		Reason:             reasonApplyTimeout,
 		Message:            cfg.Status.Message,
 		ObservedGeneration: cfg.Status.ObservedGeneration,
 	})
-	return ctrl.Result{}, r.updateStatus(ctx, cfg, "mark Failed on apply timeout")
+	return ctrl.Result{}, r.forgetAfter(cfg, r.updateStatus(ctx, cfg, "mark Failed on apply timeout"))
 }
 
 // pollExecStatus checks the running script and updates status accordingly.
@@ -621,8 +627,6 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 	switch {
 	case errors.Is(err, providertypes.ErrApplyRejected):
 		return r.failExecError(ctx, cfg, reasonApplyRejected, err)
-	case errors.Is(err, providertypes.ErrApplyTimedOut):
-		return r.failExecError(ctx, cfg, reasonApplyTimeout, err)
 	case errors.Is(err, providertypes.ErrApplyUnavailable):
 		return r.resetForRetry(ctx, cfg, reasonDaemonUnavailable, err)
 	case errors.Is(err, providertypes.ErrApplyUnconfirmed):
@@ -710,14 +714,14 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 		log.Info("config apply failed", "exitCode", status.ExitCode, "signal", status.Signal, "marker", marker, "stderr", status.Stderr)
 	}
 	pid := cfg.Status.ExecPID
-	r.unconfirmed.forget(cfg)
-	return ctrl.Result{}, r.recordFact(ctx, cfg, "record exec result", func(c *vrouterv1.VRouterConfig, retry bool) bool {
-		if retry && c.Status.ExecPID != pid {
-			return false
-		}
-		setExecResult(c, status, marker, markerFailed)
-		return true
-	})
+	return ctrl.Result{}, r.forgetAfter(cfg, r.recordFact(ctx, cfg, "record exec result",
+		func(c *vrouterv1.VRouterConfig, retry bool) bool {
+			if retry && c.Status.ExecPID != pid {
+				return false
+			}
+			setExecResult(c, status, marker, markerFailed)
+			return true
+		}))
 }
 
 // setExecResult writes the result of the exec that just exited into c.
@@ -886,8 +890,8 @@ const (
 	// reasonApplyRejected is the Applied=False reason for an apply that the
 	// remote service refused for a cause that a new dispatch does not change.
 	reasonApplyRejected = "ApplyRejected"
-	// reasonApplyTimeout is the Applied=False reason for an apply that did
-	// not finish within its time bound.
+	// reasonApplyTimeout is the Applied=False reason for an apply that gave
+	// no result within execApplyTimeout.
 	reasonApplyTimeout = "ApplyTimeout"
 	// reasonDaemonUnavailable is the Applied=False and ApplyDeferred reason while
 	// the vrouter-daemon or its connection to the agent is not available.
@@ -919,8 +923,7 @@ func (r *VRouterConfigReconciler) recordExecFact(ctx context.Context, cfg *vrout
 func (r *VRouterConfigReconciler) failExecError(ctx context.Context, cfg *vrouterv1.VRouterConfig,
 	reason string, execErr error) (ctrl.Result, error) {
 	logf.FromContext(ctx).Info("apply failed, marking failed", "pid", cfg.Status.ExecPID, "reason", reason, "error", execErr.Error())
-	r.unconfirmed.forget(cfg)
-	return ctrl.Result{}, r.recordExecFact(ctx, cfg, "mark Failed on a final apply error", func(c *vrouterv1.VRouterConfig) {
+	return ctrl.Result{}, r.forgetAfter(cfg, r.recordExecFact(ctx, cfg, "mark Failed on a final apply error", func(c *vrouterv1.VRouterConfig) {
 		meta.RemoveStatusCondition(&c.Status.Conditions, vrouterv1.ConditionApplyDeferred)
 		c.Status.ExecPID = 0
 		c.Status.ExecStartedTime = nil
@@ -933,7 +936,18 @@ func (r *VRouterConfigReconciler) failExecError(ctx context.Context, cfg *vroute
 			Message:            c.Status.Message,
 			ObservedGeneration: c.Status.ObservedGeneration,
 		})
-	})
+	}))
+}
+
+// forgetAfter removes the unconfirmed count of cfg when writeErr reports
+// that the status write of a final outcome succeeded, and returns writeErr.
+// A failed write leaves the count: the next reconcile sees the same
+// unconfirmed state and must still find the dispatches made so far.
+func (r *VRouterConfigReconciler) forgetAfter(cfg *vrouterv1.VRouterConfig, writeErr error) error {
+	if writeErr == nil {
+		r.unconfirmed.forget(client.ObjectKeyFromObject(cfg))
+	}
+	return writeErr
 }
 
 // retryUnconfirmed handles an apply whose outcome is unknown: the router may
@@ -1072,7 +1086,6 @@ const reasonConfigTooLarge = "ConfigTooLarge"
 func (r *VRouterConfigReconciler) failConfigTooLarge(ctx context.Context, cfg *vrouterv1.VRouterConfig,
 	targetRebootTime *metav1.Time, tooLarge error) (ctrl.Result, error) {
 	logf.FromContext(ctx).Info("apply script too large, marking failed", "reason", tooLarge.Error())
-	r.unconfirmed.forget(cfg)
 	meta.RemoveStatusCondition(&cfg.Status.Conditions, vrouterv1.ConditionApplyDeferred)
 	cfg.Status.ExecPID = 0
 	cfg.Status.ExecStartedTime = nil
@@ -1087,7 +1100,7 @@ func (r *VRouterConfigReconciler) failConfigTooLarge(ctx context.Context, cfg *v
 		Message:            cfg.Status.Message,
 		ObservedGeneration: cfg.Generation,
 	})
-	return ctrl.Result{}, r.updateStatus(ctx, cfg, "mark Failed on a too large script")
+	return ctrl.Result{}, r.forgetAfter(cfg, r.updateStatus(ctx, cfg, "mark Failed on a too large script"))
 }
 
 // vmiToVRouterConfigs maps a VirtualMachineInstance change event to VRouterConfig reconcile requests.

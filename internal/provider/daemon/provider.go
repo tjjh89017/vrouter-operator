@@ -59,15 +59,17 @@ type execEntry struct {
 // answers InvalidArgument for a request without agent or payload, NotFound
 // for an agent that is not connected, Internal for a failure of its Redis
 // broker and DeadlineExceeded when the agent sends no result within
-// timeoutSeconds. A router that rejects the configuration is not an RPC
+// timeoutSeconds, 10 s before the deadline of the call. A router that rejects the configuration is not an RPC
 // error: the response carries its exit code. callCtx is the context of the
 // call.
 func classifyApplyError(callCtx context.Context, err error) error {
 	text := types.Truncate(err.Error(), types.MaxEmbeddedText)
 	if callCtx.Err() != nil {
-		// The operator's own deadline passed with no answer at all: the
-		// daemon pod was lost during the call, or no pod serves the agent's
-		// queue. The agent may have run the apply.
+		// The operator's own deadline passed with no answer at all. The
+		// server answers DeadlineExceeded 10 s before this deadline, and a
+		// lost daemon pod closes the connection, which gives Unavailable; so
+		// this is a network path that dropped the call without a reset. The
+		// agent may have run the apply.
 		return fmt.Errorf("%w: ApplyConfig: no answer from vrouter-daemon: %s", types.ErrApplyUnconfirmed, text)
 	}
 	switch status.Code(err) {
@@ -76,16 +78,16 @@ func classifyApplyError(callCtx context.Context, err error) error {
 		// The same request gets the same answer: the request is malformed,
 		// not allowed, or the server lacks the method.
 		return fmt.Errorf("%w: ApplyConfig: %s", types.ErrApplyRejected, text)
-	case codes.ResourceExhausted:
-		// ExecScript checks the request size before the call. What is left
-		// is a response over the client's 4 MiB receive limit, after the
-		// apply ran, or an overloaded proxy.
+	case codes.ResourceExhausted, codes.DeadlineExceeded:
+		// ResourceExhausted: ExecScript checks the request size before the
+		// call. What is left is a response over the client's 4 MiB receive
+		// limit, after the apply ran, or an overloaded proxy.
+		// DeadlineExceeded: the agent sent no result within timeoutSeconds.
+		// The server then removes the request from the agent's queue, so a
+		// request still queued never runs, but an agent that already took
+		// it may have run it, or may still run it. The server cannot tell
+		// these apart, so neither can the operator.
 		return fmt.Errorf("%w: ApplyConfig: %s", types.ErrApplyUnconfirmed, text)
-	case codes.DeadlineExceeded:
-		// The server's deadline: the agent sent no result within
-		// timeoutSeconds and may still run the apply; sending it again
-		// could start a second run of a configuration that hangs.
-		return fmt.Errorf("%w: ApplyConfig: %s", types.ErrApplyTimedOut, text)
 	default:
 		// Unavailable, NotFound, Internal, Aborted, Canceled, Unknown and the
 		// rest: the daemon, its broker, the agent connection or the network

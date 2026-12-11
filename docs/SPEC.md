@@ -755,8 +755,7 @@ onChange():
          mapping). A final rejection (ErrApplyRejected) → clear execPID, set
          phase=Failed, condition Applied=False (reason ApplyRejected, message
          with the gRPC code and the daemon's text), return nil (no retry; a
-         WaitForApplied rollout halts on it). A DeadlineExceeded
-         (ErrApplyTimedOut) → the same with reason ApplyTimeout. A failure of
+         WaitForApplied rollout halts on it). A failure of
          the daemon or its connection (ErrApplyUnavailable) → clear execPID,
          set phase=Pending, condition Applied=False and ApplyDeferred=True (both
          reason DaemonUnavailable; ApplyDeferred keeps the last error and, in its
@@ -766,8 +765,7 @@ onChange():
          is dispatched again after it. An
          unconfirmed outcome (ErrApplyUnconfirmed: the router may have applied
          the configuration) → the same reset with reason ApplyUnconfirmed, for
-         at most 3 dispatches of one generation (counted per generation and
-         target reboot); the third → phase=Failed, condition Applied=False
+         at most 3 dispatches of one generation; the third → phase=Failed, condition Applied=False
          (reason ApplyUnconfirmed, message says that the router may have
          applied the configuration), no retry. All of these are fact records,
          retried on a conflict like the exec result.
@@ -1537,16 +1535,18 @@ The vrouter-daemon provider targets bare metal or any VM without KubeVirt or Pro
 | ApplyConfig outcome | Daemon meaning | Result |
 |---|---|---|
 | `InvalidArgument`, `FailedPrecondition`, `OutOfRange`, `PermissionDenied`, `Unauthenticated`, `Unimplemented` | the request is malformed (no agent ID or payload), not allowed, or the method is missing | Failed, reason ApplyRejected, no retry |
-| `DeadlineExceeded` returned by the server | the agent sent no result within `timeoutSeconds`; it may still run the apply | Failed, reason ApplyTimeout, no retry |
-| `DeadlineExceeded` because the operator's own call deadline (`timeoutSeconds` + 10 s) passed | no answer at all: the daemon pod was lost during the call, or no pod serves the agent's queue | unconfirmed |
+| `DeadlineExceeded` returned by the server | the agent sent no result within `timeoutSeconds`. The server then removes the request from the agent's queue: a request still queued never runs, but an agent that already took it may have run it or may still run it, and the answer does not say which | unconfirmed |
+| `DeadlineExceeded` because the operator's own call deadline (`timeoutSeconds` + 10 s) passed | no answer at all. The server answers 10 s before this deadline, and a lost daemon pod closes the connection (`Unavailable`), so only a network path that drops the call without a reset gets here | unconfirmed |
 | `ResourceExhausted` | the request size is checked before the call, so: a response over the client's 4 MiB receive limit (the apply ran), or an overloaded proxy | unconfirmed |
 | response with `success` false and `exit_code` 0 | no ack from the agent: the server could not send the configuration, or the agent stream ended, possibly after the agent ran the apply (the agent sets `success` whenever its apply exits 0, and exit code -1 on its own errors) | unconfirmed |
 | `Unavailable`, `NotFound`, `Internal`, `Aborted`, `Canceled`, `Unknown`, every other code, a non-gRPC error | the server, its Redis broker, the agent connection or the network failed | retry: Pending, reason DaemonUnavailable, no bound |
 | response with `exit_code` ≠ 0 | the router rejected the configuration | Failed, reason ConfigFailed |
 
-"Unconfirmed" means the operator cannot know whether the agent ran the apply. The config goes back to Pending (reason ApplyUnconfirmed) and is dispatched again, at most 3 times in total for one generation and target reboot; the third unconfirmed outcome marks it Failed (reason ApplyUnconfirmed) with a message that the router may have applied the configuration. The bound stops a loop such as a configuration that cuts the agent's management path: with the agent's rollback on disconnect, every dispatch applies it, loses the stream and rolls it back. The count is kept in memory per config: a spec change or a target reboot starts it again, a recorded result, a Failed config, a target conflict (the config is no longer dispatched) or a deletion removes it, and an operator restart loses it, which allows more retries.
+"Unconfirmed" means the operator cannot know whether the agent ran the apply. The config goes back to Pending (reason ApplyUnconfirmed) and is dispatched again, at most 3 times in total for one generation; the third unconfirmed outcome marks it Failed (reason ApplyUnconfirmed) with a message that the router may have applied the configuration. The bound stops a loop such as a configuration that cuts the agent's management path: with the agent's rollback on disconnect, every dispatch applies it, loses the stream and rolls it back. The count is kept in memory per config and keyed on the generation alone: a spec change starts it again. It is not keyed on the reboot stamp of the dispatch, because a dispatch to a remote KubeVirt target stamps its own dispatch time, and such a key would start the count again on every retry. The count is removed after the status write of a recorded result, a Failed config or a target conflict (the config is no longer dispatched) succeeds, and when the config is deleted or no longer found; a failed write keeps it, so the next reconcile still counts the dispatches made so far. A reboot that dispatches an Applied or Failed config again therefore starts at zero. An operator restart loses the count, which allows more retries.
 
-The status message carries the gRPC code and the daemon's text, cut to 2048 bytes inside the message. The provider reports a retried failure as soon as its call ends. The controller then holds the next dispatch of the generation for 30 seconds (see "Retry interval"), which bounds the retries to one `ApplyConfig` call per config every 30 seconds; the rate does not grow, and for an unavailable daemon the retries do not end. The hold is set before the status write of the reset, so a reset lost to a write conflict keeps it. A daemon that also fails the `IsConnected` call of `IsVMRunning` stops the reconcile before the dispatch, and the controller's rate limiter backs off (exponential, up to 1000 seconds). The daemon API has no field that says whether the agent started the apply, so a `DeadlineExceeded` from the server is not retried. A retry cannot overlap a running apply, because the agent handles one apply at a time; the risk of a retry is a second run after the first.
+The status message carries the gRPC code and the daemon's text, cut to 2048 bytes inside the message. The provider reports a retried failure as soon as its call ends. The controller then holds the next dispatch of the generation for 30 seconds (see "Retry interval"), which bounds the retries to one `ApplyConfig` call per config every 30 seconds; the rate does not grow, and for an unavailable daemon the retries do not end. The hold is set before the status write of the reset, so a reset lost to a write conflict keeps it. A daemon that also fails the `IsConnected` call of `IsVMRunning` stops the reconcile before the dispatch, and the controller's rate limiter backs off (exponential, up to 1000 seconds). The daemon API has no field that says whether the agent started the apply, so no daemon answer proves that an apply ran too long: the operator's reason ApplyTimeout comes only from its own 5-minute bound on an exec without a result, which a vrouter-daemon target reaches only with `timeoutSeconds` above 290. A retry cannot overlap a running apply, because the agent handles one apply at a time; the risk of a retry is a second run after the first.
+
+Accepted risk: `Internal` from the server can follow a run that the agent already did. The server answers `Internal` when its Redis broker fails, or when it cannot decode the result, while it waits for the result of a request that the agent has taken. `Internal` is in the unavailable class, so the config is dispatched again every 30 seconds without a bound, and the same configuration can be applied again on each retry. The other causes of `Internal` (the connection check, a Redis failure before the request is queued) are far more common and need the unbounded retry, and the answer does not tell them apart.
 
 ### 9.9 ProxmoxCluster Types
 

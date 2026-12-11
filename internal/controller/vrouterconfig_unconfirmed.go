@@ -18,7 +18,6 @@ package controller
 
 import (
 	"sync"
-	"time"
 
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
@@ -42,42 +41,45 @@ type unconfirmedDispatches struct {
 	records map[k8stypes.NamespacedName]unconfirmedRecord
 }
 
-// unconfirmedRecord counts for the generation and the target reboot that one
-// dispatch was made for; a dispatch for another one starts the count again.
+// unconfirmedRecord counts the dispatches of one generation. A dispatch of
+// another generation starts the count again.
+//
+// The key is the generation alone, not the reboot stamp of the dispatch: for
+// a remote KubeVirt target, every dispatch stamps its own dispatch time as
+// the handled reboot, so a key with that stamp would change on each retry and
+// the bound would never be reached. A target reboot needs no key of its own:
+// the count is removed when the config reaches Applied or Failed, so a
+// reboot that dispatches such a config again starts at zero.
 type unconfirmedRecord struct {
-	generation    int64
-	rebootHandled time.Time
-	count         int
+	generation int64
+	count      int
 }
 
-// add counts one unconfirmed dispatch of the generation and reboot recorded
-// in the status of cfg, and returns the count for them.
+// add counts one unconfirmed dispatch of the generation recorded in the
+// status of cfg, and returns the count for it.
 func (u *unconfirmedDispatches) add(cfg *vrouterv1.VRouterConfig) int {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.records == nil {
 		u.records = make(map[k8stypes.NamespacedName]unconfirmedRecord)
 	}
-	var reboot time.Time
-	if cfg.Status.LastRebootHandledTime != nil {
-		reboot = cfg.Status.LastRebootHandledTime.Time
-	}
 	key := k8stypes.NamespacedName{Namespace: cfg.Namespace, Name: cfg.Name}
 	generation := dispatchedGeneration(cfg)
 	rec := u.records[key]
-	if rec.generation != generation || !rec.rebootHandled.Equal(reboot) {
-		rec = unconfirmedRecord{generation: generation, rebootHandled: reboot}
+	if rec.generation != generation {
+		rec = unconfirmedRecord{generation: generation}
 	}
 	rec.count++
 	u.records[key] = rec
 	return rec.count
 }
 
-// forget removes the count of cfg, once it is Applied, Failed or deleted.
-func (u *unconfirmedDispatches) forget(cfg *vrouterv1.VRouterConfig) {
+// forget removes the count of the config key, once the config is Applied,
+// Failed or gone.
+func (u *unconfirmedDispatches) forget(key k8stypes.NamespacedName) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	delete(u.records, k8stypes.NamespacedName{Namespace: cfg.Namespace, Name: cfg.Name})
+	delete(u.records, key)
 }
 
 func (u *unconfirmedDispatches) len() int {

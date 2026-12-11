@@ -156,10 +156,11 @@ func TestDaemonApplyConfig_RejectedEndsFailedOnce(t *testing.T) {
 	}
 }
 
-// should end an ApplyConfig call that the daemon ends with DeadlineExceeded
-// (the agent did not answer within timeoutSeconds) as Failed with reason
-// ApplyTimeout, like an apply timeout of the other providers.
-func TestDaemonApplyConfig_DeadlineExceededEndsApplyTimeout(t *testing.T) {
+// should treat an ApplyConfig call that the daemon ends with DeadlineExceeded
+// as unconfirmed: the agent sent no result within timeoutSeconds, but it may
+// have taken the request and run it. The config is dispatched again and is
+// Failed after maxUnconfirmedDispatches calls, with the daemon's text.
+func TestDaemonApplyConfig_DeadlineExceededIsUnconfirmed(t *testing.T) {
 	server := &controlServer{apply: func() (*controlpb.ApplyConfigResponse, error) {
 		return nil, status.Error(codes.DeadlineExceeded, `apply_config timed out for agent "agent-1"`)
 	}}
@@ -168,15 +169,17 @@ func TestDaemonApplyConfig_DeadlineExceededEndsApplyTimeout(t *testing.T) {
 
 	got := reconcileDaemonConfig(t, r, cl, prov, 3*time.Second)
 
-	if n := server.calls.Load(); n != 1 {
-		t.Errorf("ApplyConfig calls = %d, want 1", n)
+	if n := server.calls.Load(); n != maxUnconfirmedDispatches {
+		t.Errorf("ApplyConfig calls = %d, want %d", n, maxUnconfirmedDispatches)
 	}
 	cond := findAppliedCondition(got.Status.Conditions)
-	if got.Status.Phase != vrouterv1.PhaseFailed || cond == nil || cond.Reason != "ApplyTimeout" {
-		t.Fatalf("phase %q, Applied condition %+v; want Failed, ApplyTimeout", got.Status.Phase, cond)
+	if got.Status.Phase != vrouterv1.PhaseFailed || cond == nil || cond.Reason != "ApplyUnconfirmed" {
+		t.Fatalf("phase %q, Applied condition %+v; want Failed, ApplyUnconfirmed", got.Status.Phase, cond)
 	}
-	if !strings.Contains(got.Status.Message, "timed out for agent") {
-		t.Errorf("status.message = %q, want the daemon's text", got.Status.Message)
+	for _, want := range []string{"may have applied", "DeadlineExceeded", "timed out for agent"} {
+		if !strings.Contains(got.Status.Message, want) {
+			t.Errorf("status.message = %q, want it to contain %q", got.Status.Message, want)
+		}
 	}
 }
 
@@ -293,8 +296,8 @@ func TestPollExecStatus_DaemonUnavailableRetriesAndRecovers(t *testing.T) {
 // provider's error is longer than the status limit.
 func TestPollExecStatus_ApplyErrorMessageIsBounded(t *testing.T) {
 	long := strings.Repeat("x", 4*providertypes.MaxStatusMessage)
-	for _, sentinel := range []error{providertypes.ErrApplyRejected, providertypes.ErrApplyTimedOut,
-		providertypes.ErrApplyUnavailable, providertypes.ErrApplyUnconfirmed} {
+	for _, sentinel := range []error{providertypes.ErrApplyRejected, providertypes.ErrApplyUnavailable,
+		providertypes.ErrApplyUnconfirmed} {
 		t.Run(sentinel.Error(), func(t *testing.T) {
 			cfg := newDaemonTestConfig()
 			r, cl := newFakeReconciler(t, cfg)
@@ -384,8 +387,8 @@ func TestPollExecStatus_UnconfirmedEndsFailedAfterThreeDispatches(t *testing.T) 
 	}
 }
 
-// should start the count again for a new generation and for a target
-// reboot.
+// should start the count again for a new generation, and keep counting when
+// the reboot stamp of the dispatch changes.
 func TestPollExecStatus_UnconfirmedCountRestarts(t *testing.T) {
 	errs := make([]error, 20)
 	for i := range errs {
@@ -421,16 +424,33 @@ func TestPollExecStatus_UnconfirmedCountRestarts(t *testing.T) {
 		}
 	})
 
-	t.Run("target reboot", func(t *testing.T) {
+	// A remote KubeVirt target stamps each dispatch with the dispatch time as
+	// the handled reboot. A count keyed on that stamp would start again on
+	// every dispatch and never reach the bound, so the bound must hold here.
+	t.Run("reboot stamp moves on every dispatch", func(t *testing.T) {
 		r, cl := newFakeReconciler(t, newDaemonTestConfig())
-		prov := &scriptedExecProvider{errs: errs}
-		target := &vrouterv1.VRouterTarget{}
-		for range maxUnconfirmedDispatches - 1 {
-			dispatchAndPoll(t, r, cl, prov, target)
+		clock := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		r.Now = func() time.Time {
+			clock = clock.Add(time.Minute)
+			return clock
 		}
-		reboot := metav1.Now()
-		target.Status.LastRebootTime = &reboot
-		failedAfter(t, r, cl, prov, target, maxUnconfirmedDispatches-1)
+		prov := &scriptedExecProvider{errs: errs}
+		target := &vrouterv1.VRouterTarget{Spec: vrouterv1.VRouterTargetSpec{Provider: vrouterv1.ProviderConfig{
+			KubeVirt: &vrouterv1.KubeVirtConfig{Kubeconfig: &vrouterv1.KubeconfigRef{}},
+		}}}
+		var stamps []time.Time
+		for getC1(t, cl).Status.Phase != vrouterv1.PhaseFailed && prov.dispatches < 10 {
+			dispatchAndPoll(t, r, cl, prov, target)
+			if h := getC1(t, cl).Status.LastRebootHandledTime; h != nil {
+				stamps = append(stamps, h.Time)
+			}
+		}
+		if prov.dispatches != maxUnconfirmedDispatches {
+			t.Fatalf("Failed after %d dispatches, want %d", prov.dispatches, maxUnconfirmedDispatches)
+		}
+		if len(stamps) < 2 || stamps[0].Equal(stamps[len(stamps)-1]) {
+			t.Fatalf("reboot stamps %v; the test needs a stamp that moves", stamps)
+		}
 	})
 }
 
