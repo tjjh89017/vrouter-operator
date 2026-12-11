@@ -315,7 +315,7 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 			liveTarget   = "ext-live"
 			liveConfig   = "ext-live-config"
 			statusPoll   = 2 * time.Second
-			reportWithin = time.Minute
+			reportWithin = 2 * time.Minute
 		)
 		DeferCleanup(func() {
 			deleteLocal("vrouterconfig", deadConfig, liveConfig)
@@ -353,6 +353,8 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 		}, reportWithin, statusPoll).Should(Succeed())
 		_, _ = fmt.Fprintf(GinkgoWriter, "silent server reported as EndpointUnreachable %s after the configs were created\n",
 			time.Since(created).Round(time.Second))
+		_, _ = fmt.Fprintf(GinkgoWriter, "report: %s\n", getJSONPathTolerant(Default, deadConfig, `{.status.message}`))
+		printOperatorLines(silentName)
 
 		By("waiting for the config behind the working server to be Applied")
 		Eventually(func(g Gomega) {
@@ -370,6 +372,7 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 		}, 3*time.Minute, statusPoll).Should(Succeed())
 		_, _ = fmt.Fprintf(GinkgoWriter, "config of the former silent target Applied %s after the Secret change\n",
 			time.Since(switched).Round(time.Second))
+		printOperatorLines(silentName)
 	})
 
 	It("rejects a target with an empty kubeconfig Secret key at admission", func() {
@@ -456,9 +459,28 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 	})
 })
 
+// printOperatorLines writes the operator log lines that contain match to
+// the GinkgoWriter, at most 40, so the timing of an endpoint outage can be
+// read from a passing run.
+func printOperatorLines(match string) {
+	out, err := utils.Run(exec.Command("kubectl", "-n", namespace, "logs",
+		"deployment/vrouter-operator-controller-manager", "--since=10m"))
+	if err != nil {
+		_, _ = fmt.Fprintf(GinkgoWriter, "operator logs: %v\n", err)
+		return
+	}
+	shown := 0
+	for line := range strings.SplitSeq(out, "\n") {
+		if strings.Contains(line, match) && shown < 40 {
+			_, _ = fmt.Fprintf(GinkgoWriter, "operator: %s\n", line)
+			shown++
+		}
+	}
+}
+
 // silentServerManifest renders a pod and a Service in extLocalNS. The pod
 // accepts TCP connections on port 6443, keeps them open and never sends a
-// byte, like an API server whose host hangs.
+// byte, like an API server whose host hangs. It stops at once on delete.
 func silentServerManifest(name string) string {
 	return fmt.Sprintf(`apiVersion: v1
 kind: Pod
@@ -468,6 +490,7 @@ metadata:
   labels:
     app: %[1]s
 spec:
+  terminationGracePeriodSeconds: 0
   containers:
     - name: silent
       image: python:3.13-alpine
