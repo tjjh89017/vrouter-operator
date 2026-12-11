@@ -83,7 +83,8 @@ type RolloutSpec struct {
 	// +optional
 	Mode string `json:"mode,omitempty"`
 	// PollInterval is the requeue interval used while waiting for a target's
-	// generated VRouterConfig to reach Applied. Used by mode WaitForApplied.
+	// generated VRouterConfig to reach Applied. Used by mode WaitForApplied,
+	// where the admission webhook requires it to be greater than zero.
 	// +kubebuilder:default="10s"
 	// +optional
 	PollInterval metav1.Duration `json:"pollInterval,omitempty"`

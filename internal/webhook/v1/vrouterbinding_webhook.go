@@ -81,6 +81,12 @@ func (v *VRouterBindingCustomValidator) ValidateCreate(ctx context.Context, obj 
 	vrouterbinding := obj
 	vrouterbindinglog.Info("Validation for VRouterBinding upon creation", "name", vrouterbinding.GetName())
 	warnings := deprecationWarnings(vrouterbinding)
+	if err := checkLabelValueName("metadata.name", vrouterbinding.Name); err != nil {
+		return warnings, err
+	}
+	if err := checkTargetNames(bindingTargets(vrouterbinding)); err != nil {
+		return warnings, err
+	}
 	if err := validateBinding(ctx, v.Client, vrouterbinding); err != nil {
 		return warnings, err
 	}
@@ -100,11 +106,16 @@ func (v *VRouterBindingCustomValidator) ValidateUpdate(ctx context.Context, oldO
 	if !vrouterbinding.GetDeletionTimestamp().IsZero() {
 		return warnings, nil
 	}
+	// The name cannot change on update. Only a target that the update adds
+	// is checked, so an update is not rejected for a name it did not add.
+	added := addedTargets(oldObj, vrouterbinding)
+	if err := checkTargetNames(added); err != nil {
+		return warnings, err
+	}
 	if err := validateBinding(ctx, v.Client, vrouterbinding); err != nil {
 		return warnings, err
 	}
 	warnings = append(warnings, saveFalseWarnings(ctx, v.Client, vrouterbinding.Spec.Save, bindingTargets(vrouterbinding))...)
-	added := addedTargets(oldObj, vrouterbinding)
 	return append(warnings, bindingTargetWarnings(ctx, v.Client, vrouterbinding, added)...), nil
 }
 
@@ -113,6 +124,16 @@ func (v *VRouterBindingCustomValidator) ValidateDelete(_ context.Context, obj *v
 	vrouterbinding := obj
 	vrouterbindinglog.Info("Validation for VRouterBinding upon deletion", "name", vrouterbinding.GetName())
 	return nil, nil
+}
+
+// checkTargetNames rejects a target name that cannot be a label value.
+func checkTargetNames(targets []client.ObjectKey) error {
+	for _, key := range targets {
+		if err := checkLabelValueName("spec.targetRefs name", key.Name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // deprecationWarnings returns admission warnings for deprecated fields.

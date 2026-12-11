@@ -20,6 +20,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -124,7 +125,8 @@ func TestValidateBinding_Rollout_WaitForApplied_NoWaitInterval_Accepted(t *testi
 	cl := newTestClient(t, tmpl, r1)
 
 	binding := rolloutTestBinding(&vrouterv1.RolloutSpec{
-		Mode: vrouterv1.RolloutModeWaitForApplied,
+		Mode:         vrouterv1.RolloutModeWaitForApplied,
+		PollInterval: metav1.Duration{Duration: 10 * time.Second},
 	})
 
 	if err := validateBinding(context.Background(), cl, binding); err != nil {
@@ -142,6 +144,7 @@ func TestValidateBinding_Rollout_WaitForApplied_NegativeWaitInterval_Ignored(t *
 
 	binding := rolloutTestBinding(&vrouterv1.RolloutSpec{
 		Mode:         vrouterv1.RolloutModeWaitForApplied,
+		PollInterval: metav1.Duration{Duration: 10 * time.Second},
 		WaitInterval: metav1.Duration{Duration: -1},
 	})
 
@@ -176,6 +179,7 @@ func TestValidateBinding_Rollout_WaitForApplied_NegativeWaitAfterApplied_Rejecte
 
 	binding := rolloutTestBinding(&vrouterv1.RolloutSpec{
 		Mode:             vrouterv1.RolloutModeWaitForApplied,
+		PollInterval:     metav1.Duration{Duration: 10 * time.Second},
 		WaitAfterApplied: metav1.Duration{Duration: -1},
 	})
 
@@ -229,5 +233,47 @@ func TestValidateBinding_Rollout_ModeDisabledExplicit_IgnoresInvalidFields(t *te
 
 	if err := validateBinding(context.Background(), cl, binding); err != nil {
 		t.Fatalf("expected no error, got %v", err)
+	}
+}
+
+// TestValidateBinding_Rollout_WaitForApplied_Intervals covers the bounds of
+// the WaitForApplied intervals: pollInterval must be greater than zero,
+// because the controller requeues after it while it waits for Applied and
+// zero ends the wait; waitAfterApplied may be zero but not negative.
+func TestValidateBinding_Rollout_WaitForApplied_Intervals(t *testing.T) {
+	tests := []struct {
+		name             string
+		pollInterval     time.Duration
+		waitAfterApplied time.Duration
+		wantField        string
+	}{
+		{name: "zero pollInterval", pollInterval: 0, wantField: "spec.rollout.pollInterval"},
+		{name: "negative pollInterval", pollInterval: -time.Second, wantField: "spec.rollout.pollInterval"},
+		{name: "positive pollInterval, zero waitAfterApplied", pollInterval: time.Second},
+		{name: "positive pollInterval and waitAfterApplied", pollInterval: time.Second, waitAfterApplied: time.Minute},
+		{name: "negative waitAfterApplied", pollInterval: time.Second, waitAfterApplied: -time.Second,
+			wantField: "spec.rollout.waitAfterApplied"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpl := &vrouterv1.VRouterTemplate{ObjectMeta: metaObj("tmpl1")}
+			r1 := &vrouterv1.VRouterTarget{ObjectMeta: metaObj("r1")}
+			cl := newTestClient(t, tmpl, r1)
+			binding := rolloutTestBinding(&vrouterv1.RolloutSpec{
+				Mode:             vrouterv1.RolloutModeWaitForApplied,
+				PollInterval:     metav1.Duration{Duration: tt.pollInterval},
+				WaitAfterApplied: metav1.Duration{Duration: tt.waitAfterApplied},
+			})
+			err := validateBinding(context.Background(), cl, binding)
+			if tt.wantField == "" {
+				if err != nil {
+					t.Fatalf("expected no error, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantField) {
+				t.Fatalf("error = %v, want it to mention %s", err, tt.wantField)
+			}
+		})
 	}
 }
