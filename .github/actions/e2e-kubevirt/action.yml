@@ -165,7 +165,9 @@ runs:
         set -euo pipefail
         # E2E_TIMEOUT stays below the caller job's timeout-minutes so a hang
         # is reported by `go test` (with goroutine dumps), not a runner kill.
-        make test-e2e E2E_CLUSTER=k3s GINKGO_LABEL_FILTER="${GINKGO_LABEL_FILTER}" E2E_TIMEOUT=60m
+        # fail-on-empty fails the run if the label filter matches no spec.
+        make test-e2e E2E_CLUSTER=k3s GINKGO_LABEL_FILTER="${GINKGO_LABEL_FILTER}" E2E_TIMEOUT=60m \
+          GINKGO_EXTRA_FLAGS=-ginkgo.fail-on-empty
 
     # The suites delete their VMs in AfterAll, so per-VM state (VMI describe,
     # virt-launcher logs) comes from the suites' JustAfterEach dump in the
