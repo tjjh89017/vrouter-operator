@@ -465,8 +465,11 @@ func (e *virshError) Unwrap() error { return e.err }
 
 // agentErrorPrefix is the text that libvirt puts before the description of
 // an error answer of the guest agent to guest-exec-status
-// (qemuAgentCheckError in src/qemu/qemu_agent.c); virsh prints it on stderr
-// after "error: internal error: " and exits 1.
+// (qemuAgentCheckError in src/hypervisor/qemu_agent.c, formerly
+// src/qemu/qemu_agent.c). virsh prints it on stderr after the error class,
+// "error: internal error: " up to libvirt 11.1 and "error: guest agent
+// command failed: " from libvirt 11.2 on, and exits 1. The match starts at
+// this prefix, so it does not depend on the class.
 const agentErrorPrefix = "unable to execute QEMU agent command 'guest-exec-status': "
 
 // unknownPID reports whether err is a failed virsh run whose stderr holds a
@@ -477,6 +480,9 @@ func unknownPID(err error) bool {
 		return false
 	}
 	for _, line := range strings.Split(ve.stderr, "\n") {
+		// A carriage return before the newline is not part of the description,
+		// so the match does not depend on the line ending of the stream.
+		line = strings.TrimSuffix(line, "\r")
 		if _, desc, _ := strings.Cut(line, agentErrorPrefix); qga.IsUnknownPID(desc) {
 			return true
 		}
