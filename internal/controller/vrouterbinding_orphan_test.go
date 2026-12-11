@@ -66,6 +66,8 @@ func orphanFixture(t *testing.T) (client.Client, *VRouterBindingReconciler, *vro
 			inNamespace(rolloutTarget("t1"), ns),
 		)
 		b := inNamespace(rolloutBinding([]string{"t0", "t1"}, nil), ns)
+		// A UID per binding, so that the cleanup tells the owners apart.
+		b.UID = types.UID("uid-b-" + ns)
 		bindings[ns] = b
 		objs = append(objs, b)
 	}
