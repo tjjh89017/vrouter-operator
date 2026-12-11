@@ -37,8 +37,8 @@ func validateRollout(rollout *vrouterv1.RolloutSpec) error {
 			return fmt.Errorf("spec.rollout.waitInterval must be greater than zero when spec.rollout.mode is FixedInterval")
 		}
 	case vrouterv1.RolloutModeWaitForApplied:
-		// The controller requeues after pollInterval while it waits for a
-		// config to reach Applied, so zero would end the wait for good.
+		// The binding controller uses its default for a value that is not
+		// positive, so such a value would not be the interval that applies.
 		if rollout.PollInterval.Duration <= 0 {
 			return fmt.Errorf("spec.rollout.pollInterval must be greater than zero when spec.rollout.mode is WaitForApplied")
 		}
