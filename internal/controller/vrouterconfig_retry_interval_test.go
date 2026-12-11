@@ -182,6 +182,17 @@ type simManager struct {
 	writes int
 	// maxRequeue is the longest RequeueAfter a reconcile asked for.
 	maxRequeue time.Duration
+	// target, when set, is the VRouterTarget controller of r1, polled on a
+	// queue of its own as the manager does; targetAt is its next poll and
+	// targetRV the last resourceVersion of r1 it saw.
+	target   *VRouterTargetReconciler
+	targetAt *time.Time
+	targetRV string
+	// onTargetPoll, when set, runs after each poll of r1.
+	onTargetPoll func()
+	// setSender, when set, is told which controller runs next: "config" or
+	// "target".
+	setSender func(string)
 }
 
 // addAfter queues the config after d, as the delaying work queue does.
@@ -204,7 +215,7 @@ func newSimManager(t *testing.T, cfg *vrouterv1.VRouterConfig, handler http.Hand
 		t.Fatal(err)
 	}
 	api := fake.NewClientBuilder().WithScheme(scheme).
-		WithStatusSubresource(&vrouterv1.VRouterConfig{}).
+		WithStatusSubresource(&vrouterv1.VRouterConfig{}, &vrouterv1.VRouterTarget{}).
 		WithObjects(append([]client.Object{cfg}, proxmoxTargetObjects(srv.URL)...)...).Build()
 	r := &VRouterConfigReconciler{Client: api, Scheme: scheme, Now: clock.Now}
 	return &simManager{
@@ -224,6 +235,9 @@ func (m *simManager) reconcileOnce() ctrl.Result {
 	m.runs++
 	if m.runs > 10000 {
 		m.t.Fatal("more than 10000 reconciles: the simulation does not settle")
+	}
+	if m.setSender != nil {
+		m.setSender("config")
 	}
 	res, err := m.r.Reconcile(m.t.Context(), m.req)
 	m.clock.step(time.Millisecond)
@@ -251,6 +265,41 @@ func (m *simManager) reconcileOnce() ctrl.Result {
 	return res
 }
 
+// pollTarget runs one poll of r1 now and queues the next one. A write to
+// r1 queues c1, as the watch of the config controller on its target does.
+func (m *simManager) pollTarget() {
+	m.t.Helper()
+	m.targetAt = nil
+	key := client.ObjectKey{Namespace: "default", Name: "r1"}
+	if m.setSender != nil {
+		m.setSender("target")
+	}
+	res, err := m.target.Reconcile(m.t.Context(), ctrl.Request{NamespacedName: key})
+	m.clock.step(time.Millisecond)
+	next := res.RequeueAfter
+	if err != nil {
+		m.errs++
+		next = 5 * time.Millisecond
+	}
+	if next > 0 {
+		at := m.clock.Now().Add(next)
+		m.targetAt = &at
+	}
+	var target vrouterv1.VRouterTarget
+	if err := m.api.Get(m.t.Context(), key, &target); err != nil {
+		m.t.Fatal(err)
+	}
+	if target.ResourceVersion != m.targetRV {
+		if m.targetRV != "" {
+			m.queued = true
+		}
+		m.targetRV = target.ResourceVersion
+	}
+	if m.onTargetPoll != nil {
+		m.onTargetPoll()
+	}
+}
+
 // runUntil runs reconciles until the simulated clock reaches end, or until
 // done reports true after a reconcile.
 func (m *simManager) runUntil(end time.Time, done func() bool) {
@@ -259,17 +308,34 @@ func (m *simManager) runUntil(end time.Time, done func() bool) {
 		m.lastRV = readC1(m.t, m.api).ResourceVersion
 	}
 	for {
-		if !m.queued {
-			if m.waiting == nil {
+		if m.targetAt != nil && !m.targetAt.After(m.clock.Now()) {
+			if m.clock.Now().After(end) {
 				return
 			}
-			if m.waiting.After(end) {
+			m.pollTarget()
+			if done != nil && done() {
+				return
+			}
+			continue
+		}
+		if !m.queued {
+			next := m.waiting
+			if m.targetAt != nil && (next == nil || m.targetAt.Before(*next)) {
+				next = m.targetAt
+			}
+			if next == nil {
+				return
+			}
+			if next.After(end) {
 				m.clock.advanceTo(end)
 				return
 			}
-			m.clock.advanceTo(*m.waiting)
-			m.waiting = nil
-			m.queued = true
+			m.clock.advanceTo(*next)
+			if m.waiting != nil && !m.waiting.After(m.clock.Now()) {
+				m.waiting = nil
+				m.queued = true
+			}
+			continue
 		}
 		if m.clock.Now().After(end) {
 			return

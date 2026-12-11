@@ -175,6 +175,16 @@ type Provider struct {
 	endpointKey string
 	// connectedTimeout bounds IsConnected; tests shorten it.
 	connectedTimeout time.Duration
+	// noEndpointProbes keeps IsConnected from probing a held address.
+	noEndpointProbes bool
+}
+
+// WithoutEndpointProbes makes p never probe a held daemon address: after the
+// hold, IsVMRunning still fails at once until a caller that probes gets an
+// answer from the address. It returns p.
+func (p *Provider) WithoutEndpointProbes() *Provider {
+	p.noEndpointProbes = true
+	return p
 }
 
 func (p *Provider) clock() time.Time {
@@ -232,7 +242,11 @@ func getConn(addr string) (*grpc.ClientConn, error) {
 // is an *endpoint.UnreachableError. Any answer of the server, an error status
 // too, is an answer and keeps its error.
 func (p *Provider) IsVMRunning(ctx context.Context) (bool, error) {
-	attempt, err := p.endpoints.Begin(p.endpointKey)
+	gateCtx := ctx
+	if p.noEndpointProbes {
+		gateCtx = endpoint.WithoutProbes(ctx)
+	}
+	attempt, err := p.endpoints.Begin(gateCtx, p.endpointKey)
 	if err != nil {
 		return false, fmt.Errorf("IsConnected: %w", err)
 	}
@@ -245,7 +259,11 @@ func (p *Provider) IsVMRunning(ctx context.Context) (bool, error) {
 	callCtx, cancel := context.WithDeadline(ctx, ownDeadline)
 	defer cancel()
 	resp, err := p.client.IsConnected(callCtx, &controlpb.IsConnectedRequest{AgentId: p.agentID})
-	if err = attempt.End(ctx, isConnectedOutcome(ctx, callerFirst, err), err); err != nil {
+	outcome := isConnectedOutcome(ctx, callerFirst, err)
+	if outcome == endpoint.Failed && status.Code(err) == codes.DeadlineExceeded {
+		err = &endpoint.TimeoutError{After: p.connectedTimeout, Err: err}
+	}
+	if err = attempt.End(ctx, outcome, err); err != nil {
 		return false, fmt.Errorf("IsConnected: %w", err)
 	}
 	return resp.Connected, nil
@@ -253,30 +271,52 @@ func (p *Provider) IsVMRunning(ctx context.Context) (bool, error) {
 
 // isConnectedOutcome classifies one IsConnected call that the caller started
 // with ctx; callerFirst is set when the caller's deadline comes before the
-// own timeout of the call. Unavailable is a connection that failed or could
-// not be made, and DeadlineExceeded a call without an answer; both are a
-// daemon that does not answer, unless the caller itself ended the call.
-// Every other status is an answer of the server.
+// own timeout of the call. A caller whose own context ended learns nothing.
+// Unavailable is a connection that could not be made, and DeadlineExceeded
+// a call without an answer; both are a daemon that does not answer. An
+// Unavailable status of a connection that the server closed or reset is
+// Unknown: the address is alive at the TCP level, and the call cost no
+// wait. Every other status is an answer of the server.
 func isConnectedOutcome(ctx context.Context, callerFirst bool, err error) endpoint.Outcome {
 	if err == nil {
 		return endpoint.Reached
 	}
+	if ctx.Err() != nil {
+		return endpoint.Unknown
+	}
 	switch status.Code(err) {
 	case codes.DeadlineExceeded:
+		// The server sees the caller's deadline in the grpc-timeout header
+		// and can end the stream a moment before the caller's context
+		// reports it.
 		if callerFirst {
 			return endpoint.Unknown
 		}
 		return endpoint.Failed
 	case codes.Unavailable:
+		if streamClosedByPeer(status.Convert(err).Message()) {
+			return endpoint.Unknown
+		}
 		return endpoint.Failed
 	case codes.Canceled:
 		return endpoint.Unknown
 	}
-	if ctx.Err() != nil {
-		// The caller ended the call with an error that is not a gRPC status.
-		return endpoint.Unknown
-	}
 	return endpoint.Reached
+}
+
+// streamClosedByPeer reports whether the message of an Unavailable status
+// tells of a connection that was set up and then closed or reset by the
+// server. gRPC reports a failed dial with the dial error in the message.
+func streamClosedByPeer(msg string) bool {
+	if strings.Contains(msg, "while dialing") {
+		return false
+	}
+	for _, s := range []string{"EOF", "connection reset", "broken pipe", "transport is closing", "error reading from server"} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // CheckReady is a no-op for the daemon provider: if the agent passed IsVMRunning,

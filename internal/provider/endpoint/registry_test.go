@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -53,7 +54,7 @@ var errDial = errors.New("dial tcp: i/o timeout")
 // fail sends one call that fails and returns the error End gave.
 func fail(t *testing.T, r *Registry) error {
 	t.Helper()
-	a, err := r.Begin(key)
+	a, err := r.Begin(context.Background(), key)
 	if err != nil {
 		t.Fatalf("Begin() = %v, want a call let through", err)
 	}
@@ -62,7 +63,7 @@ func fail(t *testing.T, r *Registry) error {
 
 func held(t *testing.T, r *Registry) *UnreachableError {
 	t.Helper()
-	a, err := r.Begin(key)
+	a, err := r.Begin(context.Background(), key)
 	if err == nil {
 		t.Fatalf("Begin() let a call through (probe=%v), want it held", a.probe)
 	}
@@ -96,7 +97,7 @@ func TestFailedCallHoldsTheEndpoint(t *testing.T) {
 func TestAnswersAndUnknownOutcomesDoNotHold(t *testing.T) {
 	r := NewRegistry(Options{Now: newClock().Now})
 	for _, outcome := range []Outcome{Reached, Unknown} {
-		a, err := r.Begin(key)
+		a, err := r.Begin(context.Background(), key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -104,7 +105,7 @@ func TestAnswersAndUnknownOutcomesDoNotHold(t *testing.T) {
 		if got := a.End(context.Background(), outcome, want); got != want {
 			t.Fatalf("End(%v) = %v, want the call error unchanged", outcome, got)
 		}
-		if _, err := r.Begin(key); err != nil {
+		if _, err := r.Begin(context.Background(), key); err != nil {
 			t.Fatalf("outcome %v held the endpoint: %v", outcome, err)
 		}
 	}
@@ -121,7 +122,7 @@ func TestOneProbePerHold(t *testing.T) {
 	attempts := make(chan *Attempt, 20)
 	for range 20 {
 		wg.Go(func() {
-			if a, err := r.Begin(key); err == nil {
+			if a, err := r.Begin(context.Background(), key); err == nil {
 				probes.Add(1)
 				attempts <- a
 			}
@@ -170,14 +171,14 @@ func TestProbeAnswerEndsTheOutage(t *testing.T) {
 	c.Advance(HoldInitial)
 	_ = fail(t, r) // hold is now 30 s
 	c.Advance(30 * time.Second)
-	a, err := r.Begin(key)
+	a, err := r.Begin(context.Background(), key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := a.End(context.Background(), Reached, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Begin(key); err != nil {
+	if _, err := r.Begin(context.Background(), key); err != nil {
 		t.Fatalf("endpoint held after its probe answered: %v", err)
 	}
 	c.Advance(time.Minute)
@@ -196,7 +197,7 @@ func TestCanceledProbeLetsTheNextCallProbe(t *testing.T) {
 	r := NewRegistry(Options{Now: c.Now})
 	_ = fail(t, r)
 	c.Advance(HoldInitial)
-	a, err := r.Begin(key)
+	a, err := r.Begin(context.Background(), key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +205,7 @@ func TestCanceledProbeLetsTheNextCallProbe(t *testing.T) {
 	if got := a.End(context.Background(), Unknown, canceled); got != canceled {
 		t.Fatalf("End() = %v, want the cancel error unchanged", got)
 	}
-	next, err := r.Begin(key)
+	next, err := r.Begin(context.Background(), key)
 	if err != nil {
 		t.Fatalf("after a canceled probe the endpoint stays probing: %v", err)
 	}
@@ -218,13 +219,13 @@ func TestProbeThatNeverEndsExpiresWithItsLease(t *testing.T) {
 	r := NewRegistry(Options{Now: c.Now})
 	_ = fail(t, r)
 	c.Advance(HoldInitial)
-	if _, err := r.Begin(key); err != nil { // a probe that never calls End
+	if _, err := r.Begin(context.Background(), key); err != nil { // a probe that never calls End
 		t.Fatal(err)
 	}
 	c.Advance(ProbeLease - time.Second)
 	_ = held(t, r)
 	c.Advance(time.Second)
-	if a, err := r.Begin(key); err != nil || !a.probe {
+	if a, err := r.Begin(context.Background(), key); err != nil || !a.probe {
 		t.Fatalf("Begin() after the lease = %v, %v; want a new probe", a, err)
 	}
 }
@@ -232,7 +233,7 @@ func TestProbeThatNeverEndsExpiresWithItsLease(t *testing.T) {
 func TestLateFailureOfAnOlderCallKeepsTheHold(t *testing.T) {
 	c := newClock()
 	r := NewRegistry(Options{Now: c.Now})
-	older, err := r.Begin(key)
+	older, err := r.Begin(context.Background(), key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +253,7 @@ func TestLateFailureOfAnOlderCallKeepsTheHold(t *testing.T) {
 
 func TestNilRegistryLetsEveryCallThrough(t *testing.T) {
 	var r *Registry
-	a, err := r.Begin(key)
+	a, err := r.Begin(context.Background(), key)
 	if err != nil || a != nil {
 		t.Fatalf("Begin() = %v, %v", a, err)
 	}
@@ -276,5 +277,91 @@ func TestCombine(t *testing.T) {
 	}
 	if err := Combine(nil); err != nil {
 		t.Fatalf("Combine(nil) = %v", err)
+	}
+	sent := &UnreachableError{Endpoint: "https://c:8006", RetryAt: now.Add(time.Hour), Err: errDial}
+	if err := Combine([]error{early, sent, late}); !errors.As(err, &u) || u != sent || u.Skipped() {
+		t.Fatalf("skipped and sent: Combine() = %v, want the sent call, so the result is not Skipped", err)
+	}
+}
+
+// A caller that does not probe is held after the hold too, until a caller
+// that probes gets an answer; it does not take the probe from that caller.
+func TestCallerWithoutProbesWaitsForAProbe(t *testing.T) {
+	c := newClock()
+	r := NewRegistry(Options{Now: c.Now})
+	_ = fail(t, r)
+	noProbes := WithoutProbes(context.Background())
+	for range 10 {
+		c.Advance(time.Minute)
+		if a, err := r.Begin(noProbes, key); err == nil {
+			t.Fatalf("a caller without probes was let through (probe=%v)", a.probe)
+		}
+	}
+	a, err := r.Begin(context.Background(), key)
+	if err != nil || !a.probe {
+		t.Fatalf("Begin() of a prober = %v, %v; want the probe", a, err)
+	}
+	if _, err := r.Begin(noProbes, key); err == nil {
+		t.Fatal("a caller without probes was let through during the probe")
+	}
+	_ = a.End(context.Background(), Reached, nil)
+	if _, err := r.Begin(noProbes, key); err != nil {
+		t.Fatalf("a caller without probes is held after the probe answered: %v", err)
+	}
+}
+
+// The first failed call of an outage opens the gate for a caller without
+// probes too: no record exists yet.
+func TestCallerWithoutProbesCanOpenTheGate(t *testing.T) {
+	r := NewRegistry(Options{})
+	a, err := r.Begin(WithoutProbes(context.Background()), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.End(context.Background(), Failed, errDial); !errors.Is(err, ErrUnreachable) {
+		t.Fatalf("End() = %v, want unreachable", err)
+	}
+}
+
+// The cause of an outage is the one of its first failed call; a probe that
+// fails for another reason does not change it.
+func TestCauseStaysForTheOutage(t *testing.T) {
+	c := newClock()
+	r := NewRegistry(Options{Now: c.Now})
+	a, _ := r.Begin(context.Background(), key)
+	_ = a.End(context.Background(), Failed, fmt.Errorf("dial tcp 10.0.0.1:8006: connect: %w", syscall.ECONNREFUSED))
+	c.Advance(HoldInitial)
+	a, _ = r.Begin(context.Background(), key)
+	err := a.End(context.Background(), Failed, &TimeoutError{Connect: true, After: ProbeConnectTimeout})
+	var u *UnreachableError
+	if !errors.As(err, &u) || u.Cause != "connection refused" || held(t, r).Cause != "connection refused" {
+		t.Fatalf("after a probe with another cause: %v, want cause %q", err, "connection refused")
+	}
+}
+
+// A record that no call asks for is dropped after RecordIdleTTL, at the next
+// Begin of any endpoint; a record in use stays.
+func TestIdleRecordIsDropped(t *testing.T) {
+	c := newClock()
+	r := NewRegistry(Options{Now: c.Now})
+	const used = "https://pve2:8006"
+	_ = fail(t, r)
+	a, _ := r.Begin(context.Background(), used)
+	_ = a.End(context.Background(), Failed, errDial)
+	noProbes := WithoutProbes(context.Background())
+	for elapsed := time.Duration(0); elapsed < RecordIdleTTL+2*recordSweepInterval; elapsed += 15 * time.Second {
+		c.Advance(15 * time.Second)
+		_, _ = r.Begin(noProbes, used)
+	}
+	r.mu.Lock()
+	_, idleKept := r.states[key]
+	_, usedKept := r.states[used]
+	r.mu.Unlock()
+	if idleKept || !usedKept {
+		t.Fatalf("after %v: idle record kept %v, used record kept %v; want false and true",
+			RecordIdleTTL+2*recordSweepInterval, idleKept, usedKept)
+	}
+	if a, err := r.Begin(context.Background(), key); err != nil || a.probe {
+		t.Fatalf("Begin() of the dropped endpoint = %v, %v; want a normal call", a, err)
 	}
 }

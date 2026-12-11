@@ -19,7 +19,6 @@ package endpoint
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -27,6 +26,7 @@ import (
 	"net/url"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"k8s.io/streaming/pkg/httpstream"
@@ -70,11 +70,17 @@ type RequestResult struct {
 
 // HTTPOutcome classifies one HTTP round trip that the caller started with
 // ctx. Any response is Reached, and so is an error that the endpoint caused
-// by answering: a TLS failure, or a refused protocol upgrade. A caller that
-// canceled the request learns nothing. A request that got no connection, an
-// upgrade that got no answer, and a request that waited at least nine tenths
-// of its timeout are Failed. A request on an open connection that a shorter
-// deadline of the caller ended is Unknown: the endpoint may only be slow,
+// by answering: a TLS failure, or a refused protocol upgrade. A request
+// that waited at least nine tenths of its timeout without an answer is
+// Failed, also when a deadline of the caller ended it: the deadline of a
+// pod exec, which bounds the upgrade, is such a deadline. Apart from that, a
+// caller whose own context ended learns nothing, at any stage of the
+// request. A connection that the endpoint closed or reset without an
+// answer is Unknown: the endpoint is alive at the TCP level, and the call
+// cost no wait. Every other error is Failed: no connection, an upgrade
+// without an answer, or an error of an open connection that the endpoint
+// caused. A request on an open connection that a shorter deadline of the
+// caller ended is Unknown by the rule above: the endpoint may only be slow,
 // for example a guest agent call that the server is still waiting for.
 func HTTPOutcome(ctx context.Context, res RequestResult) Outcome {
 	var upgradeErr *httpstream.UpgradeFailureError
@@ -83,21 +89,30 @@ func HTTPOutcome(ctx context.Context, res RequestResult) Outcome {
 		return Reached
 	case errors.Is(ctx.Err(), context.Canceled):
 		return Unknown
-	case !res.Connected, res.Upgrade:
-		return Failed
 	case res.Timeout > 0 && res.Elapsed >= res.Timeout*9/10:
 		return Failed
-	case errors.Is(res.Err, context.DeadlineExceeded), errors.Is(res.Err, context.Canceled):
+	case ctx.Err() != nil:
+		return Unknown
+	case res.Connected && closedByPeer(res.Err):
 		return Unknown
 	}
 	return Failed
+}
+
+// closedByPeer reports whether err is a connection that the other side
+// closed or reset.
+func closedByPeer(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNABORTED)
 }
 
 // WrapTransport returns rt behind the gate of r: a request to an endpoint
 // that is held fails at once with an *UnreachableError, and the outcome of
 // every request that is sent is recorded. A request that is not a protocol
 // upgrade is bounded by timeout, from its start to the close of its body,
-// when timeout is positive. The client must not set its own Timeout: on
+// when timeout is positive. A probe must also connect within the
+// ProbeConnectTimeout of r. The client must not set its own Timeout: on
 // that timeout http.Client replaces the error with its text, and the caller
 // could no longer find the *UnreachableError in it. A nil Registry returns
 // rt.
@@ -115,7 +130,8 @@ type gatedTransport struct {
 }
 
 func (t *gatedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	attempt, err := t.r.Begin(Key(req.URL))
+	ctx := req.Context()
+	attempt, err := t.r.Begin(ctx, Key(req.URL))
 	if err != nil {
 		if req.Body != nil {
 			_ = req.Body.Close()
@@ -123,28 +139,42 @@ func (t *gatedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	var connected atomic.Bool
-	ctx := req.Context()
-	traced := req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+	callCtx, cancelCall := context.WithCancelCause(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
 	}))
 	// The WebSocket transport of client-go removes the protocol header from
 	// the request it is given, so read it first.
 	upgrade := req.Header.Get("Upgrade") != "" || req.Header.Get("Sec-WebSocket-Protocol") != ""
-	cancel := context.CancelFunc(func() {})
+	stopTimeout := context.CancelFunc(func() {})
 	if t.timeout > 0 && !upgrade {
-		var timed context.Context
-		timed, cancel = context.WithTimeoutCause(traced.Context(), t.timeout, errRequestTimeout)
-		traced = traced.WithContext(timed)
+		callCtx, stopTimeout = context.WithTimeoutCause(callCtx, t.timeout, &TimeoutError{After: t.timeout})
+	}
+	// release ends the bounds of the request. An upgraded connection keeps
+	// them until the caller's context ends, as a cancel would close it.
+	release := func() {
+		stopTimeout()
+		cancelCall(nil)
+	}
+	stopConnectBound := func() bool { return false }
+	if attempt.Probe() {
+		bound := t.r.opts.ProbeConnectTimeout
+		stopConnectBound = time.AfterFunc(bound, func() {
+			if !connected.Load() {
+				cancelCall(&TimeoutError{Connect: true, After: bound})
+			}
+		}).Stop
 	}
 	start := time.Now()
-	resp, err := t.next.RoundTrip(traced)
+	resp, err := t.next.RoundTrip(req.WithContext(callCtx))
+	stopConnectBound()
 	if err != nil {
-		if errors.Is(context.Cause(traced.Context()), errRequestTimeout) {
-			err = fmt.Errorf("%w after %s: %w", errRequestTimeout, t.timeout, err)
+		var timeout *TimeoutError
+		if !errors.As(err, &timeout) && errors.As(context.Cause(callCtx), &timeout) {
+			err = &TimeoutError{Connect: timeout.Connect, After: timeout.After, Err: err}
 		}
-		cancel()
-	} else {
-		resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
+		release()
+	} else if !upgrade {
+		resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: release}
 	}
 	res := RequestResult{
 		Err:       err,
@@ -156,14 +186,10 @@ func (t *gatedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, attempt.End(ctx, HTTPOutcome(ctx, res), err)
 }
 
-// errRequestTimeout is the cause of a request that the gated transport ended
-// at its timeout.
-var errRequestTimeout = errors.New("request timeout exceeded")
-
 // cancelOnClose ends the timeout of a request when its body is closed.
 type cancelOnClose struct {
 	io.ReadCloser
-	cancel context.CancelFunc
+	cancel func()
 }
 
 func (b *cancelOnClose) Close() error {

@@ -167,7 +167,7 @@ func TestIsVMRunning_CanceledCallIsNotHeld(t *testing.T) {
 	if _, err := p.IsVMRunning(ctx); err == nil || errors.Is(err, endpoint.ErrUnreachable) {
 		t.Fatalf("IsVMRunning() error = %v, want the cancel error", err)
 	}
-	if _, err := r.Begin(p.endpointKey); err != nil {
+	if _, err := r.Begin(context.Background(), p.endpointKey); err != nil {
 		t.Fatalf("a canceled call held the address: %v", err)
 	}
 }
@@ -184,7 +184,139 @@ func TestIsVMRunning_CallerDeadlineIsNotHeld(t *testing.T) {
 	if _, err := p.IsVMRunning(ctx); err == nil || errors.Is(err, endpoint.ErrUnreachable) {
 		t.Fatalf("IsVMRunning() error = %v, want the deadline error", err)
 	}
-	if _, err := r.Begin(p.endpointKey); err != nil {
+	if _, err := r.Begin(context.Background(), p.endpointKey); err != nil {
 		t.Fatalf("the caller's deadline held the address: %v", err)
+	}
+}
+
+// should name the cause of the outage in the error: a stable text without
+// the address.
+func TestIsVMRunning_CauseOfTheOutage(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := lis.Addr().String()
+	_ = lis.Close()
+	_, err = gatedDaemon(t, addr, endpoint.NewRegistry(endpoint.Options{})).IsVMRunning(context.Background())
+	var u *endpoint.UnreachableError
+	if !errors.As(err, &u) || u.Cause != "connection refused" {
+		t.Fatalf("refused: %v, want cause %q", err, "connection refused")
+	}
+
+	_, err = gatedDaemon(t, serveControl(t, &isConnectedServer{}), endpoint.NewRegistry(endpoint.Options{})).
+		IsVMRunning(context.Background())
+	if !errors.As(err, &u) || u.Cause != "no answer within 300ms" {
+		t.Fatalf("hung: %v, want cause %q", err, "no answer within 300ms")
+	}
+}
+
+// should not hold an address whose server accepts the connection and closes
+// it: the address is alive, and the call cost no wait.
+func TestIsVMRunning_ClosedConnectionIsNotHeld(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lis.Close() })
+	go func() {
+		for {
+			c, err := lis.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	r := endpoint.NewRegistry(endpoint.Options{})
+	p := gatedDaemon(t, lis.Addr().String(), r)
+	p.connectedTimeout = 2 * time.Second
+	_, err = p.IsVMRunning(context.Background())
+	if err == nil || errors.Is(err, endpoint.ErrUnreachable) {
+		t.Fatalf("IsVMRunning() error = %v, want the connection error, not unreachable", err)
+	}
+	if _, err := r.Begin(endpoint.WithoutProbes(context.Background()), p.endpointKey); err != nil {
+		t.Fatalf("a closed connection held the address: %v", err)
+	}
+}
+
+// should not probe a held address when built without probes: after the
+// hold the call still fails at once and sends nothing, until a provider that
+// probes gets an answer.
+func TestIsVMRunning_WithoutProbesWaitsForAProbe(t *testing.T) {
+	var mu sync.Mutex
+	silent := true
+	s := &isConnectedServer{}
+	s.answer = func() (*controlpb.IsConnectedResponse, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if silent {
+			time.Sleep(400 * time.Millisecond)
+		}
+		return &controlpb.IsConnectedResponse{Connected: true}, nil
+	}
+	now := time.Now()
+	var clockMu sync.Mutex
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	r := endpoint.NewRegistry(endpoint.Options{Now: clock})
+	addr := serveControl(t, s)
+	config := gatedDaemon(t, addr, r).WithoutEndpointProbes()
+	if _, err := config.IsVMRunning(context.Background()); !errors.Is(err, endpoint.ErrUnreachable) {
+		t.Fatalf("first call: %v, want unreachable", err)
+	}
+	mu.Lock()
+	silent = false
+	mu.Unlock()
+	clockMu.Lock()
+	now = now.Add(10 * time.Minute)
+	clockMu.Unlock()
+	calls := s.calls.Load()
+	if _, err := config.IsVMRunning(context.Background()); !errors.Is(err, endpoint.ErrUnreachable) {
+		t.Fatalf("call without probes after the hold: %v, want unreachable", err)
+	}
+	if n := s.calls.Load() - calls; n != 0 {
+		t.Fatalf("a provider without probes sent %d calls to a held address", n)
+	}
+	target := &Provider{client: config.client, agentID: config.agentID, endpoints: r,
+		endpointKey: config.endpointKey, connectedTimeout: 2 * time.Second}
+	if running, err := target.IsVMRunning(context.Background()); err != nil || !running {
+		t.Fatalf("probe: %v, %v; want true", running, err)
+	}
+	if running, err := config.IsVMRunning(context.Background()); err != nil || !running {
+		t.Fatalf("call without probes after the probe answered: %v, %v; want true", running, err)
+	}
+}
+
+func TestIsConnectedOutcome(t *testing.T) {
+	bg := context.Background()
+	canceled, cancel := context.WithCancel(bg)
+	cancel()
+	refused := status.Error(codes.Unavailable,
+		`connection error: desc = "transport: Error while dialing: dial tcp 10.0.0.9:50051: connect: connection refused"`)
+	closed := status.Error(codes.Unavailable, "error reading from server: EOF")
+	deadline := status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+	for _, tc := range []struct {
+		name        string
+		ctx         context.Context
+		callerFirst bool
+		err         error
+		want        endpoint.Outcome
+	}{
+		{"answer", bg, false, nil, endpoint.Reached},
+		{"error status", bg, false, status.Error(codes.Internal, "redis is down"), endpoint.Reached},
+		{"refused", bg, false, refused, endpoint.Failed},
+		{"own deadline", bg, false, deadline, endpoint.Failed},
+		{"caller deadline first", bg, true, deadline, endpoint.Unknown},
+		{"closed stream", bg, false, closed, endpoint.Unknown},
+		{"canceled", bg, false, status.Error(codes.Canceled, "context canceled"), endpoint.Unknown},
+		{"caller ended, refused", canceled, false, refused, endpoint.Unknown},
+	} {
+		if got := isConnectedOutcome(tc.ctx, tc.callerFirst, tc.err); got != tc.want {
+			t.Errorf("%s: isConnectedOutcome() = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

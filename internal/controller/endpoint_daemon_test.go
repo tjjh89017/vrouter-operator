@@ -18,6 +18,7 @@ package controller
 
 import (
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,8 +69,8 @@ func TestDaemonAddressUnreachable_IsEndpointUnreachable(t *testing.T) {
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cfg)}
 
 	res, err := r.Reconcile(t.Context(), req)
-	if err != nil || res.RequeueAfter != endpoint.HoldInitial {
-		t.Fatalf("Reconcile() = %+v, %v; want a requeue after %s and no error", res, err, endpoint.HoldInitial)
+	if err != nil || res.RequeueAfter != endpointRecheckInterval {
+		t.Fatalf("Reconcile() = %+v, %v; want a requeue after %s and no error", res, err, endpointRecheckInterval)
 	}
 	got := getC1(t, cl)
 	if got.Status.Phase != vrouterv1.PhasePending ||
@@ -78,12 +79,15 @@ func TestDaemonAddressUnreachable_IsEndpointUnreachable(t *testing.T) {
 		t.Fatalf("status = phase %q, conditions %+v; want Pending with reason %s",
 			got.Status.Phase, got.Status.Conditions, reasonEndpointUnreachable)
 	}
+	if !strings.Contains(got.Status.Message, "(connection refused)") {
+		t.Fatalf("message %q, want the cause of the outage", got.Status.Message)
+	}
 
 	clock.step(5 * time.Second)
 	rv := got.ResourceVersion
 	start := time.Now()
-	if res, err := r.Reconcile(t.Context(), req); err != nil || res.RequeueAfter != endpoint.HoldInitial-5*time.Second {
-		t.Fatalf("second Reconcile() = %+v, %v; want the rest of the hold", res, err)
+	if res, err := r.Reconcile(t.Context(), req); err != nil || res.RequeueAfter != endpointRecheckInterval {
+		t.Fatalf("second Reconcile() = %+v, %v; want the recheck interval", res, err)
 	}
 	if took := time.Since(start); took > 100*time.Millisecond {
 		t.Fatalf("second reconcile took %v, want no call to the address", took)

@@ -294,11 +294,13 @@ func (r *VRouterConfigReconciler) onChange(ctx context.Context, _ ctrl.Request, 
 	if unreachable, ok := asUnreachable(err); ok {
 		return r.waitForEndpoint(ctx, cfg, dispatchDue(cfg, &target), unreachable)
 	}
+	// Any other outcome, an error answer too, shows that the endpoint
+	// answers again.
+	if clearErr := r.clearEndpointUnreachable(ctx, cfg); clearErr != nil {
+		return ctrl.Result{}, errors.Join(err, clearErr)
+	}
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("check VM running: %w", err)
-	}
-	if err := r.clearEndpointUnreachable(ctx, cfg); err != nil {
-		return ctrl.Result{}, err
 	}
 	if !running {
 		log.Info("VM is stopped, skipping reconcile")

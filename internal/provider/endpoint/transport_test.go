@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -131,7 +133,7 @@ func TestRefusedEndpointIsHeld(t *testing.T) {
 		!strings.Contains(err.Error(), "connection refused") {
 		t.Fatalf("refused request: %v, want an unreachable error that keeps the cause", err)
 	}
-	if _, err := r.Begin("http://" + addr); err == nil {
+	if _, err := r.Begin(context.Background(), "http://"+addr); err == nil {
 		t.Fatal("a refused endpoint is not held")
 	}
 }
@@ -164,7 +166,7 @@ func TestAnswersAreNotHeld(t *testing.T) {
 		}
 	})
 	u, _ := url.Parse(srv.URL)
-	if _, err := r.Begin(Key(u)); err != nil {
+	if _, err := r.Begin(context.Background(), Key(u)); err != nil {
 		t.Fatalf("an endpoint that answered is held: %v", err)
 	}
 }
@@ -189,7 +191,7 @@ func TestCallerDeadlineOnAnOpenConnectionIsNotAFailure(t *testing.T) {
 		t.Fatalf("slow answer cut by the caller: %v, want the deadline error, not unreachable", err)
 	}
 	u, _ := url.Parse(srv.URL)
-	if _, err := r.Begin(Key(u)); err != nil {
+	if _, err := r.Begin(context.Background(), Key(u)); err != nil {
 		t.Fatalf("a slow endpoint is held after the caller's deadline: %v", err)
 	}
 }
@@ -218,7 +220,7 @@ func TestCanceledRequestIsUnknown(t *testing.T) {
 	if err := get(ctx, c, silent.url()); err == nil || errors.Is(err, ErrUnreachable) {
 		t.Fatalf("canceled request: %v, want the cancel error", err)
 	}
-	if _, err := r.Begin(Key(&url.URL{Scheme: "https", Host: silent.ln.Addr().String()})); err != nil {
+	if _, err := r.Begin(context.Background(), Key(&url.URL{Scheme: "https", Host: silent.ln.Addr().String()})); err != nil {
 		t.Fatalf("a canceled request held the endpoint: %v", err)
 	}
 }
@@ -227,6 +229,8 @@ func TestHTTPOutcome(t *testing.T) {
 	bg := context.Background()
 	canceled, cancel := context.WithCancel(bg)
 	cancel()
+	expired, cancelExpired := context.WithDeadline(bg, time.Now().Add(-time.Second))
+	defer cancelExpired()
 	timeout := fmt.Errorf("get: %w", context.DeadlineExceeded)
 	cases := []struct {
 		name string
@@ -240,8 +244,15 @@ func TestHTTPOutcome(t *testing.T) {
 		{"no connection", bg, RequestResult{Err: errors.New("connection refused")}, Failed},
 		{"upgrade without answer", bg, RequestResult{Err: timeout, Upgrade: true, Connected: true}, Failed},
 		{"full timeout on a connection", bg, RequestResult{Err: timeout, Connected: true, Elapsed: 30 * time.Second, Timeout: 30 * time.Second}, Failed},
-		{"caller deadline on a connection", bg, RequestResult{Err: timeout, Connected: true, Elapsed: 10 * time.Second, Timeout: 30 * time.Second}, Unknown},
-		{"reset on a connection", bg, RequestResult{Err: errors.New("connection reset by peer"), Connected: true, Elapsed: time.Second, Timeout: 30 * time.Second}, Failed},
+		{"caller deadline on a connection", expired, RequestResult{Err: timeout, Connected: true, Elapsed: 10 * time.Second, Timeout: 30 * time.Second}, Unknown},
+		{"caller deadline before a connection", expired, RequestResult{Err: timeout}, Unknown},
+		{"caller deadline during an upgrade", expired, RequestResult{Err: timeout, Upgrade: true, Connected: true, Elapsed: time.Second, Timeout: 30 * time.Second}, Unknown},
+		{"exec deadline at the full timeout of an upgrade", expired, RequestResult{Err: timeout, Upgrade: true, Connected: true, Elapsed: 30 * time.Second, Timeout: 30 * time.Second}, Failed},
+		{"canceled at the full timeout", canceled, RequestResult{Err: context.Canceled, Connected: true, Elapsed: 30 * time.Second, Timeout: 30 * time.Second}, Unknown},
+		{"reset on a connection", bg, RequestResult{Err: fmt.Errorf("read: %w", syscall.ECONNRESET), Connected: true}, Unknown},
+		{"closed on a connection", bg, RequestResult{Err: fmt.Errorf("post: %w", io.EOF), Connected: true}, Unknown},
+		{"reset before a connection", bg, RequestResult{Err: fmt.Errorf("dial: %w", syscall.ECONNRESET)}, Failed},
+		{"other error on a connection", bg, RequestResult{Err: errors.New("malformed HTTP response"), Connected: true}, Failed},
 	}
 	for _, tc := range cases {
 		if got := HTTPOutcome(tc.ctx, tc.res); got != tc.want {
