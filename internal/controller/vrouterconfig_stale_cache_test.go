@@ -41,7 +41,8 @@ import (
 )
 
 // scriptCountingProxmox is a Proxmox API for one VM on node "pve1". Every
-// guest command exits with code 0 and output "exited"; it counts the apply
+// guest command exits with code 0 and the output of fakeGuestOutput; it
+// counts the apply
 // script runs that load the configuration. It models the guest lock of the
 // apply script: a script run holds the lock until its exit status is read,
 // and a script that starts meanwhile exits at once with the busy exit code.
@@ -51,6 +52,7 @@ type scriptCountingProxmox struct {
 	scriptRuns int
 	lockHolder int64
 	busyPIDs   map[int64]bool
+	outputs    map[int64]string
 }
 
 func (f *scriptCountingProxmox) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -67,6 +69,10 @@ func (f *scriptCountingProxmox) ServeHTTP(w http.ResponseWriter, r *http.Request
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.mu.Lock()
 		f.nextPID++
+		if f.outputs == nil {
+			f.outputs = map[int64]string{}
+		}
+		f.outputs[f.nextPID] = fakeGuestOutput(body.Command)
 		if len(body.Command) > 0 && body.Command[0] == "/bin/vbash" {
 			if f.lockHolder != 0 {
 				if f.busyPIDs == nil {
@@ -87,10 +93,14 @@ func (f *scriptCountingProxmox) ServeHTTP(w http.ResponseWriter, r *http.Request
 		if pid == f.lockHolder {
 			f.lockHolder = 0
 		}
+		out, ok := f.outputs[pid]
+		if !ok {
+			out = fakeGuestOutput(nil)
+		}
 		f.mu.Unlock()
 		data = map[string]any{
 			"exited": 1, "exitcode": 0,
-			"out-data": base64.StdEncoding.EncodeToString([]byte("exited\n")),
+			"out-data": base64.StdEncoding.EncodeToString([]byte(out)),
 		}
 		if busy {
 			data = map[string]any{"exited": 1, "exitcode": providertypes.ApplyBusyExitCode}
