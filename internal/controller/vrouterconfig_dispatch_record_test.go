@@ -360,6 +360,9 @@ func staleSecondDispatch(ctx context.Context, t *testing.T, cfg *vrouterv1.VRout
 	ev.mu.Lock()
 	ev.view = before
 	ev.mu.Unlock()
+	// A second process, such as a new leader, has no memory of the first
+	// dispatch; only the record of that dispatch guards against a second.
+	r = &VRouterConfigReconciler{Client: ev.client(api), Scheme: scheme}
 	if sticky {
 		r.Client = interceptor.NewClient(ev.client(api).(client.WithWatch), interceptor.Funcs{
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,

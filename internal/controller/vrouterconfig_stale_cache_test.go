@@ -28,7 +28,6 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -42,8 +41,7 @@ import (
 
 // scriptCountingProxmox is a Proxmox API for one VM on node "pve1". Every
 // guest command exits with code 0 and the output of fakeGuestOutput; it
-// counts the apply
-// script runs that load the configuration. It models the guest lock of the
+// counts the apply script runs that load the configuration. It models the guest lock of the
 // apply script: a script run holds the lock until its exit status is read,
 // and a script that starts meanwhile exits at once with the busy exit code.
 type scriptCountingProxmox struct {
@@ -152,11 +150,10 @@ func (c *laggingCache) catchUp() {
 
 // A watch event that arrives while ExecScript runs queues the config again,
 // and the work queue runs it right after the dispatching reconcile returns.
-// The informer cache may not have the status write of that dispatch yet, so
-// that reconcile dispatches again. The second script exits on the guest lock
-// without loading anything, its record is rejected because the cached copy
-// is stale, and the status keeps the first pid. The config never shows
-// Failed and ends Applied after one load.
+// The informer cache may not have the status write of that dispatch yet.
+// The reconciler remembers the dispatch it recorded, so that reconcile makes
+// no second dispatch and polls later. The config never shows Failed and
+// ends Applied after one load.
 func TestReconcile_StaleCachedStatusKeepsFirstPIDAndEndsApplied(t *testing.T) {
 	pve := &scriptCountingProxmox{}
 	srv := httptest.NewServer(pve)
@@ -229,10 +226,15 @@ func TestReconcile_StaleCachedStatusKeepsFirstPIDAndEndsApplied(t *testing.T) {
 		t.Fatal("reconcile 1 recorded no dispatch")
 	}
 
-	// The cache still returns the copy from before the dispatch. The record
-	// of the second dispatch is rejected, and the manager queues it again.
-	if _, err := r.Reconcile(t.Context(), req); !apierrors.IsConflict(err) {
-		t.Fatalf("reconcile 2 = %v, want a conflict on the record of the second dispatch", err)
+	// The cache still returns the copy from before the dispatch.
+	if res, err := r.Reconcile(t.Context(), req); err != nil || res.RequeueAfter != execPollInterval {
+		t.Fatalf("reconcile 2 = %+v, %v; want no error and a poll after %s", res, err, execPollInterval)
+	}
+	pve.mu.Lock()
+	second := len(pve.busyPIDs)
+	pve.mu.Unlock()
+	if second != 0 {
+		t.Fatalf("reconcile 2 dispatched %d scripts, want none", second)
 	}
 	if pid := status().ExecPID; pid != firstPID {
 		t.Fatalf("execPID after the stale reconcile = %d, want the first pid %d", pid, firstPID)
