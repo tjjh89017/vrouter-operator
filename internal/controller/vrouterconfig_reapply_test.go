@@ -75,3 +75,27 @@ func TestRequestReapply_KeepsExecInFlight(t *testing.T) {
 			got.Status.ObservedGeneration, got.Status.Phase, got.Status.ExecPID, cond.Reason)
 	}
 }
+
+// Three configs share a target. The oldest, c, is Applied. a was asked to
+// apply again by a younger config (Pending, ReapplyRequested,
+// observedGeneration 0) and now learns that c is the active one. a has run
+// on the router, so the router may hold its configuration: c must be asked
+// to apply again, as it is when a is still Applied.
+func TestTargetConflict_ReapplyRequestedLoserAsksActive(t *testing.T) {
+	c := conflictConfig("c", 0)
+	c.Status.Phase = vrouterv1.PhaseApplied
+	c.Status.ObservedGeneration = 1
+	a := conflictConfig("a", 1)
+	a.Status.Phase = vrouterv1.PhasePending
+	a.Status.Conditions = []metav1.Condition{{Type: vrouterv1.ConditionApplied, Status: metav1.ConditionFalse,
+		Reason: reasonReapplyRequested, ObservedGeneration: 1, LastTransitionTime: metav1.Now()}}
+	r, cl := newFakeReconciler(t, c, a)
+
+	if done, err := r.stopOnTargetConflict(t.Context(), fetchConfig(t, cl, "a")); !done || err != nil {
+		t.Fatalf("stopOnTargetConflict(a) = %v, %v; want true, nil", done, err)
+	}
+	if got := fetchConfig(t, cl, "c"); got.Status.ObservedGeneration != 0 {
+		t.Fatalf("c not asked to apply again: observedGeneration %d, phase %q",
+			got.Status.ObservedGeneration, got.Status.Phase)
+	}
+}
