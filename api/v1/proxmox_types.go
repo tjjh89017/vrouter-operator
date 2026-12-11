@@ -24,6 +24,7 @@ type ProxmoxConfig struct {
 	// +kubebuilder:validation:Minimum=100
 	VMID int `json:"vmid"`
 	// ClusterRef references a ProxmoxCluster resource that holds endpoint and credentials.
-	// Namespace may be omitted to use the same namespace as the VRouterTarget.
+	// Namespace may be omitted to use the same namespace as the VRouterTarget;
+	// if set, it must be that namespace.
 	ClusterRef NameRef `json:"clusterRef"`
 }

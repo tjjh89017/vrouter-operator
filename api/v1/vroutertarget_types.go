@@ -40,9 +40,9 @@ type VRouterTargetStatus struct {
 	// LastRebootTime is the start of the latest guest boot that was detected
 	// as a reboot, on the operator clock. The ProxmoxCluster controller sets
 	// it when the VM uptime is within 1.5× syncInterval. For a VM in a remote
-	// KubeVirt cluster, the VRouterTarget controller sets it when BootID
-	// changes. The VRouterConfig controller uses it to force one re-apply
-	// after a reboot.
+	// KubeVirt cluster (experimental), the VRouterTarget controller sets it
+	// when BootID changes. The VRouterConfig controller uses it to force one
+	// re-apply after a reboot.
 	// +optional
 	LastRebootTime *metav1.Time `json:"lastRebootTime,omitempty"`
 	// BootID is the boot ID of the guest kernel that the VRouterTarget
@@ -60,10 +60,12 @@ type VRouterTargetStatus struct {
 	VMRunning bool `json:"vmRunning,omitempty"`
 	// Conditions report why the controllers do not use this VRouterTarget.
 	// Ready=False with reason UnresolvedReference: provider.proxmox.clusterRef
-	// names a ProxmoxCluster of another namespace. The VRouterTarget
+	// names a ProxmoxCluster of another namespace, or the target is refused
+	// as invalid, for example a KubeVirt target without kubeconfig whose
+	// kubevirt.namespace names another namespace. The VRouterTarget
 	// controller does not poll such a target, and its VRouterConfigs are not
-	// applied. The condition is removed when the reference is fixed; a
-	// target that is used has no Ready condition.
+	// applied. The condition is removed when the spec is fixed; a target that
+	// is used has no Ready condition.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
