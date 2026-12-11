@@ -757,7 +757,7 @@ for _, cfg := range existing.Items {
 
 | Item | Description |
 |------|-------------|
-| Watch | VRouterConfig; also VRouterConfig create, delete, start of deletion and `spec.targetRef` change, mapped to the other VRouterConfigs of the same target (see "One VRouterConfig per target") |
+| Watch | VRouterConfig; also VRouterConfig create, delete, start of deletion and `spec.targetRef` change, mapped to the other VRouterConfigs of the same target (see "One VRouterConfig per target"); VRouterTarget, every event, mapped to the VRouterConfigs of its namespace whose `spec.targetRef` resolves to it (a config that names a target of the same name in another namespace is not queued) |
 | Dependency | Provider-specific (KubeVirt: VMI + virt-launcher pod, local or in the remote cluster of `kubevirt.kubeconfig`; Proxmox: API endpoint) |
 | Apply | Pre-check → dispatch `ExecScript(config, commands, save)` (provider renders/writes/executes internally) → poll |
 | Status | `phase` is display-only; `observedGeneration` + `execPID` drive control flow |
