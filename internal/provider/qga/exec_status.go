@@ -16,7 +16,11 @@ limitations under the License.
 
 package qga
 
-import providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
+import (
+	"fmt"
+
+	providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
+)
 
 // MarkApplyBusy sets st.ApplyBusy when the apply script exited with
 // ApplyBusyExitCode. Only a provider that runs the apply script may call it:
@@ -39,4 +43,15 @@ func ExitResult(exitCode, signal *int) (code, sig int) {
 		sig = *signal
 	}
 	return code, sig
+}
+
+// CheckPID returns an error for a process ID from a guest-exec answer that is
+// not positive. The guest agent reports the ID of the process it started,
+// which is always positive; an answer without one, or with zero, would be
+// stored as a handle that no status poll can read.
+func CheckPID(pid int64) error {
+	if pid <= 0 {
+		return fmt.Errorf("the guest agent answered the start without a process ID (pid %d)", pid)
+	}
+	return nil
 }

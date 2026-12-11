@@ -63,6 +63,9 @@ type fakeGuestFS struct {
 	firstWriteHeld bool
 	secondWritten  chan struct{}
 	failExec       bool
+	// startReply, when set, is the reply to the start of the apply script,
+	// which then does not run.
+	startReply string
 }
 
 func newFakeGuestFS(t *testing.T) *fakeGuestFS {
@@ -158,6 +161,9 @@ func (f *fakeGuestFS) handle(t *testing.T, arg string, uriLen int) string {
 		if a.Path != "/bin/rm" {
 			if f.failExec {
 				return `{"error":{"class":"GenericError","desc":"exec failed"}}`
+			}
+			if f.startReply != "" {
+				return f.startReply
 			}
 			if f.firstWriteHeld {
 				f.wait(t)

@@ -203,18 +203,14 @@ func (p *Provider) runGuestExecCapture(ctx context.Context, execCmd string) (str
 	if err != nil {
 		return "", err
 	}
-	var execResult struct {
-		Return struct {
-			PID int64 `json:"pid"`
-		} `json:"return"`
-	}
-	if err := json.Unmarshal([]byte(resp), &execResult); err != nil {
-		return "", fmt.Errorf("guest-exec parse: %w", err)
+	pid, err := startedPID(resp)
+	if err != nil {
+		return "", err
 	}
 
 	// Poll until the process exits (completes quickly in practice).
 	for {
-		st, err := p.GetExecStatus(ctx, execResult.Return.PID)
+		st, err := p.GetExecStatus(ctx, pid)
 		if err != nil {
 			return "", err
 		}
@@ -303,6 +299,11 @@ func (p *Provider) ExecScript(ctx context.Context, config, commands string, save
 		p.removeFiles(ctx, tr.CleanupArgs(parts))
 		return 0, qga.TransferError(tctx, fmt.Errorf("guest-exec: %w", err))
 	}
+	return startedPID(resp)
+}
+
+// startedPID returns the process ID of a guest-exec reply.
+func startedPID(resp string) (int64, error) {
 	var result struct {
 		Return struct {
 			PID int64 `json:"pid"`
@@ -310,6 +311,9 @@ func (p *Provider) ExecScript(ctx context.Context, config, commands string, save
 	}
 	if err := json.Unmarshal([]byte(resp), &result); err != nil {
 		return 0, fmt.Errorf("guest-exec parse: %w", err)
+	}
+	if err := qga.CheckPID(result.Return.PID); err != nil {
+		return 0, err
 	}
 	return result.Return.PID, nil
 }
