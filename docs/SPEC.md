@@ -75,7 +75,7 @@ type ExecStatus struct {
 - KubeVirt: libvirt turns the agent error into a virsh failure with exit code 1 and the text `unable to execute QEMU agent command 'guest-exec-status': <description>` on stderr (`qemuAgentCheckError` in libvirt `src/hypervisor/qemu_agent.c`, formerly `src/qemu/qemu_agent.c`). virsh puts the error class before it: `error: internal error: ` up to libvirt 11.1, `error: guest agent command failed: ` from libvirt 11.2 on. The provider looks for a stderr line that ends with that text after `...command 'guest-exec-status': `, so it matches both forms, and it ignores a carriage return at the end of the line.
 - Proxmox: qemu-server dies with `Agent error: <description>` (`check_agent_error` in `PVE/QemuServer/Agent.pm`), and the API answers status 500 with that message as the reason phrase of the status line, and in pve-http-server releases from 2025 on (Proxmox bug 6503) also in the `message` field of the JSON body. The provider checks both, for a 500 answer only.
 
-The texts come from the QEMU, libvirt and qemu-server sources; no CI job runs a guest agent that forgets a pid during an apply, so the match is not verified against a real guest. **Lost results are bounded.** Each dispatch after a lost result runs the apply script again, so the configuration is loaded again each time. The controller dispatches one generation at most three times when each result is lost; then the config is Failed with reason ResultLost (§7.2 step 4). A reboot that the target records starts the count again. Two cases reach the bound:
+The texts come from the QEMU, libvirt and qemu-server sources; no CI job runs a guest agent that forgets a pid during an apply, so the match is not verified against a real guest. **Lost results are bounded.** Each dispatch after a lost result runs the apply script again, so the configuration is loaded again each time. The controller dispatches one generation at most three times when each result is lost; then the config is Failed with reason ResultLost (§7.2 step 4). A reboot that the target records starts the count again: the poll of an exec forgets the count when the target's `lastRebootTime` is later than the start of the last exec whose result was lost, also when the target records the reboot only after the next dispatch (Proxmox and remote KubeVirt learn the boot time from the guest, so they can record it late). An in-cluster KubeVirt target records no reboot time, so a guest reboot during an apply counts as a lost result there, and three in a row for one generation end in Failed. The vrouter-daemon provider also reports a lost result for a handle that it no longer knows (for example after an operator restart), so the bound applies to it too. Two cases reach the bound:
 
 - A remote KubeVirt target whose apply output makes the `guest-exec-status` reply pass the 1 MiB remote exec output cap (§9.6.1): the poll that carries the result fails, the next poll finds the pid unknown, and every new run gives the same output.
 - An apply that restarts the guest agent before the result is read: the restarted agent does not know the pid, and every new run restarts it again. An apply that reboots the guest is different: the target records each reboot (Proxmox, remote KubeVirt), which starts the count again and forces one apply per reboot anyway.
@@ -924,9 +924,10 @@ onChange():
          so a stale copy whose pid result was already recorded adds nothing.
          The count is removed when the config is Applied or Failed, when a
          new generation is dispatched (the count is kept per generation),
-         when the config is deleted, refused or in target conflict, and when
-         a dispatch handles a reboot that the target recorded after the last
-         dispatch (lastRebootTime): a reboot explains one lost result, so
+         when the config is deleted, refused or in target conflict, and
+         when a poll finds a lastRebootTime later than the start of the last
+         exec whose result was lost (also a reboot that the target records
+         only after the next dispatch): a reboot explains one lost result, so
          reboots during applies do not end in Failed for a healthy router,
          while an apply that loses every result (an output above the exec
          output cap of a remote KubeVirt API server, an apply that restarts

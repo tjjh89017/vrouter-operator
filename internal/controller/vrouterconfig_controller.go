@@ -526,6 +526,17 @@ func (r *VRouterConfigReconciler) stampExecStartedTimeIfMissing(ctx context.Cont
 func (r *VRouterConfigReconciler) dispatchOrPoll(ctx context.Context, cfg *vrouterv1.VRouterConfig, prov provider.Provider, target *vrouterv1.VRouterTarget) (ctrl.Result, error) {
 	// Step 2: check for a running script first.
 	if cfg.Status.ExecPID > 0 {
+		// A reboot after the start of the last exec whose result was lost
+		// explains that loss: the guest agent forgot the pid. The count of
+		// lost results starts again, so reboots during applies do not end in
+		// Failed for a healthy router; this holds also when the target
+		// records the reboot only after the next dispatch, as a target that
+		// learns the boot time from the guest does. An apply that restarts
+		// only the guest agent records no reboot, so its lost results are
+		// still counted.
+		if r.lost.rebootSinceLast(cfg, target.Status.LastRebootTime) {
+			r.lost.forget(client.ObjectKeyFromObject(cfg))
+		}
 		return r.pollExecStatus(ctx, cfg, prov)
 	}
 
@@ -535,15 +546,6 @@ func (r *VRouterConfigReconciler) dispatchOrPoll(ctx context.Context, cfg *vrout
 
 	if done, err := r.confirmTargetFree(ctx, cfg); done || err != nil {
 		return ctrl.Result{}, err
-	}
-
-	// A reboot that the target recorded after the last dispatch explains a
-	// lost result: the guest agent forgot the pid. Its dispatch starts the
-	// count of lost results again, so reboots during applies do not end in
-	// Failed for a healthy router. An apply that restarts only the guest
-	// agent records no reboot, so its lost results are still counted.
-	if shouldForceReapplyForReboot(cfg.Status.LastRebootHandledTime, target.Status.LastRebootTime) {
-		r.lost.forget(client.ObjectKeyFromObject(cfg))
 	}
 
 	// Step 3: phase is Pending or spec changed — render and apply.
@@ -998,6 +1000,7 @@ func (r *VRouterConfigReconciler) handleLostResult(ctx context.Context, cfg *vro
 		return ctrl.Result{}, r.forgetAfter(cfg, r.updateStatus(ctx, cfg, "mark Failed after lost results"))
 	}
 	log.Info("exec result lost, resetting to re-dispatch", "pid", cfg.Status.ExecPID, "reason", lostErr.Error())
+	started := cfg.Status.ExecStartedTime
 	cfg.Status.ExecPID = 0
 	cfg.Status.ExecStartedTime = nil
 	cfg.Status.Phase = vrouterv1.PhasePending
@@ -1005,7 +1008,7 @@ func (r *VRouterConfigReconciler) handleLostResult(ctx context.Context, cfg *vro
 	if err := r.updateStatus(ctx, cfg, "reset to Pending after a lost result"); err != nil {
 		return ctrl.Result{}, err
 	}
-	r.lost.add(cfg)
+	r.lost.addStarted(cfg, started)
 	// The status write queues the config again at once. Without the hold, a
 	// provider that loses every result would be dispatched again at once.
 	r.retryAfter(cfg, applyRetryInterval)
