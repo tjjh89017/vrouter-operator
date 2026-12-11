@@ -55,7 +55,9 @@ type VRouterConfigReconciler struct {
 	Scheme     *runtime.Scheme
 	RestConfig *rest.Config
 	// unconfirmed bounds the retries of applies whose outcome is unknown.
-	unconfirmed unconfirmedDispatches
+	unconfirmed dispatchCounts
+	// lost bounds the retries of applies whose result was lost.
+	lost dispatchCounts
 	// KubeVirtClients caches clients for remote KubeVirt clusters.
 	KubeVirtClients *provider.KubeVirtClientCache
 	// Endpoints is the shared state of the endpoints that did not answer;
@@ -178,7 +180,7 @@ func (r *VRouterConfigReconciler) reconcile(ctx context.Context, req ctrl.Reques
 	if err := r.Get(ctx, req.NamespacedName, &cfg); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.dispatchHolds.release(req.NamespacedName)
-			r.unconfirmed.forget(req.NamespacedName)
+			r.forgetCounts(req.NamespacedName)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -502,6 +504,15 @@ func (r *VRouterConfigReconciler) dispatchOrPoll(ctx context.Context, cfg *vrout
 		return ctrl.Result{}, err
 	}
 
+	// A reboot that the target recorded after the last dispatch explains a
+	// lost result: the guest agent forgot the pid. Its dispatch starts the
+	// count of lost results again, so reboots during applies do not end in
+	// Failed for a healthy router. An apply that restarts only the guest
+	// agent records no reboot, so its lost results are still counted.
+	if shouldForceReapplyForReboot(cfg.Status.LastRebootHandledTime, target.Status.LastRebootTime) {
+		r.lost.forget(client.ObjectKeyFromObject(cfg))
+	}
+
 	// Step 3: phase is Pending or spec changed — render and apply.
 	return r.applyConfig(ctx, cfg, prov, rebootHandledTime(target, r.now()))
 }
@@ -592,7 +603,7 @@ func (r *VRouterConfigReconciler) stopOnTargetConflict(ctx context.Context, cfg 
 	if err := r.updateStatus(ctx, cfg, "record target conflict"); err != nil {
 		return true, err
 	}
-	r.unconfirmed.forget(client.ObjectKeyFromObject(cfg))
+	r.forgetCounts(client.ObjectKeyFromObject(cfg))
 	return true, nil
 }
 
@@ -716,7 +727,7 @@ func (r *VRouterConfigReconciler) markNotApplicable(ctx context.Context, cfg *vr
 	if err := r.updateStatus(ctx, cfg, write); err != nil {
 		return err
 	}
-	r.unconfirmed.forget(client.ObjectKeyFromObject(cfg))
+	r.forgetCounts(client.ObjectKeyFromObject(cfg))
 	return nil
 }
 
@@ -804,7 +815,7 @@ func (r *VRouterConfigReconciler) onDelete(ctx context.Context, _ ctrl.Request, 
 	if err := r.updateObject(ctx, cfg, "remove finalizer"); err != nil {
 		return ctrl.Result{}, err
 	}
-	r.unconfirmed.forget(client.ObjectKeyFromObject(cfg))
+	r.forgetCounts(client.ObjectKeyFromObject(cfg))
 	return ctrl.Result{}, nil
 }
 
@@ -851,36 +862,13 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 		return r.retryUnconfirmed(ctx, cfg, err)
 	}
 	if err != nil && errors.Is(err, providertypes.ErrExecResultLost) {
-		// The previously dispatched exec handle is gone for good (operator
-		// restart lost its in-memory registry, or the guest agent that owned
-		// the PID restarted after a VM reboot). Retrying GetExecStatus with
-		// the same handle will never succeed, so give up on it and reset to
-		// Pending: the next reconcile's generation check in onChange will
-		// re-dispatch a fresh ExecScript call instead of looping forever.
-		// A cached copy with a stale execPID also lands here: an earlier
-		// reconcile read the result of that pid, and the provider released
-		// it. The Update of that stale copy is rejected with a conflict.
-		log.Info("exec result lost, resetting to re-dispatch", "pid", cfg.Status.ExecPID, "reason", err.Error())
-		cfg.Status.ExecPID = 0
-		cfg.Status.ExecStartedTime = nil
-		cfg.Status.Phase = vrouterv1.PhasePending
-		cfg.Status.Message = "previous apply result was lost; re-applying"
-		if patchErr := r.updateStatus(ctx, cfg, "reset to Pending after a lost result"); patchErr != nil {
-			return ctrl.Result{}, patchErr
-		}
-		// The status write queues the config again at once. Without the
-		// hold, a provider that loses every result would be dispatched again
-		// at once, without end.
-		r.retryAfter(cfg, applyRetryInterval)
-		return ctrl.Result{RequeueAfter: applyRetryInterval}, nil
+		return r.handleLostResult(ctx, cfg, err)
 	}
 
 	// Not yet a confirmed exit: either GetExecStatus itself failed (a
-	// transient error, e.g. a network blip, or — for providers that cannot
-	// reliably distinguish "unknown pid" from other failures, see the
-	// KubeVirt/Proxmox GetExecStatus doc comments — a guest agent that no
-	// longer recognizes the pid after a reboot) or it succeeded but reports
-	// the script as still running. Either way, this exec has not produced a
+	// transient error, e.g. a network blip; a pid that the guest agent no
+	// longer knows is reported as lost and handled above) or it succeeded but
+	// reports the script as still running. Either way, this exec has not produced a
 	// result yet, so the same execApplyTimeout bound must apply: without
 	// this check here, a persistently erroring GetExecStatus would return
 	// early on every reconcile and never reach the timeout logic, leaving
@@ -942,6 +930,58 @@ func (r *VRouterConfigReconciler) pollExecStatus(ctx context.Context, cfg *vrout
 			return true
 		}))
 }
+
+// handleLostResult handles an exec whose result is gone for good: the
+// operator restarted and lost its in-memory handles, or the guest agent no
+// longer knows the pid (it restarted, for example after a guest reboot, or
+// the remote API server cut the output). Polling the same handle never
+// succeeds, so the handle is dropped and the generation is dispatched again
+// after applyRetryInterval, until maxLostResults dispatches of the
+// generation lost their result; then the config is Failed with reason
+// ResultLost. A cached copy with a stale execPID also lands here: an
+// earlier reconcile read the result of that pid, and the provider released
+// it. The write of that stale copy is rejected with a conflict, so a lost
+// result is counted only when its write succeeds; the next reconcile sees
+// the same pid on a newer copy and counts it then.
+func (r *VRouterConfigReconciler) handleLostResult(ctx context.Context, cfg *vrouterv1.VRouterConfig,
+	lostErr error) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	if n := r.lost.count(cfg) + 1; n >= maxLostResults {
+		log.Info("exec result lost, marking failed", "pid", cfg.Status.ExecPID, "dispatches", n, "reason", lostErr.Error())
+		meta.RemoveStatusCondition(&cfg.Status.Conditions, vrouterv1.ConditionApplyDeferred)
+		cfg.Status.ExecPID = 0
+		cfg.Status.ExecStartedTime = nil
+		cfg.Status.Phase = vrouterv1.PhaseFailed
+		cfg.Status.Message = statusMessage(fmt.Sprintf(
+			"the result of %d dispatches of generation %d was lost; the router may have applied the configuration; "+
+				"last error: %s", n, dispatchedGeneration(cfg), lostErr.Error()))
+		meta.SetStatusCondition(&cfg.Status.Conditions, metav1.Condition{
+			Type:               vrouterv1.ConditionApplied,
+			Status:             metav1.ConditionFalse,
+			Reason:             reasonResultLost,
+			Message:            cfg.Status.Message,
+			ObservedGeneration: cfg.Status.ObservedGeneration,
+		})
+		return ctrl.Result{}, r.forgetAfter(cfg, r.updateStatus(ctx, cfg, "mark Failed after lost results"))
+	}
+	log.Info("exec result lost, resetting to re-dispatch", "pid", cfg.Status.ExecPID, "reason", lostErr.Error())
+	cfg.Status.ExecPID = 0
+	cfg.Status.ExecStartedTime = nil
+	cfg.Status.Phase = vrouterv1.PhasePending
+	cfg.Status.Message = "previous apply result was lost; re-applying"
+	if err := r.updateStatus(ctx, cfg, "reset to Pending after a lost result"); err != nil {
+		return ctrl.Result{}, err
+	}
+	r.lost.add(cfg)
+	// The status write queues the config again at once. Without the hold, a
+	// provider that loses every result would be dispatched again at once.
+	r.retryAfter(cfg, applyRetryInterval)
+	return ctrl.Result{RequeueAfter: applyRetryInterval}, nil
+}
+
+// reasonResultLost is the Applied=False reason for a generation whose
+// result was lost on maxLostResults dispatches.
+const reasonResultLost = "ResultLost"
 
 // setExecResult writes the result of the exec that just exited into c; now
 // is the time of the result.
@@ -1164,13 +1204,19 @@ func (r *VRouterConfigReconciler) failExecError(ctx context.Context, cfg *vroute
 	}))
 }
 
-// forgetAfter removes the unconfirmed count of cfg when writeErr reports
+// forgetCounts removes the counts of unknown outcomes of the config key.
+func (r *VRouterConfigReconciler) forgetCounts(key k8stypes.NamespacedName) {
+	r.unconfirmed.forget(key)
+	r.lost.forget(key)
+}
+
+// forgetAfter removes the counts of unknown outcomes of cfg when writeErr reports
 // that the status write of a final outcome succeeded, and returns writeErr.
 // A failed write leaves the count: the next reconcile sees the same
 // unconfirmed state and must still find the dispatches made so far.
 func (r *VRouterConfigReconciler) forgetAfter(cfg *vrouterv1.VRouterConfig, writeErr error) error {
 	if writeErr == nil {
-		r.unconfirmed.forget(client.ObjectKeyFromObject(cfg))
+		r.forgetCounts(client.ObjectKeyFromObject(cfg))
 	}
 	return writeErr
 }
