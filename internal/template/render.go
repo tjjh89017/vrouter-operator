@@ -29,15 +29,22 @@ import (
 // errOutputTooLarge reports a render whose output passes MaxRenderedBytes.
 var errOutputTooLarge = fmt.Errorf("rendered output passes the limit of %d bytes", MaxRenderedBytes)
 
-// limitedWriter keeps at most MaxRenderedBytes and fails the write that
-// would pass the limit, which stops the template execution.
+// errBindingOutputTooLarge reports renders whose sum passes
+// MaxBindingRenderBytes.
+var errBindingOutputTooLarge = fmt.Errorf("rendered output of this binding passes the limit of %d bytes in total",
+	MaxBindingRenderBytes)
+
+// limitedWriter keeps at most limit bytes and fails the write that would pass
+// it with err, which stops the template execution.
 type limitedWriter struct {
-	buf bytes.Buffer
+	buf   bytes.Buffer
+	limit int
+	err   error
 }
 
 func (w *limitedWriter) Write(p []byte) (int, error) {
-	if w.buf.Len()+len(p) > MaxRenderedBytes {
-		return 0, errOutputTooLarge
+	if w.buf.Len()+len(p) > w.limit {
+		return 0, w.err
 	}
 	return w.buf.Write(p)
 }
@@ -45,12 +52,38 @@ func (w *limitedWriter) Write(p []byte) (int, error) {
 // Render executes a Go text/template with the functions of Funcs against the
 // given data map. A render whose output passes MaxRenderedBytes fails.
 func Render(tmplStr string, data map[string]any) (string, error) {
+	return render(tmplStr, data, &limitedWriter{limit: MaxRenderedBytes, err: errOutputTooLarge})
+}
+
+// Budget bounds the sum of the output of several renders to
+// MaxBindingRenderBytes. Use one Budget for all renders of one reconcile of
+// a binding. The zero value is ready to use.
+type Budget struct {
+	used int
+}
+
+// Render is Render that also fails when the output of this render and of the
+// earlier renders of b together pass MaxBindingRenderBytes. It fails at the
+// write that passes the limit, so the render stops early.
+func (b *Budget) Render(tmplStr string, data map[string]any) (string, error) {
+	w := &limitedWriter{limit: MaxRenderedBytes, err: errOutputTooLarge}
+	if left := MaxBindingRenderBytes - b.used; left < w.limit {
+		w.limit, w.err = left, errBindingOutputTooLarge
+	}
+	out, err := render(tmplStr, data, w)
+	if err != nil {
+		return "", err
+	}
+	b.used += len(out)
+	return out, nil
+}
+
+func render(tmplStr string, data map[string]any, out *limitedWriter) (string, error) {
 	tmpl, err := template.New("").Funcs(Funcs()).Parse(tmplStr)
 	if err != nil {
 		return "", fmt.Errorf("parse template: %w", err)
 	}
-	var out limitedWriter
-	if err := tmpl.Execute(&out, data); err != nil {
+	if err := tmpl.Execute(out, data); err != nil {
 		return "", fmt.Errorf("execute template: %w", err)
 	}
 	return out.buf.String(), nil

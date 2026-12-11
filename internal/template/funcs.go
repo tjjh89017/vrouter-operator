@@ -27,12 +27,21 @@ import (
 
 // MaxRenderedBytes bounds the output of one template render. Templates
 // render inside the operator process, so without a bound one template could
-// exhaust the operator's memory. No provider accepts a larger configuration:
-// the largest that any provider takes is the vrouter-daemon config payload,
-// which the 4 MiB default gRPC receive limit of the vrouter-daemon server and
-// agent bounds (the QGA providers take far less), so a render past 4 MiB can
-// never be applied.
-const MaxRenderedBytes = 4 << 20
+// exhaust the operator's memory. The rendered text is stored in a
+// VRouterConfig, and the API server refuses an object above its request
+// limit (etcd stores at most about 1.5 MiB per object by default), so a
+// longer render could never be applied. The vrouter-daemon provider could
+// take up to 4 MiB over gRPC, but it gets its text from the same object, so
+// this limit applies to it too; the QGA providers take at most 256 KiB.
+const MaxRenderedBytes = 1 << 20
+
+// MaxBindingRenderBytes bounds the sum of the output of every render of one
+// reconcile of a VRouterBinding: every target times every template times
+// config and commands. The binding keeps all of them before it writes, so
+// without this bound a binding with many targets could hold many times
+// MaxRenderedBytes. 16 MiB stays well below the 128 MiB memory limit that the
+// chart sets for the operator.
+const MaxBindingRenderBytes = 16 << 20
 
 // maxSequenceLength bounds the number of elements that until, untilStep and
 // seq produce. 65536 covers every 16-bit range that a router configuration
@@ -77,8 +86,10 @@ func Funcs() template.FuncMap {
 	}
 	randBytes := funcs["randBytes"].(func(int) (string, error))
 	funcs["randBytes"] = func(count int) (string, error) {
-		if err := checkSize(count); err != nil {
-			return "", err
+		// randBytes returns the bytes base64 encoded: 4 characters for
+		// every 3 bytes, padded.
+		if count > MaxRenderedBytes/4*3 {
+			return "", fmt.Errorf("%d random bytes give more base64 text than the limit of %d bytes", count, MaxRenderedBytes)
 		}
 		return randBytes(count)
 	}

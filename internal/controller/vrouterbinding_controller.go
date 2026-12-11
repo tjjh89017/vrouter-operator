@@ -293,6 +293,9 @@ func (r *VRouterBindingReconciler) renderAll(ctx context.Context, binding *vrout
 
 	// Step 2: resolve targets and render one VRouterConfig per target.
 	desired := make([]desiredConfig, 0, len(binding.Spec.TargetRefs))
+	// All rendered texts are kept until the writes, so one budget bounds
+	// their sum for this reconcile.
+	var budget vrotemplate.Budget
 	for _, tref := range targetReferences(binding) {
 		ref := tref.ref
 		var target vrouterv1.VRouterTarget
@@ -314,14 +317,14 @@ func (r *VRouterBindingReconciler) renderAll(ctx context.Context, binding *vrout
 		var configParts, commandParts []string
 		for i, tmpl := range templates {
 			if tmpl.Spec.Config != "" {
-				rendered, err := vrotemplate.Render(tmpl.Spec.Config, params)
+				rendered, err := budget.Render(tmpl.Spec.Config, params)
 				if err != nil {
 					return nil, fmt.Errorf("render config from template[%d] %q for target %q: %w", i, templateRefs[i].ref.Name, ref.Name, err)
 				}
 				configParts = append(configParts, rendered)
 			}
 			if tmpl.Spec.Commands != "" {
-				rendered, err := vrotemplate.Render(tmpl.Spec.Commands, params)
+				rendered, err := budget.Render(tmpl.Spec.Commands, params)
 				if err != nil {
 					return nil, fmt.Errorf("render commands from template[%d] %q for target %q: %w", i, templateRefs[i].ref.Name, ref.Name, err)
 				}
