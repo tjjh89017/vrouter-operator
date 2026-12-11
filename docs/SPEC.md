@@ -1312,7 +1312,10 @@ One pod exec of a QGA command took about 0.15 s in CI (`kubectl exec` from the r
    the condition changes); return nil without requeue and without a poll. A
    spec change starts the next reconcile. A target whose reference can be
    used loses such a Ready condition (write "remove reference report"); a
-   used target has no Ready condition
+   used target has no Ready condition. A conflict of either write is not
+   returned: it logs one info line and requeues after 1s, as the poll
+   write does, because the ProxmoxCluster controller also writes the
+   target status
 
 2. Build provider via provider.New(ctx, target, client, provider.Options{...}) (§2.2, §9.6.1)
    → error (e.g. referenced Secret/ProxmoxCluster not yet available) →

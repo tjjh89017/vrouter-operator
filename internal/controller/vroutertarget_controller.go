@@ -84,8 +84,14 @@ func (r *VRouterTargetReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	// A refused target is not polled and not requeued: its spec change
-	// starts the next reconcile.
-	if refused, err := r.checkReferences(ctx, &target); refused || err != nil {
+	// starts the next reconcile. The ProxmoxCluster controller also writes
+	// the status of a target, so a conflict of the report is a normal event
+	// and is decided again soon, as after a conflict of the poll write.
+	refused, err := r.checkReferences(ctx, &target)
+	if apierrors.IsConflict(err) {
+		return ctrl.Result{RequeueAfter: pollAfterWriteConflict}, nil
+	}
+	if refused || err != nil {
 		return ctrl.Result{}, err
 	}
 

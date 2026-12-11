@@ -18,11 +18,14 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -171,6 +174,32 @@ func TestTargetReconcile_CrossNamespaceClusterRefRefused(t *testing.T) {
 	}
 	if cond := meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionReady); cond != nil {
 		t.Fatalf("Ready after the fix = %+v, want the report removed", cond)
+	}
+}
+
+// The ProxmoxCluster controller also writes the status of a target, so a
+// conflict of the reference report, or of its removal, is a normal event: it
+// is not returned as an error, and the target is reconciled again soon, as
+// after a conflict of the poll write.
+func TestTargetReconcile_ReferenceReportConflictRetriesSoon(t *testing.T) {
+	refused := crossNamespaceProxmoxTarget()
+	fixed := proxmoxTargetR1()
+	fixed.Status.Conditions = []metav1.Condition{{
+		Type: vrouterv1.ConditionReady, Status: metav1.ConditionFalse, Reason: vrouterv1.ReasonUnresolvedReference,
+		Message: "old report", LastTransitionTime: metav1.Now(),
+	}}
+	for name, target := range map[string]*vrouterv1.VRouterTarget{"report": refused, "removal": fixed} {
+		r, cl := newTargetReconciler(t, target)
+		r.Client = interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+			SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
+				return apierrors.NewConflict(schema.GroupResource{Resource: "vroutertargets"}, "r1",
+					errors.New("the object has been modified"))
+			},
+		})
+		res, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(target)})
+		if err != nil || res.RequeueAfter != pollAfterWriteConflict {
+			t.Fatalf("%s: reconcile = %+v, %v; want no error and a requeue after %s", name, res, err, pollAfterWriteConflict)
+		}
 	}
 }
 
