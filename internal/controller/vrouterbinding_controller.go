@@ -420,6 +420,20 @@ func appliedConditionForGeneration(cfg *vrouterv1.VRouterConfig) *metav1.Conditi
 	return cond
 }
 
+// failedForGeneration reports whether cfg is Failed for its current
+// generation. Right after the binding rewrites the spec of a Failed config,
+// the phase is still the Failed of the previous generation until the config
+// controller dispatches the new one; that old result must not halt the
+// rollout. The Applied condition carries the generation of the dispatch that
+// set the phase.
+func failedForGeneration(cfg *vrouterv1.VRouterConfig) bool {
+	if cfg.Status.Phase != vrouterv1.PhaseFailed {
+		return false
+	}
+	cond := meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionApplied)
+	return cond != nil && cond.ObservedGeneration == cfg.Generation
+}
+
 // frontierRemaining returns how much longer the walk must wait before
 // advancing past the current frontier target. Mirrors the issue #35
 // pseudocode's frontierRemaining. A missing frontier config (cfg == nil, e.g.
@@ -535,7 +549,8 @@ func (r *VRouterBindingReconciler) stampRolloutFrontier(ctx context.Context, bin
 }
 
 // firstHaltingFailedConfig scans desired in targetRefs order and returns the
-// first generated VRouterConfig that is Failed AND whose existing spec
+// first generated VRouterConfig that is Failed for its current generation
+// (failedForGeneration) AND whose existing spec
 // already matches the desired render for its target -- the halting
 // condition for mode: WaitForApplied (see issue #35 "Error handling
 // (WaitForApplied)"). The scan covers every desired target, not just the
@@ -570,7 +585,7 @@ func (r *VRouterBindingReconciler) firstHaltingFailedConfig(ctx context.Context,
 			// Spec changed for this config: resume path, not a halt.
 			continue
 		}
-		if existing.Status.Phase == vrouterv1.PhaseFailed {
+		if failedForGeneration(existing) {
 			return existing, fmt.Sprintf("VRouterConfig %q is Failed", existing.Name), nil
 		}
 		if active := activeConfigOtherThan(existing, configs); active != nil {
