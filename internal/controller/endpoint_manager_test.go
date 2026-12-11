@@ -142,11 +142,14 @@ func waitUntil(from time.Time, cond func() bool) time.Duration {
 	return notReached
 }
 
-// runOutage starts a manager with one config on a working Proxmox API and
-// one config on each VM behind an API that accepts connections and never
-// answers. It measures the time to the dispatch and to the apply of the
-// working config, checks that no config on the silent API fails, then
-// revives that API and measures the time until every config is applied.
+// runOutage starts a manager, with the VRouterConfig and VRouterTarget
+// controllers, with one config on a working Proxmox API and one config on
+// each VM behind an API that accepts connections and never answers. It
+// measures the time to the dispatch and to the apply of the working config,
+// checks that no config on the silent API fails, then revives that API and
+// measures the time until every config is applied. The configs on the
+// revived API wait for a probe of a target poll and then for their next
+// recheck.
 func runOutage(endpoints *endpoint.Registry) outageResult {
 	healthy := httptest.NewServer(&multiVMProxmox{vmids: []int{100}})
 	defer healthy.Close()
@@ -171,6 +174,10 @@ func runOutage(endpoints *endpoint.Registry) outageResult {
 	})
 	Expect(err).NotTo(HaveOccurred())
 	Expect((&VRouterConfigReconciler{
+		Client: mgr.GetClient(), Scheme: s, RestConfig: cfg, SkipVMIWatch: true,
+		Endpoints: endpoints, ProxmoxRequestTimeout: managerRequestTimeout,
+	}).SetupWithManager(mgr)).To(Succeed())
+	Expect((&VRouterTargetReconciler{
 		Client: mgr.GetClient(), Scheme: s, RestConfig: cfg, SkipVMIWatch: true,
 		Endpoints: endpoints, ProxmoxRequestTimeout: managerRequestTimeout,
 	}).SetupWithManager(mgr)).To(Succeed())
@@ -247,11 +254,9 @@ func runOutage(endpoints *endpoint.Registry) outageResult {
 	}
 
 	deadNames := names[:len(deadVMIDs)]
-	if endpoints != nil {
-		for _, name := range deadNames {
-			Eventually(func() string { return endpointReport(get(name)) }, 30*time.Second, 20*time.Millisecond).
-				Should(Equal(reasonEndpointUnreachable), "config %s does not report the outage", name)
-		}
+	for _, name := range deadNames {
+		Eventually(func() string { return endpointReport(get(name)) }, 30*time.Second, 20*time.Millisecond).
+			Should(Equal(reasonEndpointUnreachable), "config %s does not report the outage", name)
 	}
 	for _, name := range deadNames {
 		c := get(name)
@@ -287,12 +292,10 @@ var _ = Describe("VRouterConfigs on a Proxmox API that stops answering, under a 
 		Expect(res.dispatched).To(BeNumerically("<", 2*managerRequestTimeout+time.Second))
 		Expect(res.applied).To(BeNumerically("<", res.dispatched+execPollInterval+time.Second))
 		Expect(res.reapplied).To(BeNumerically("<", execPollInterval+2*time.Second))
-		Expect(res.recovered).To(BeNumerically("<", 4*time.Second+execPollInterval+3*time.Second))
-	})
-
-	It("measures the same run without the endpoint gate", func() {
-		res := runOutage(nil)
-		report("without the endpoint gate", res)
+		// The probe of a target poll comes within the longest hold and its
+		// request, and each config continues within one recheck after it.
+		Expect(res.recovered).To(BeNumerically("<",
+			4*time.Second+managerRequestTimeout+endpointRecheckInterval+execPollInterval+3*time.Second))
 	})
 })
 

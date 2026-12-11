@@ -42,6 +42,7 @@ import (
 	kubevirtv1 "kubevirt.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/tjjh89017/vrouter-operator/internal/provider/endpoint"
 	"github.com/tjjh89017/vrouter-operator/internal/provider/flavor"
 	"github.com/tjjh89017/vrouter-operator/internal/provider/qga"
 	providertypes "github.com/tjjh89017/vrouter-operator/internal/provider/types"
@@ -65,6 +66,10 @@ type Clients struct {
 	// guest-file-write carries. Zero means the largest that fits in one
 	// virsh argument.
 	WriteChunk int
+	// Endpoints gates the requests of a remote cluster, and EndpointKey is
+	// the key of its API server in it; nil for the local cluster.
+	Endpoints   *endpoint.Registry
+	EndpointKey string
 }
 
 // LocalClients returns Clients for the cluster the operator runs in. reader is
@@ -90,6 +95,33 @@ type Provider struct {
 	// transferTimeout bounds the guest calls of one apply transfer. Zero
 	// means qga.TransferTimeout.
 	transferTimeout time.Duration
+	// noEndpointProbes keeps the requests to a remote API server from
+	// probing it while it is held.
+	noEndpointProbes bool
+}
+
+// WithoutEndpointProbes makes p never probe a held remote API server: after
+// the hold, its requests still fail at once until a caller that probes gets
+// an answer from the server. The remote clients are shared by every
+// controller, so the choice travels in the context of each request. It
+// returns p.
+func (p *Provider) WithoutEndpointProbes() *Provider {
+	p.noEndpointProbes = true
+	return p
+}
+
+// gateContext returns the context for the requests of one call to the API
+// server. Without probes, a held server fails the call at once: the API
+// discovery of the client sends its requests with a context of its own,
+// which does not carry the mark of WithoutProbes.
+func (p *Provider) gateContext(ctx context.Context) (context.Context, error) {
+	if !p.noEndpointProbes {
+		return ctx, nil
+	}
+	if err := p.clients.Endpoints.Check(p.clients.EndpointKey); err != nil {
+		return ctx, err
+	}
+	return endpoint.WithoutProbes(ctx), nil
 }
 
 // New creates a KubeVirt provider bound to the given VM. The same code path
@@ -104,6 +136,10 @@ func New(clients Clients, vmName, namespace string) *Provider {
 
 // IsVMRunning returns true if the VirtualMachineInstance exists and is not in a terminal phase.
 func (p *Provider) IsVMRunning(ctx context.Context) (bool, error) {
+	ctx, err := p.gateContext(ctx)
+	if err != nil {
+		return false, err
+	}
 	vmi := &kubevirtv1.VirtualMachineInstance{}
 	if err := p.clients.Reader.Get(ctx, k8stypes.NamespacedName{Namespace: p.namespace, Name: p.vmName}, vmi); err != nil {
 		if client.IgnoreNotFound(err) == nil {
@@ -420,6 +456,10 @@ func (p *Provider) findVirtLauncherPod(ctx context.Context) (*corev1.Pod, error)
 	if p.pod != nil {
 		return p.pod, nil
 	}
+	ctx, err := p.gateContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	vmi := p.vmi
 	if vmi == nil {
 		vmi = &kubevirtv1.VirtualMachineInstance{}
@@ -468,6 +508,10 @@ const virtLauncherContainer = "compute"
 // execInPod runs a command in the virt-launcher container over the WebSocket
 // exec protocol and returns stdout + stderr.
 func (p *Provider) execInPod(ctx context.Context, namespace, podName string, command []string) (string, string, error) {
+	ctx, err := p.gateContext(ctx)
+	if err != nil {
+		return "", "", err
+	}
 	if p.clients.ExecTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, p.clients.ExecTimeout)

@@ -65,6 +65,9 @@ type VRouterTargetReconciler struct {
 	// SkipVMIWatch turns off the local VirtualMachineInstance watch. Set it
 	// when the local cluster does not serve the KubeVirt VMI kind.
 	SkipVMIWatch bool
+	// Now returns the current time. Tests set it to a simulated clock; nil
+	// means time.Now.
+	Now func() time.Time
 }
 
 // +kubebuilder:rbac:groups=vrouter.kojuro.date,resources=vroutertargets,verbs=get;list;watch;create;update;patch;delete
@@ -82,6 +85,10 @@ func (r *VRouterTargetReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	prov, err := provider.New(ctx, &target, r.Client, provider.Options{
 		RestConfig: r.RestConfig, KubeVirtClients: r.KubeVirtClients,
 		Endpoints: r.Endpoints, ProxmoxRequestTimeout: r.ProxmoxRequestTimeout,
+		// The poll of a target is the probe of its endpoint: the
+		// VRouterConfig controller does not probe, so its worker never
+		// waits for a dead endpoint.
+		EndpointProbes: true,
 	})
 	if err != nil {
 		// Provider config incomplete (e.g. secret not yet available) — retry later.
@@ -100,8 +107,13 @@ func (r *VRouterTargetReconciler) poll(ctx context.Context, target *vrouterv1.VR
 	running, err := prov.IsVMRunning(ctx)
 	if unreachable, ok := asUnreachable(err); ok {
 		// The endpoint state logs the outage once; vmRunning keeps its last
-		// value, as for any failed poll.
-		wait := min(endpointWait(unreachable, time.Now()), vmRunningPollInterval)
+		// value, as for any failed poll, and so does a poll that the gate
+		// skipped without a request.
+		now := time.Now
+		if r.Now != nil {
+			now = r.Now
+		}
+		wait := min(endpointWait(unreachable, now()), vmRunningPollInterval)
 		log.V(1).Info("endpoint unreachable, polling later", "endpoint", unreachable.Endpoint, "requeueAfter", wait)
 		return ctrl.Result{RequeueAfter: wait}, nil
 	}

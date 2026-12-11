@@ -46,9 +46,17 @@ const reasonEndpointUnreachable = "EndpointUnreachable"
 // router that is not ready: the config is checked again 10 s later.
 const checkReadyTimeout = 60 * time.Second
 
-// minEndpointWait is the shortest requeue of a config that waits for its
-// endpoint, so a retry time that has just passed does not requeue at once.
+// minEndpointWait is the shortest requeue of a target poll that waits for
+// its endpoint, so a retry time that has just passed does not requeue at
+// once.
 const minEndpointWait = time.Second
+
+// endpointRecheckInterval is the requeue of a config whose endpoint does not
+// answer. The config controller does not probe: the poll of the target
+// does. A reconcile that the gate skips sends no request and costs no wait,
+// so a short fixed interval, and not the hold of the endpoint, bounds how
+// late a config continues after a probe got an answer.
+const endpointRecheckInterval = 15 * time.Second
 
 // asUnreachable returns the *endpoint.UnreachableError in err, if any.
 func asUnreachable(err error) (*endpoint.UnreachableError, bool) {
@@ -71,11 +79,11 @@ func endpointWait(u *endpoint.UnreachableError, now time.Time) time.Duration {
 // its phase and its start time, and its apply timeout is judged only on an
 // answer; no retry hold or count changes. A config that would dispatch
 // (dispatchDue) is reported as waiting, once per outage of the endpoint. The
-// reconcile requeues at the time the endpoint can be called again, with no
-// error, so the manager's rate limiter does not back off.
+// reconcile requeues after endpointRecheckInterval with no error, so the
+// manager's rate limiter does not back off.
 func (r *VRouterConfigReconciler) waitForEndpoint(ctx context.Context, cfg *vrouterv1.VRouterConfig, due bool,
 	u *endpoint.UnreachableError) (ctrl.Result, error) {
-	wait := endpointWait(u, r.now())
+	wait := endpointRecheckInterval
 	logf.FromContext(ctx).V(1).Info("endpoint unreachable, waiting", "endpoint", u.Endpoint, "requeueAfter", wait)
 	if cfg.Status.ExecPID > 0 || !due {
 		return ctrl.Result{RequeueAfter: wait}, nil
@@ -92,17 +100,19 @@ func (r *VRouterConfigReconciler) waitForEndpoint(ctx context.Context, cfg *vrou
 // endpoint of u, in the form of the other waiting dispatches: phase Pending,
 // ApplyDeferred=True and Applied=False. The text names the start of the
 // outage and not the last error or the retry time, so it changes once per
-// outage and not on each reconcile. It reports whether the status changed.
+// outage and not on each reconcile; the cause is the one of the first failed
+// call of the outage, which does not change either. It reports whether the
+// status changed.
 func setEndpointUnreachable(c *vrouterv1.VRouterConfig, u *endpoint.UnreachableError) bool {
 	before := c.Status.DeepCopy()
-	since := u.Since.UTC().Format(time.RFC3339)
+	since := fmt.Sprintf("%s (%s)", u.Since.UTC().Format(time.RFC3339), u.Cause)
 	c.Status.Phase = vrouterv1.PhasePending
 	meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
 		Type:   vrouterv1.ConditionApplyDeferred,
 		Status: metav1.ConditionTrue,
 		Reason: reasonEndpointUnreachable,
-		Message: fmt.Sprintf("endpoint %s has not answered since %s; calls to it fail at once until it answers a probe",
-			u.Endpoint, since),
+		Message: fmt.Sprintf("endpoint %s has not answered since %s; calls to it fail at once until it answers "+
+			"the poll of the target", u.Endpoint, since),
 		ObservedGeneration: c.Generation,
 	})
 	c.Status.Message = statusMessage(fmt.Sprintf("endpoint %s has not answered since %s; generation %d is dispatched when it answers",
@@ -118,8 +128,8 @@ func setEndpointUnreachable(c *vrouterv1.VRouterConfig, u *endpoint.UnreachableE
 }
 
 // clearEndpointUnreachable removes the report of setEndpointUnreachable once
-// the provider answers again. Phase stays Pending, so the generation check
-// dispatches the apply.
+// the provider answers again, with any answer, an error too. Phase stays
+// Pending, so the generation check dispatches the apply.
 func (r *VRouterConfigReconciler) clearEndpointUnreachable(ctx context.Context, cfg *vrouterv1.VRouterConfig) error {
 	deferred := meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionApplyDeferred)
 	if deferred == nil || deferred.Reason != reasonEndpointUnreachable {

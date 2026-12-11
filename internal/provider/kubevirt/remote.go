@@ -228,11 +228,19 @@ func (c *RemoteClientCache) build(data []byte) (Clients, error) {
 	if err != nil {
 		return Clients{}, fmt.Errorf("build remote clientset: %w", err)
 	}
-	return Clients{
+	clients := Clients{
 		Reader: cl, Clientset: cs, RestConfig: restCfg,
 		ExecTimeout: c.execTimeout, ExecOutputLimit: c.execOutputLimit,
 		WriteChunk: RemoteWriteChunk,
-	}, nil
+	}
+	if c.endpoints != nil {
+		server, _, err := rest.DefaultServerUrlFor(restCfg)
+		if err != nil {
+			return Clients{}, fmt.Errorf("remote API server URL: %w", err)
+		}
+		clients.Endpoints, clients.EndpointKey = c.endpoints, endpoint.Key(server)
+	}
+	return clients, nil
 }
 
 // RESTConfigFromKubeconfig parses kubeconfig bytes and returns the rest.Config

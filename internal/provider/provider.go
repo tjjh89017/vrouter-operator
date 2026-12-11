@@ -64,6 +64,12 @@ type Options struct {
 	// ProxmoxRequestTimeout bounds each Proxmox API request; zero means the
 	// default of 30 s.
 	ProxmoxRequestTimeout time.Duration
+	// EndpointProbes lets the provider probe a held endpoint once its hold
+	// is over. Without it, the calls to a held endpoint fail at once until
+	// a provider with probes gets an answer from the endpoint. Only the
+	// pollers set it, the VRouterTarget and ProxmoxCluster controllers, so
+	// the probes of a dead endpoint never hold the VRouterConfig worker.
+	EndpointProbes bool
 }
 
 // GetProxmoxCluster fetches the ProxmoxCluster referenced by cfg from Kubernetes.
@@ -98,13 +104,27 @@ func New(ctx context.Context, target *vrouterv1.VRouterTarget, cl client.Client,
 			return nil, err
 		}
 		httpClient := proxmox.GatedHTTPClient(cluster.Spec.InsecureSkipTLSVerify, opts.Endpoints, opts.ProxmoxRequestTimeout)
-		return proxmox.New(ctx, cfg.Proxmox, cluster, target.Status.ProxmoxNode, cl, httpClient)
+		p, err := proxmox.New(ctx, cfg.Proxmox, cluster, target.Status.ProxmoxNode, cl, httpClient)
+		if err != nil {
+			return nil, err
+		}
+		if !opts.EndpointProbes {
+			p.WithoutEndpointProbes()
+		}
+		return p, nil
 
 	case vrouterv1.ProviderVRouterDaemon:
 		if cfg.Daemon == nil {
 			return nil, fmt.Errorf("provider.daemon must be set when type is vrouter-daemon")
 		}
-		return daemon.New(cfg.Daemon, opts.Endpoints)
+		p, err := daemon.New(cfg.Daemon, opts.Endpoints)
+		if err != nil {
+			return nil, err
+		}
+		if !opts.EndpointProbes {
+			p.WithoutEndpointProbes()
+		}
+		return p, nil
 
 	default: // kubevirt (default)
 		if cfg.KubeVirt == nil {
@@ -122,7 +142,11 @@ func New(ctx context.Context, target *vrouterv1.VRouterTarget, cl client.Client,
 		if err != nil {
 			return nil, err
 		}
-		return kubevirt.New(clients, cfg.KubeVirt.Name, ns), nil
+		p := kubevirt.New(clients, cfg.KubeVirt.Name, ns)
+		if !opts.EndpointProbes {
+			p.WithoutEndpointProbes()
+		}
+		return p, nil
 	}
 }
 

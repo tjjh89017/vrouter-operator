@@ -61,6 +61,8 @@ type Provider struct {
 	tokenSecret string
 	vmid        int
 	cachedNode  string
+	// noEndpointProbes keeps the requests from probing a held endpoint.
+	noEndpointProbes bool
 	// transferTimeout bounds the requests of one apply transfer in parts.
 	// Zero means qga.TransferTimeout.
 	transferTimeout time.Duration
@@ -118,6 +120,9 @@ func (p *Provider) authHeader() string {
 // of the client held the endpoint. When every endpoint failed, the error is
 // endpoint.Combine of their errors.
 func (p *Provider) tryDo(ctx context.Context, method, path string, payload []byte) ([]byte, int, error) {
+	if p.noEndpointProbes {
+		ctx = endpoint.WithoutProbes(ctx)
+	}
 	var errs []error
 	for _, ep := range p.endpoints {
 		var body io.Reader
@@ -152,6 +157,14 @@ func (p *Provider) tryDo(ctx context.Context, method, path string, payload []byt
 		}
 	}
 	return nil, 0, fmt.Errorf("all endpoints failed: %w", endpoint.Combine(errs))
+}
+
+// WithoutEndpointProbes makes p never probe a held endpoint: after the hold,
+// a request to it still fails at once until a caller that probes gets an
+// answer from it. It returns p.
+func (p *Provider) WithoutEndpointProbes() *Provider {
+	p.noEndpointProbes = true
+	return p
 }
 
 // get is a convenience wrapper around tryDo for GET requests.

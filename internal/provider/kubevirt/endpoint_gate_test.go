@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -142,5 +143,61 @@ func TestRemoteClients_ErrorAnswerIsNotHeld(t *testing.T) {
 		if requests.Load() == before {
 			t.Fatalf("VMI Get %d sent no request: a server that answers is held", i+1)
 		}
+	}
+}
+
+// should send no request to a held remote API server from a provider built
+// without probes, also after the hold and also for the API discovery of the
+// client, and use the server again once a provider that probes gets an
+// answer.
+func TestRemoteClients_WithoutProbesWaitsForAProbe(t *testing.T) {
+	var requests atomic.Int32
+	var silent atomic.Bool
+	silent.Store(true)
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if silent.Load() {
+			<-r.Context().Done()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`))
+	}))
+	t.Cleanup(ts.Close)
+	now := time.Now()
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	r := endpoint.NewRegistry(endpoint.Options{Now: clock})
+	clients := gatedRemoteClients(t, ts, r, 300*time.Millisecond)
+	config := New(clients, "vm1", "ns").WithoutEndpointProbes()
+	if _, err := config.IsVMRunning(t.Context()); !errors.Is(err, endpoint.ErrUnreachable) {
+		t.Fatalf("first IsVMRunning() error = %v, want unreachable", err)
+	}
+	silent.Store(false)
+	mu.Lock()
+	now = now.Add(10 * time.Minute)
+	mu.Unlock()
+	sent := requests.Load()
+	if _, err := config.IsVMRunning(t.Context()); !errors.Is(err, endpoint.ErrUnreachable) {
+		t.Fatalf("IsVMRunning() without probes after the hold: %v, want unreachable", err)
+	}
+	if _, _, err := config.execInPod(t.Context(), "ns", "virt-launcher-vm1", []string{"true"}); !errors.Is(err, endpoint.ErrUnreachable) {
+		t.Fatalf("exec without probes after the hold: %v, want unreachable", err)
+	}
+	if n := requests.Load() - sent; n != 0 {
+		t.Fatalf("a provider without probes sent %d requests to a held server", n)
+	}
+	// The target poll probes; the server answers, so the config's provider
+	// sends its requests again.
+	if _, err := New(clients, "vm1", "ns").IsVMRunning(t.Context()); errors.Is(err, endpoint.ErrUnreachable) {
+		t.Fatalf("probe of the server that answers again: %v", err)
+	}
+	if _, err := config.IsVMRunning(t.Context()); errors.Is(err, endpoint.ErrUnreachable) {
+		t.Fatalf("IsVMRunning() without probes after the probe answered: %v", err)
 	}
 }

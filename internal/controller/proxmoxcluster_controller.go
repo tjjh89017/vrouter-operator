@@ -181,14 +181,14 @@ func (r *ProxmoxClusterReconciler) onChange(ctx context.Context, _ ctrl.Request,
 	vmMap, err := r.fetchClusterResources(ctx, cluster, tokenID, tokenSecret)
 	if err != nil {
 		reason, msg := "FetchFailed", err.Error()
-		if unreachable, ok := asUnreachable(err); ok {
+		unreachable, isUnreachable := asUnreachable(err)
+		if isUnreachable {
 			// The endpoint state logs the outage; the condition names its
-			// start and not the last error, so it changes once per outage.
+			// start and cause and not the last error, so it changes once per
+			// outage.
 			reason = reasonEndpointUnreachable
-			msg = fmt.Sprintf("Proxmox API endpoint %s has not answered since %s; it is tried again at the next sync",
-				unreachable.Endpoint, unreachable.Since.UTC().Format(time.RFC3339))
-		} else {
-			log.Info("Proxmox unreachable, marking all targets as stopped", "reason", err.Error())
+			msg = fmt.Sprintf("Proxmox API endpoint %s has not answered since %s (%s); it is tried again at the next sync",
+				unreachable.Endpoint, unreachable.Since.UTC().Format(time.RFC3339), unreachable.Cause)
 		}
 		resultErr := r.recordSyncResult(ctx, cluster, attempt, "record failed sync", metav1.Condition{
 			Type:    conditionSynced,
@@ -196,7 +196,17 @@ func (r *ProxmoxClusterReconciler) onChange(ctx context.Context, _ ctrl.Request,
 			Reason:  reason,
 			Message: statusMessage(msg),
 		}, nil)
-		if err := errors.Join(resultErr, r.markTargetsStopped(ctx, cluster)); err != nil {
+		// A sync that sent no request, as every endpoint was held, learned
+		// nothing about the VMs: the targets keep their state. A request
+		// that failed marks them stopped, as it always did.
+		var stopErr error
+		if isUnreachable && unreachable.Skipped() {
+			log.V(1).Info("every Proxmox API endpoint is held, sync skipped", "endpoint", unreachable.Endpoint)
+		} else {
+			log.Info("Proxmox unreachable, marking all targets as stopped", "reason", err.Error())
+			stopErr = r.markTargetsStopped(ctx, cluster)
+		}
+		if err := errors.Join(resultErr, stopErr); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{RequeueAfter: syncInterval}, nil

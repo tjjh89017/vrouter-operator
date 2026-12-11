@@ -39,7 +39,7 @@ import (
 const (
 	// HoldInitial is how long calls to an endpoint fail at once after the
 	// first call that did not reach it. It is half the longest single call
-	// timeout (30 s), so a dead endpoint costs a worker at most about one
+	// timeout (30 s), so a dead endpoint costs a prober at most about one
 	// timeout per hold, while a short outage is over within seconds.
 	HoldInitial = 15 * time.Second
 	// HoldMax caps the hold, which doubles after each failed probe. It bounds
@@ -52,6 +52,24 @@ const (
 	// lease; a probe that never reports its end does not block the endpoint
 	// for ever.
 	ProbeLease = 45 * time.Second
+	// ProbeConnectTimeout bounds the connection set-up of a probe, the dial
+	// and the TLS handshake, which a normal request may spend up to its full
+	// timeout on. A working endpoint connects within a second; a probe of an
+	// address that drops packets holds the worker of the prober only this
+	// long, once per hold.
+	ProbeConnectTimeout = 10 * time.Second
+	// RecordIdleTTL is how long the record of an endpoint stays when no call
+	// asks for the endpoint. The keys come from user input (Proxmox
+	// endpoints, kubeconfig servers, daemon addresses), so a record of an
+	// endpoint that is no longer used must not stay for the life of the
+	// process. It is much longer than HoldMax, so a record in use is never
+	// dropped; a dropped record costs one timeout if the endpoint is used
+	// again and is still dead.
+	RecordIdleTTL = time.Hour
+	// recordSweepInterval is the shortest time between two sweeps of the
+	// idle records. A sweep runs in Begin, so it walks the records at most
+	// this often and not on every call.
+	recordSweepInterval = 10 * time.Minute
 )
 
 // ErrUnreachable is matched by errors.Is for every UnreachableError.
@@ -65,7 +83,14 @@ type UnreachableError struct {
 	// Since is when the endpoint stopped answering: the first failed call of
 	// this episode. It does not change while the episode lasts.
 	Since time.Time
-	// RetryAt is the earliest time a call is sent to the endpoint again.
+	// Cause is a short, stable text of why the first failed call of this
+	// episode got no answer, such as "connection refused" or "no answer
+	// within 30s". It names no address and no text that changes from call
+	// to call, so it does not change while the episode lasts.
+	Cause string
+	// RetryAt is the earliest time a call is sent to the endpoint again. It
+	// is in the past for a caller that does not probe once the hold is
+	// over: that caller waits for a probe of another caller.
 	RetryAt time.Time
 	// Err is the error of the call that did not reach the endpoint; nil when
 	// the call was not sent.
@@ -73,8 +98,8 @@ type UnreachableError struct {
 }
 
 func (e *UnreachableError) Error() string {
-	msg := fmt.Sprintf("endpoint %s is not reachable since %s; calls to it fail at once until %s",
-		e.Endpoint, e.Since.UTC().Format(time.RFC3339), e.RetryAt.UTC().Format(time.RFC3339))
+	msg := fmt.Sprintf("endpoint %s is not reachable since %s (%s); calls to it fail at once until it answers a probe",
+		e.Endpoint, e.Since.UTC().Format(time.RFC3339), e.Cause)
 	if e.Err != nil {
 		msg += ": " + e.Err.Error()
 	}
@@ -86,13 +111,18 @@ func (e *UnreachableError) Unwrap() error { return e.Err }
 // Is makes errors.Is(err, ErrUnreachable) true.
 func (e *UnreachableError) Is(target error) bool { return target == ErrUnreachable }
 
+// Skipped reports whether the call was not sent because the endpoint was
+// held: such a call learned nothing about the endpoint or what is behind it.
+func (e *UnreachableError) Skipped() bool { return e.Err == nil }
+
 // Options sets the time values of a Registry. A zero field takes the
 // package default; tests set short values and a simulated clock.
 type Options struct {
-	Now         func() time.Time
-	HoldInitial time.Duration
-	HoldMax     time.Duration
-	ProbeLease  time.Duration
+	Now                 func() time.Time
+	HoldInitial         time.Duration
+	HoldMax             time.Duration
+	ProbeLease          time.Duration
+	ProbeConnectTimeout time.Duration
 }
 
 // Registry keeps the state of the endpoints that did not answer. One
@@ -101,9 +131,10 @@ type Options struct {
 // state lives in memory only: an operator restart forgets it, which costs
 // one timeout per dead endpoint.
 type Registry struct {
-	opts   Options
-	mu     sync.Mutex
-	states map[string]*state
+	opts      Options
+	mu        sync.Mutex
+	states    map[string]*state
+	lastSweep time.Time
 }
 
 // state is the record of one endpoint that did not answer. An endpoint that
@@ -115,7 +146,11 @@ type state struct {
 	// probeStart is set while one call, the probe, is let through after
 	// retryAt; zero otherwise.
 	probeStart time.Time
-	lastErr    string
+	// cause describes the first failed call of the episode.
+	cause string
+	// lastUsed is the last time a call asked for or reported on the
+	// endpoint.
+	lastUsed time.Time
 }
 
 // NewRegistry returns an empty Registry.
@@ -132,7 +167,27 @@ func NewRegistry(opts Options) *Registry {
 	if opts.ProbeLease <= 0 {
 		opts.ProbeLease = ProbeLease
 	}
-	return &Registry{opts: opts, states: map[string]*state{}}
+	if opts.ProbeConnectTimeout <= 0 {
+		opts.ProbeConnectTimeout = ProbeConnectTimeout
+	}
+	return &Registry{opts: opts, states: map[string]*state{}, lastSweep: opts.Now()}
+}
+
+// noProbesKey marks a context whose calls never probe.
+type noProbesKey struct{}
+
+// WithoutProbes returns ctx marked so that calls made with it never probe a
+// held endpoint: after the hold they still fail at once, until a call of a
+// caller that probes gets an answer. A caller whose worker must never wait
+// for a dead endpoint marks its context; the first call that finds an
+// endpoint dead is not affected, as no record exists yet.
+func WithoutProbes(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noProbesKey{}, true)
+}
+
+func probesAllowed(ctx context.Context) bool {
+	noProbes, _ := ctx.Value(noProbesKey{}).(bool)
+	return !noProbes
 }
 
 // Attempt is one call that the Registry let through. The caller must call
@@ -144,29 +199,67 @@ type Attempt struct {
 	start time.Time
 }
 
+// Probe reports whether the call is the probe of a held endpoint. A nil
+// Attempt is no probe.
+func (a *Attempt) Probe() bool { return a != nil && a.probe }
+
 // Begin asks whether a call to the endpoint key may be sent now. It returns
 // an *UnreachableError, and no Attempt, while the endpoint is held. After the
-// hold, one call is let through as a probe; the others fail until the probe
-// ends or its lease runs out. A nil Registry lets every call through.
-func (r *Registry) Begin(key string) (*Attempt, error) {
+// hold, one call is let through as a probe, unless ctx is marked by
+// WithoutProbes; the others fail until the probe ends or its lease runs out.
+// A nil Registry lets every call through.
+func (r *Registry) Begin(ctx context.Context, key string) (*Attempt, error) {
 	if r == nil {
 		return nil, nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := r.opts.Now()
+	r.sweep(now)
 	st := r.states[key]
 	if st == nil {
 		return &Attempt{r: r, key: key, start: now}, nil
 	}
-	if !st.probeStart.IsZero() && now.Before(st.probeStart.Add(r.opts.ProbeLease)) {
-		return nil, &UnreachableError{Endpoint: key, Since: st.since, RetryAt: st.probeStart.Add(r.opts.ProbeLease)}
+	st.lastUsed = now
+	held := func(retryAt time.Time) error {
+		return &UnreachableError{Endpoint: key, Since: st.since, Cause: st.cause, RetryAt: retryAt}
 	}
-	if now.Before(st.retryAt) {
-		return nil, &UnreachableError{Endpoint: key, Since: st.since, RetryAt: st.retryAt}
+	if !st.probeStart.IsZero() && now.Before(st.probeStart.Add(r.opts.ProbeLease)) {
+		return nil, held(st.probeStart.Add(r.opts.ProbeLease))
+	}
+	if now.Before(st.retryAt) || !probesAllowed(ctx) {
+		return nil, held(st.retryAt)
 	}
 	st.probeStart = now
 	return &Attempt{r: r, key: key, probe: true, start: now}, nil
+}
+
+// Check returns an *UnreachableError while key has a record, that is from
+// the first failed call until a call gets an answer, and nil otherwise. It
+// sends nothing and takes no probe. A caller that does not probe uses it
+// before a call whose requests cannot carry its context, such as the API
+// discovery of a client, so that such a call does not probe for it. A nil
+// Registry returns nil.
+func (r *Registry) Check(key string) error {
+	if r == nil {
+		return nil
+	}
+	_, err := r.Begin(WithoutProbes(context.Background()), key)
+	return err
+}
+
+// sweep drops the records that no call used for RecordIdleTTL. It walks the
+// records at most once per recordSweepInterval. r.mu must be held.
+func (r *Registry) sweep(now time.Time) {
+	if now.Sub(r.lastSweep) < recordSweepInterval {
+		return
+	}
+	r.lastSweep = now
+	for key, st := range r.states {
+		if now.Sub(st.lastUsed) >= RecordIdleTTL {
+			delete(r.states, key)
+		}
+	}
 }
 
 // Outcome is what a call's result says about its endpoint.
@@ -175,11 +268,12 @@ type Outcome int
 const (
 	// Reached: the endpoint answered, whatever the answer was.
 	Reached Outcome = iota
-	// Failed: the call got no answer: the connection was refused or reset,
-	// the name did not resolve, or a timeout passed.
+	// Failed: the call got no answer: the connection was refused or could
+	// not be set up, the name did not resolve, or a timeout passed.
 	Failed
-	// Unknown: the call ended for a reason that says nothing about the
-	// endpoint, such as a caller that canceled it.
+	// Unknown: the call ended for a reason that says nothing certain about
+	// the endpoint, such as a caller that canceled it, or a connection that
+	// the endpoint closed.
 	Unknown
 )
 
@@ -197,6 +291,9 @@ func (a *Attempt) End(ctx context.Context, outcome Outcome, err error) error {
 	log := logf.FromContext(ctx)
 	st := r.states[a.key]
 	ownsProbe := st != nil && a.probe && st.probeStart.Equal(a.start)
+	if st != nil {
+		st.lastUsed = now
+	}
 	switch outcome {
 	case Reached:
 		if st != nil {
@@ -212,30 +309,24 @@ func (a *Attempt) End(ctx context.Context, outcome Outcome, err error) error {
 		}
 		return err
 	}
-	cause := ""
-	if err != nil {
-		cause = err.Error()
-	}
 	switch {
 	case st == nil:
-		st = &state{since: a.start, hold: r.opts.HoldInitial, retryAt: now.Add(r.opts.HoldInitial), lastErr: cause}
+		st = &state{since: a.start, hold: r.opts.HoldInitial, retryAt: now.Add(r.opts.HoldInitial),
+			cause: describeCause(err), lastUsed: now}
 		r.states[a.key] = st
-		log.Info("endpoint unreachable; calls to it fail at once until the next probe",
-			"endpoint", a.key, "retryAt", st.retryAt.UTC().Format(time.RFC3339), "error", cause)
+		log.Info("endpoint unreachable; calls to it fail at once until it answers a probe",
+			"endpoint", a.key, "cause", st.cause, "retryAt", st.retryAt.UTC().Format(time.RFC3339))
 	case ownsProbe:
 		st.hold = min(2*st.hold, r.opts.HoldMax)
 		st.retryAt = now.Add(st.hold)
 		st.probeStart = time.Time{}
-		st.lastErr = cause
-		log.Info("endpoint probe failed; calls to it fail at once until the next probe",
-			"endpoint", a.key, "downSince", st.since.UTC().Format(time.RFC3339),
-			"retryAt", st.retryAt.UTC().Format(time.RFC3339), "error", cause)
-	default:
-		// A call that started before the endpoint was marked: the episode
-		// and its hold stay.
-		st.lastErr = cause
+		log.Info("endpoint probe failed; calls to it fail at once until it answers a probe",
+			"endpoint", a.key, "downSince", st.since.UTC().Format(time.RFC3339), "cause", st.cause,
+			"probeCause", describeCause(err), "retryAt", st.retryAt.UTC().Format(time.RFC3339))
 	}
-	return &UnreachableError{Endpoint: a.key, Since: st.since, RetryAt: st.retryAt, Err: err}
+	// A call that started before the endpoint was marked keeps the episode
+	// and its hold.
+	return &UnreachableError{Endpoint: a.key, Since: st.since, Cause: st.cause, RetryAt: st.retryAt, Err: err}
 }
 
 // IsTLSFailure reports whether err is a failure of the TLS handshake that
@@ -257,22 +348,27 @@ func IsTLSFailure(err error) bool {
 
 // Combine returns the error of a call that was tried on several endpoints
 // in turn and failed on each; errs holds the error of each endpoint. When
-// every endpoint was unreachable, it is the *UnreachableError with the
+// every endpoint was unreachable, it is an *UnreachableError with the
 // earliest RetryAt, so the caller tries again as soon as any endpoint may
-// answer. Otherwise it is the last error that is not an *UnreachableError,
-// so an answer such as an authentication or TLS error keeps its message.
+// answer; it is one of a call that was sent when there is one, so the
+// result is Skipped only when no request was sent at all. Otherwise it is
+// the last error that is not an *UnreachableError, so an answer such as an
+// authentication or TLS error keeps its message.
 func Combine(errs []error) error {
 	var earliest *UnreachableError
 	var other error
 	for _, err := range errs {
 		var u *UnreachableError
-		if errors.As(err, &u) {
-			if earliest == nil || u.RetryAt.Before(earliest.RetryAt) {
-				earliest = u
-			}
+		if !errors.As(err, &u) {
+			other = err
 			continue
 		}
-		other = err
+		switch {
+		case earliest == nil,
+			earliest.Skipped() && !u.Skipped(),
+			earliest.Skipped() == u.Skipped() && u.RetryAt.Before(earliest.RetryAt):
+			earliest = u
+		}
 	}
 	if other != nil || earliest == nil {
 		return other

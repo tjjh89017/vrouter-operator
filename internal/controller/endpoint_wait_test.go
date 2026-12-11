@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -36,16 +37,25 @@ import (
 	"github.com/tjjh89017/vrouter-operator/internal/provider/endpoint"
 )
 
-// outage puts a Proxmox API out of service: while down, it closes every
-// connection without an answer, and counts the requests that reached it.
+// simRequestTimeout is the Proxmox request timeout of the gated simulations.
+// A request to a silent API costs this much real time; the simulated clock
+// does not move.
+const simRequestTimeout = 100 * time.Millisecond
+
+// outage puts a Proxmox API out of service: while down, it accepts each
+// request and never answers, like a host that hangs, and counts the
+// requests that reached it by the controller that sent them.
 type outage struct {
 	next http.Handler
 	down atomic.Bool
 	// only limits the outage to the requests it matches; nil means every
 	// request.
 	only func(*http.Request) bool
-	mu   sync.Mutex
-	hits int
+	// sender names the controller whose reconcile runs; the simulations
+	// set it.
+	sender atomic.Value
+	mu     sync.Mutex
+	hits   map[string]int
 }
 
 func (o *outage) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -53,30 +63,52 @@ func (o *outage) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		o.next.ServeHTTP(w, r)
 		return
 	}
+	sender, _ := o.sender.Load().(string)
 	o.mu.Lock()
-	o.hits++
-	o.mu.Unlock()
-	conn, _, err := w.(http.Hijacker).Hijack()
-	if err == nil {
-		_ = conn.Close()
+	if o.hits == nil {
+		o.hits = map[string]int{}
 	}
+	o.hits[sender]++
+	o.mu.Unlock()
+	<-r.Context().Done()
 }
 
+// requests returns the count of requests that reached the API while down.
 func (o *outage) requests() int {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.hits
+	n := 0
+	for _, c := range o.hits {
+		n += c
+	}
+	return n
 }
 
-// gatedSim is a simulated manager run of c1 against a Proxmox API that can
-// go down, with the endpoint state on the simulated clock.
+// requestsBy returns the count of requests that the controller sender sent
+// to the API while down.
+func (o *outage) requestsBy(sender string) int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.hits[sender]
+}
+
+// gatedSim is a simulated manager run of c1 and of the poll of its target
+// r1 against a Proxmox API that can go down, with the endpoint state on the
+// simulated clock.
 func gatedSim(t *testing.T, cfg *vrouterv1.VRouterConfig) (*simManager, *meteredProxmox, *outage) {
 	t.Helper()
 	clock := newSimClock()
 	pve := &meteredProxmox{scriptCountingProxmox: &scriptCountingProxmox{}, clock: clock}
 	api := &outage{next: pve}
 	m := newSimManager(t, cfg, api, clock)
-	m.r.Endpoints = endpoint.NewRegistry(endpoint.Options{Now: clock.Now})
+	registry := endpoint.NewRegistry(endpoint.Options{Now: clock.Now})
+	m.r.Endpoints = registry
+	m.r.ProxmoxRequestTimeout = simRequestTimeout
+	m.target = &VRouterTargetReconciler{Client: m.api, Scheme: m.r.Scheme, Endpoints: registry,
+		ProxmoxRequestTimeout: simRequestTimeout, Now: clock.Now}
+	m.setSender = func(sender string) { api.sender.Store(sender) }
+	start := clock.Now()
+	m.targetAt = &start
 	return m, pve, api
 }
 
@@ -117,10 +149,14 @@ func TestEndpointDown_InFlightApplyIsNotJudged(t *testing.T) {
 	if m.errs != 0 {
 		t.Fatalf("%d reconcile errors, want 0", m.errs)
 	}
-	// One request opens the outage; after that, one probe per hold:
-	// 15 s, 30 s, 1 min, then 2 min each.
+	// One request opens the outage; after that, one probe of the target
+	// poll per hold: 15 s, 30 s, 1 min, then 2 min each. The config
+	// controller sends at most the first one.
 	if n := api.requests(); n > 8 {
 		t.Fatalf("%d requests reached the dead API in %d reconciles, want one per hold", n, m.runs-runs)
+	}
+	if n := api.requestsBy("config"); n > 1 {
+		t.Fatalf("the config controller sent %d requests to the dead API, want at most the first", n)
 	}
 	t.Logf("outage: %d reconciles, %d requests to the dead API", m.runs-runs, api.requests())
 
@@ -136,8 +172,8 @@ func TestEndpointDown_InFlightApplyIsNotJudged(t *testing.T) {
 	if got.Status.Phase != vrouterv1.PhaseApplied || pve.runs() != 1 {
 		t.Fatalf("after recovery: phase %q, %d loads; want Applied, 1", got.Status.Phase, pve.runs())
 	}
-	if waited := m.clock.Now().Sub(up); waited > endpoint.HoldMax+execPollInterval+time.Second {
-		t.Fatalf("result read %s after the API answered, want within the longest hold", waited)
+	if waited := m.clock.Now().Sub(up); waited > endpoint.HoldMax+endpointRecheckInterval+execPollInterval+time.Second {
+		t.Fatalf("result read %s after the API answered, want within the longest hold and one recheck", waited)
 	}
 }
 
@@ -168,8 +204,11 @@ func TestEndpointDown_PendingConfigWaitsAndRecovers(t *testing.T) {
 	if m.errs != 0 {
 		t.Fatalf("%d reconcile errors, want 0: an error backs the config off", m.errs)
 	}
-	if limit := endpoint.HoldMax + endpoint.ProbeLease; m.maxRequeue > limit {
-		t.Fatalf("longest requeue %s, want at most %s", m.maxRequeue, limit)
+	if m.maxRequeue > endpointRecheckInterval {
+		t.Fatalf("longest requeue %s, want at most %s", m.maxRequeue, endpointRecheckInterval)
+	}
+	if n := api.requestsBy("config"); n > 1 {
+		t.Fatalf("the config controller sent %d requests to the dead API, want at most the first", n)
 	}
 	t.Logf("20 min outage: %d reconciles, %d requests to the dead API, longest requeue %s",
 		m.runs, api.requests(), m.maxRequeue)
@@ -183,8 +222,8 @@ func TestEndpointDown_PendingConfigWaitsAndRecovers(t *testing.T) {
 	if got.Status.Phase != vrouterv1.PhaseApplied || pve.runs() != 1 {
 		t.Fatalf("after recovery: phase %q, %d loads; want Applied, 1", got.Status.Phase, pve.runs())
 	}
-	if waited := m.clock.Now().Sub(up); waited > endpoint.HoldMax+time.Second+execPollInterval {
-		t.Fatalf("applied %s after the API answered, want within the longest hold", waited)
+	if waited := m.clock.Now().Sub(up); waited > endpoint.HoldMax+endpointRecheckInterval+execPollInterval+time.Second {
+		t.Fatalf("applied %s after the API answered, want within the longest hold and one recheck", waited)
 	}
 	if meta.FindStatusCondition(got.Status.Conditions, vrouterv1.ConditionApplyDeferred) != nil {
 		t.Fatalf("conditions %+v keep ApplyDeferred after the apply", got.Status.Conditions)
@@ -248,7 +287,7 @@ func TestCheckReadyTimeout_IsRouterNotReady(t *testing.T) {
 	if reasonOf(got, vrouterv1.ConditionApplied) == reasonEndpointUnreachable {
 		t.Fatal("a cut readiness check was reported as an unreachable endpoint")
 	}
-	if _, err := registry.Begin(proxmoxEndpointOf(t, m)); err != nil {
+	if _, err := registry.Begin(context.Background(), proxmoxEndpointOf(t, m)); err != nil {
 		t.Fatalf("the API is held after a readiness check the caller cut: %v", err)
 	}
 }
@@ -267,7 +306,8 @@ func TestProxmoxClusterSync_HeldEndpointWritesOncePerSync(t *testing.T) {
 	clock := newTestClock()
 	q := &ownWriteQueue{api: cl, cluster: pveKey}
 	r := &ProxmoxClusterReconciler{Client: q.client(), Scheme: scheme, Now: clock.Now,
-		Endpoints: endpoint.NewRegistry(endpoint.Options{Now: clock.Now})}
+		Endpoints:             endpoint.NewRegistry(endpoint.Options{Now: clock.Now}),
+		ProxmoxRequestTimeout: simRequestTimeout}
 	run := func() error {
 		_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: pveKey})
 		return err
