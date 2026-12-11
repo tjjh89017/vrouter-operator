@@ -119,18 +119,26 @@ func recordBoot(status *vrouterv1.VRouterTargetStatus, id string, bootTime time.
 // rebootHandledTime is the value a dispatch at now stamps into the config's
 // LastRebootHandledTime.
 //
-// For a remote KubeVirt target it is the later of LastRebootTime and now. A
-// dispatch runs in the boot that is current at now, so every boot that
-// started before now is handled by it. This keeps a boot to one apply when
-// the config applied again on its own after the restart (its CheckReady
-// failed while the guest booted, which resets an Applied config to Pending)
-// before the target poll saw the new boot ID. The stamp is also the dispatch
-// time that the first boot ID of a target is compared with.
+// For a target with reboot detection (Proxmox, and a VM in a remote KubeVirt
+// cluster) it is the later of LastRebootTime and now. A dispatch runs in the
+// boot that is current at now, so every boot that started before now is
+// handled by it. This keeps a boot to one apply when the boot is recorded
+// after the dispatch, or recorded twice:
+//   - the config applied again on its own after the restart (its CheckReady
+//     failed while the guest booted, which resets an Applied config to
+//     Pending) before the reboot was recorded;
+//   - a Proxmox sync records a hard restart from the uptime of the QEMU
+//     process before the guest agent answers, and a later sync of the same
+//     boot reads the guest uptime, which counts from the kernel start, later
+//     by the firmware and boot loader time.
 //
-// Other targets stamp LastRebootTime, as before.
+// For a remote KubeVirt target the stamp is also the dispatch time that the
+// first boot ID of a target is compared with.
+//
+// Other targets record no reboot time and stamp LastRebootTime, as before.
 func rebootHandledTime(target *vrouterv1.VRouterTarget, now time.Time) *metav1.Time {
 	last := target.Status.LastRebootTime
-	if !isRemoteKubeVirt(target) {
+	if !isRemoteKubeVirt(target) && target.Spec.Provider.Type != vrouterv1.ProviderProxmox {
 		return last
 	}
 	if last != nil && !last.Time.Before(now) {

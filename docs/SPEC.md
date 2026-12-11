@@ -949,10 +949,12 @@ onChange():
        → any other error → return the error (controller requeues with backoff)
      record dispatch time; set execPID=pid, observedGeneration=generation,
      "last reboot handled" = target.status.lastRebootTime, phase=Applying.
-     For a remote KubeVirt target, "last reboot handled" is the later of
-     target.status.lastRebootTime and the dispatch time: the dispatch runs in
-     the boot that is current then, so it handles every boot that started
-     before it (§7.6)
+     For a Proxmox target and a remote KubeVirt target, "last reboot
+     handled" is the later of target.status.lastRebootTime and the dispatch
+     time: the dispatch runs in the boot that is current then, so it handles
+     every boot that started before it (§7.3, §7.6). A boot recorded after
+     the dispatch, or recorded again with a later boot time, forces no
+     second apply
      return requeue(3s) (the poll interval of a running script)
 
 onDelete():
@@ -1110,7 +1112,7 @@ A conflict on one target does not stop the other targets; the errors are returne
 
 **Purpose of `proxmoxNode` and `lastRebootTime`:**
 - `proxmoxNode`: The provider factory reads this to build the Proxmox provider with the correct node name, since Proxmox QGA commands are node-scoped. Step 4a clears it to `""` (rather than leaving the previous value) when the VMID is absent from `/cluster/resources` — e.g. the VM was destroyed. Leaving a stale node cached here would otherwise let the provider factory's cached-node fallback target the wrong host if the same VMID is later reused on a different node. When `proxmoxNode` is `""`, the Proxmox provider falls back to a live `/cluster/resources` lookup on the next operation; if that lookup still cannot find the VMID (VM genuinely gone, not just moved), `IsVMRunning` reports "not running" rather than surfacing an error, so VRouterTargetController and VRouterConfigController take the same clean stopped path as an ordinary 404 from `/status/current` instead of looping on a reconcile error.
-- `lastRebootTime`: VRouterController (§7.2) compares this against the last reboot it has already dispatched a forced re-apply for, to force re-apply after a reboot at most once per reboot. Deriving it as `bootTime = observedAt - uptime` (rather than stamping the sync's wall-clock time directly) and only advancing it when the new bootTime is meaningfully newer than the stored one means repeated syncs during the same reboot's low-uptime window settle on one stable value instead of continuously advancing lastRebootTime — which would otherwise make VRouterController force a redundant re-apply on every sync until uptime crossed the threshold.
+- `lastRebootTime`: VRouterController (§7.2) compares this against the last reboot it has already dispatched a forced re-apply for, to force re-apply after a reboot at most once per reboot. Deriving it as `bootTime = observedAt - uptime` (rather than stamping the sync's wall-clock time directly) and only advancing it when the new bootTime is meaningfully newer than the stored one means repeated syncs during the same reboot's low-uptime window settle on one stable value instead of continuously advancing lastRebootTime — which would otherwise make VRouterController force a redundant re-apply on every sync until uptime crossed the threshold. The two uptimes of one hard restart do not give the same boot time: the Proxmox uptime counts from the start of the QEMU process, the guest uptime from the kernel start, which is later by the firmware and boot loader time, often more than the 5s tolerance. A sync before the guest agent answers records the QEMU start, and a later sync of the same boot moves `lastRebootTime` to the kernel start. That second value does not force a second apply: a dispatch for a Proxmox target stamps the later of `lastRebootTime` and the dispatch time (§7.2 step 7), and the dispatch can only run after the guest booted, since CheckReady needs the guest agent and the router service.
 
 ---
 
