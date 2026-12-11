@@ -569,7 +569,7 @@ Webhooks require cert-manager for TLS (see [Installation](#installation)). The `
 | `Pending` | Waiting for VM to be ready, or not applied because an older `VRouterConfig` uses the same target (reason `TargetConflict`), the `VRouterTarget` does not exist (reason `TargetNotFound`; applied when it is created), `targetRef` or the target's `clusterRef` names another namespace (reason `UnresolvedReference`; fix the reference), another config of the target ran on the router and this one is applied again (reason `ReapplyRequested`), or the VM of a local KubeVirt target stopped after an apply (reason `VMNotRunning`; applied again when it runs) |
 | `Applying` | Script dispatched, waiting for completion |
 | `Applied` | Config applied successfully |
-| `Failed` | Script exited with non-zero code, was killed by a signal, or is too large for the provider (no auto-retry; edit spec to retry. A second VRouterConfig of the same target that had run there and then stops can trigger one more apply) |
+| `Failed` | Script exited with non-zero code, was killed by a signal, is too large for the provider, or lost its result on three dispatches (reason `ResultLost`) (no auto-retry; edit spec to retry. A second VRouterConfig of the same target that had run there and then stops can trigger one more apply) |
 
 The `Applied` condition is set for `kubectl wait` support:
 

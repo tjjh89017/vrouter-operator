@@ -34,7 +34,7 @@ const (
 // whether its spec is applied on the router, for kubectl wait. Status=True,
 // reason ConfigApplied, when phase=Applied. Status=False otherwise: while
 // phase=Applying (reason Applying), when phase=Failed (reasons such as
-// ConfigFailed, ApplyTimeout, ApplyRejected, TransferFailed and
+// ConfigFailed, ApplyTimeout, ApplyRejected, TransferFailed, ResultLost and
 // ConfigTooLarge), and when phase=Pending because the config is in target
 // conflict (reason TargetConflict), its VRouterTarget does not exist (reason
 // TargetNotFound), its targetRef or the clusterRef of its target names

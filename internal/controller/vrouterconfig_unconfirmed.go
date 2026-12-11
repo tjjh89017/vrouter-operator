@@ -32,11 +32,22 @@ import (
 // decision to a person.
 const maxUnconfirmedDispatches = 3
 
-// unconfirmedDispatches counts, per VRouterConfig, the dispatches of one
-// generation whose outcome stayed unconfirmed. The count lives in memory, so
-// the status schema stays as it is; an operator restart starts it again.
-// The zero value is ready to use.
-type unconfirmedDispatches struct {
+// maxLostResults bounds the dispatches of one generation whose result was
+// lost: the guest agent no longer knew the pid when the controller asked for
+// it. Each such dispatch ran the apply on the router. A guest reboot during
+// an apply loses one result, and a reboot that the target records starts the
+// count again; a result that is lost on every dispatch has a cause that a
+// new dispatch does not change, for example an apply output above the exec
+// output cap of a remote KubeVirt API server, or an apply that restarts the
+// guest agent. Three dispatches, as for unconfirmed applies, then leave the
+// decision to a person.
+const maxLostResults = 3
+
+// dispatchCounts counts, per VRouterConfig, the dispatches of one generation
+// that ended in one kind of unknown outcome (unconfirmed, or result lost).
+// The count lives in memory, so the status schema stays as it is; an
+// operator restart starts it again. The zero value is ready to use.
+type dispatchCounts struct {
 	mu      sync.Mutex
 	records map[k8stypes.NamespacedName]unconfirmedRecord
 }
@@ -57,7 +68,7 @@ type unconfirmedRecord struct {
 
 // add counts one unconfirmed dispatch of the generation recorded in the
 // status of cfg, and returns the count for it.
-func (u *unconfirmedDispatches) add(cfg *vrouterv1.VRouterConfig) int {
+func (u *dispatchCounts) add(cfg *vrouterv1.VRouterConfig) int {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.records == nil {
@@ -74,15 +85,27 @@ func (u *unconfirmedDispatches) add(cfg *vrouterv1.VRouterConfig) int {
 	return rec.count
 }
 
+// count returns the count of the generation recorded in the status of cfg,
+// without a change.
+func (u *dispatchCounts) count(cfg *vrouterv1.VRouterConfig) int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	rec, ok := u.records[k8stypes.NamespacedName{Namespace: cfg.Namespace, Name: cfg.Name}]
+	if !ok || rec.generation != dispatchedGeneration(cfg) {
+		return 0
+	}
+	return rec.count
+}
+
 // forget removes the count of the config key, once the config is Applied,
 // Failed or gone.
-func (u *unconfirmedDispatches) forget(key k8stypes.NamespacedName) {
+func (u *dispatchCounts) forget(key k8stypes.NamespacedName) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	delete(u.records, key)
 }
 
-func (u *unconfirmedDispatches) len() int {
+func (u *dispatchCounts) len() int {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return len(u.records)

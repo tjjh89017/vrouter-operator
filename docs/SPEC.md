@@ -75,10 +75,10 @@ type ExecStatus struct {
 - KubeVirt: libvirt turns the agent error into a virsh failure with exit code 1 and the text `unable to execute QEMU agent command 'guest-exec-status': <description>` on stderr (`qemuAgentCheckError` in libvirt `src/hypervisor/qemu_agent.c`, formerly `src/qemu/qemu_agent.c`). virsh puts the error class before it: `error: internal error: ` up to libvirt 11.1, `error: guest agent command failed: ` from libvirt 11.2 on. The provider looks for a stderr line that ends with that text after `...command 'guest-exec-status': `, so it matches both forms, and it ignores a carriage return at the end of the line.
 - Proxmox: qemu-server dies with `Agent error: <description>` (`check_agent_error` in `PVE/QemuServer/Agent.pm`), and the API answers status 500 with that message as the reason phrase of the status line, and in pve-http-server releases from 2025 on (Proxmox bug 6503) also in the `message` field of the JSON body. The provider checks both, for a 500 answer only.
 
-The texts come from the QEMU, libvirt and qemu-server sources; no CI job runs a guest agent that forgets a pid during an apply, so the match is not verified against a real guest. **Known limits.** The controller does not bound the dispatches after a lost result. Each dispatch runs the apply script again, so the configuration is loaded again each time. Two cases repeat without end today, for one generation:
+The texts come from the QEMU, libvirt and qemu-server sources; no CI job runs a guest agent that forgets a pid during an apply, so the match is not verified against a real guest. **Lost results are bounded.** Each dispatch after a lost result runs the apply script again, so the configuration is loaded again each time. The controller dispatches one generation at most three times when each result is lost; then the config is Failed with reason ResultLost (§7.2 step 4). A reboot that the target records starts the count again. Two cases reach the bound:
 
 - A remote KubeVirt target whose apply output makes the `guest-exec-status` reply pass the 1 MiB remote exec output cap (§9.6.1): the poll that carries the result fails, the next poll finds the pid unknown, and every new run gives the same output.
-- An apply that restarts the guest agent, or the guest, before the result is read: the restarted agent does not know the pid, and every new run restarts it again.
+- An apply that restarts the guest agent before the result is read: the restarted agent does not know the pid, and every new run restarts it again. An apply that reboots the guest is different: the target records each reboot (Proxmox, remote KubeVirt), which starts the count again and forces one apply per reboot anyway.
 
 An optional interface, `types.BootIdentifier`, lets a provider read an identity of the current guest boot:
 
@@ -781,7 +781,7 @@ Three writes record a fact that cannot be observed again: the record of a dispat
 
 A stale copy can still lead to a second `ExecScript` for a generation that is already dispatched. The second run does no harm: the apply script takes a non-blocking guest lock, so a run that starts while another apply runs on the router exits at once with the busy exit code (75) and loads nothing; a run that starts after the first one ended loads the same full configuration again, with the same result. The record of the second dispatch carries the stale `resourceVersion` and is rejected, so the status keeps the pid of the first run, with no error (see above); the pid of the second run is not stored. A second load gives the same router configuration when `commands` holds only configuration commands (`set`, `delete`), because `load` replaces the whole configuration first. Commands with side effects outside the configuration, for example an operational `run` command that generates a key or resets a session, run a second time too.
 
-A fact record is still lost in these cases: the cache does not show a newer copy within the retry budget; a write fails with an error that is not a conflict (for example a timeout, 429 Too Many Requests or a 5xx answer), on the first write or on a retry; the read of a newer copy during the retries fails; or the operator stops between the dispatch (or the read of the result) and the record. A lost dispatch record leads to a new dispatch, which the guest lock serializes. A lost result record, or a lost busy reset, leaves a pid whose result is gone: every provider reports it as lost (§2.2 for KubeVirt and Proxmox) and the config is applied again.
+A fact record is still lost in these cases: the cache does not show a newer copy within the retry budget; a write fails with an error that is not a conflict (for example a timeout, 429 Too Many Requests or a 5xx answer), on the first write or on a retry; the read of a newer copy during the retries fails; or the operator stops between the dispatch (or the read of the result) and the record. A lost dispatch record leads to a new dispatch, which the guest lock serializes. A lost result record, or a lost busy reset, leaves a pid whose result is gone: every provider reports it as lost (§2.2 for KubeVirt and Proxmox), and the config is applied again, which counts as one lost result (step 4).
 
 **Reconcile flow:**
 
@@ -896,24 +896,39 @@ onChange():
        → still running, within the apply timeout → requeue(3s)
        → still running, past the apply timeout → clear execPID, set phase=Failed,
          condition Applied=False (reason=ApplyTimeout), return nil (no retry)
-       → exec result lost (operator restarted and lost its in-memory exec
-         tracking, or the guest agent that owned the PID restarted and no
-         longer recognizes it) → clear execPID, set phase=Pending, hold the
-         next dispatch of this generation for the retry interval (3s, see
-         "Retry interval" below), requeue(3s), so a later reconcile
-         re-dispatches a fresh exec
+       → exec result lost (ErrExecResultLost: the operator restarted and lost
+         its in-memory exec handles, or the guest agent no longer knows the
+         pid, for example after it restarted or a guest reboot) → clear
+         execPID, set phase=Pending, hold the next dispatch of this
+         generation for the retry interval (3s, see "Retry interval" below),
+         requeue(3s), so a later reconcile re-dispatches a fresh exec. The
+         controller counts these resets per config and dispatched generation,
+         in memory, like the unconfirmed applies of the daemon: the third lost
+         result of a generation sets phase=Failed, execPID cleared,
+         Applied=False (reason=ResultLost, message with the count, a note that
+         the router may have applied the configuration, and the last error),
+         with no retry. A reset counts only when its status write succeeds,
+         so a stale copy whose pid result was already recorded adds nothing.
+         The count is removed when the config is Applied or Failed, when a
+         new generation is dispatched (the count is kept per generation),
+         when the config is deleted, refused or in target conflict, and when
+         a dispatch handles a reboot that the target recorded after the last
+         dispatch (lastRebootTime): a reboot explains one lost result, so
+         reboots during applies do not end in Failed for a healthy router,
+         while an apply that loses every result (an output above the exec
+         output cap of a remote KubeVirt API server, an apply that restarts
+         the guest agent) ends after three dispatches. An operator restart
+         starts the count again
        → any other GetExecStatus error (not recognized as lost, e.g. a
          transient network error; the KubeVirt/Proxmox "unknown pid" answer
          of the guest agent is recognized as lost, §2.2), within the apply
-         timeout → return the error (controller requeues with backoff),
-         execPID untouched
+         timeout → return the error (controller requeues with
+         backoff), execPID untouched
        → any other GetExecStatus error, past the apply timeout → same
          ApplyTimeout handling as "still running, past the apply timeout"
          above: clear execPID, set phase=Failed, condition Applied=False
-         (reason=ApplyTimeout), return nil (no retry). Without it an error
-         that never ends would return forever and — because execPID > 0
-         short-circuits the generation check in step 6 before it ever runs —
-         deadlock the config, immune even to a spec update.
+         (reason=ApplyTimeout), return nil (no retry), so an error that
+         repeats cannot keep the config in Applying
        → exit code 75 from the KubeVirt or Proxmox provider (busy: another
          apply run held the guest lock, and this run loaded nothing) → clear
          execPID, set phase=Pending, condition Applied=False (reason=ApplyBusy),
@@ -1029,7 +1044,7 @@ onDelete():
 | Condition type | Status=True | Status=False |
 |----------------|-------------|--------------|
 | `ApplyDeferred` | the dispatches cannot apply now and are repeated: another apply run holds the guest lock on the router (reason ApplyBusy), the vrouter-daemon or its connection is not available (reason DaemonUnavailable), or the outcome of the last vrouter-daemon apply is unconfirmed (reason ApplyUnconfirmed); the message holds the last error, lastTransitionTime is since when. Reason EndpointUnreachable: the Proxmox API, the remote API server or the vrouter-daemon address of the target does not answer (§2.5); the message names the endpoint, the start of the outage and its cause | (the condition is removed once a result is recorded, the config is marked Failed, or a target conflict is recorded; the EndpointUnreachable report is removed when the provider answers again, with any answer, an error too) |
-| `Applied` | phase=Applied (for the generation the exec was dispatched for) | phase=Failed (reasons ConfigFailed, ApplyTimeout, ConfigTooLarge, TransferFailed, ApplyRejected, ApplyUnconfirmed), phase=Pending for a repeated dispatch (reasons ApplyBusy, DaemonUnavailable, ApplyUnconfirmed), phase=Pending while the endpoint of the target does not answer (reason EndpointUnreachable), an apply for a new generation/reboot has just been dispatched (phase=Applying), CheckReady failed on a config that was previously Applied (phase resets to Pending, reason=RouterNotReady), the VM of a local KubeVirt target stopped while the config was Applied (phase resets to Pending, reason=VMNotRunning), a younger VRouterConfig of the target ran on the router and this active config must apply again (phase=Pending, reason=ReapplyRequested, set with the reset of `observedGeneration` when no script is in flight), an older VRouterConfig uses the same target (phase=Pending, reason=TargetConflict), the VRouterTarget does not exist (phase=Pending, reason=TargetNotFound, removed when the target exists again), or `spec.targetRef` or the `clusterRef` of the target names another namespace (phase=Pending, reason=UnresolvedReference, removed when the reference is fixed) |
+| `Applied` | phase=Applied (for the generation the exec was dispatched for) | phase=Failed (reasons ConfigFailed, ApplyTimeout, ConfigTooLarge, TransferFailed, ApplyRejected, ApplyUnconfirmed, ResultLost), phase=Pending for a repeated dispatch (reasons ApplyBusy, DaemonUnavailable, ApplyUnconfirmed), phase=Pending while the endpoint of the target does not answer (reason EndpointUnreachable), an apply for a new generation/reboot has just been dispatched (phase=Applying), CheckReady failed on a config that was previously Applied (phase resets to Pending, reason=RouterNotReady), the VM of a local KubeVirt target stopped while the config was Applied (phase resets to Pending, reason=VMNotRunning), a younger VRouterConfig of the target ran on the router and this active config must apply again (phase=Pending, reason=ReapplyRequested, set with the reset of `observedGeneration` when no script is in flight), an older VRouterConfig uses the same target (phase=Pending, reason=TargetConflict), the VRouterTarget does not exist (phase=Pending, reason=TargetNotFound, removed when the target exists again), or `spec.targetRef` or the `clusterRef` of the target names another namespace (phase=Pending, reason=UnresolvedReference, removed when the reference is fixed) |
 
 #### One VRouterConfig per target
 
@@ -1792,7 +1807,7 @@ type KubeconfigRef struct {
 - 30s (`kubevirt.RemoteRequestTimeout`) bounds each API request, including the REST mapper's discovery requests, the VMI Get and the virt-launcher Pod List. It matches the Proxmox per-request HTTP timeout. With the endpoint state (§2.5, the default in `cmd/main.go`) the gate in `rest.Config.WrapTransport` applies it; `rest.Config.Timeout` would set `http.Client.Timeout`, whose error text replaces the `*endpoint.UnreachableError`. Without the endpoint state it is `rest.Config.Timeout`.
 - 30s (`kubevirt.RemoteExecTimeout`) bounds each pod exec through a context deadline. `rest.Config.Timeout` does not apply to the exec stream. The exec uses WebSocket only (§2.3), and the deadline cancels it cleanly in every phase: the WebSocket dialer applies the deadline to the connect and the handshake, and after the upgrade the executor returns on the deadline and closes the connection. client-go's WebSocket heartbeat goroutine notices the closed connection at its next ping and exits within 5s; no goroutine stays behind. Each exec runs one short QGA command (one `virsh qemu-agent-command`), so 30s, the same bound as one Proxmox QGA API call, leaves ample margin.
 - 1 MiB (`kubevirt.RemoteExecOutputLimit`) bounds the bytes kept from each of stdout and stderr of a remote pod exec, so a server that completes the upgrade and streams output until the timeout cannot exhaust the operator's memory. Passing the limit stops the exec at once with a "pod exec output too large" error. The largest legitimate output is one `guest-exec-status` reply that carries the apply script's base64-encoded output, which stays far below 1 MiB for a router config commit. The local path has no output limit.
-- A consequence of the 1 MiB cap: base64 grows data by 4/3, so an apply script whose raw stdout and stderr together pass about 768 KiB makes the `guest-exec-status` reply pass the cap. On a remote cluster, the first status poll that finds the exec exited fails with the output-too-large error. The guest agent has given out the result with that reply and forgets the pid, so the next poll gets its unknown-pid error, which the provider reports as a lost result (§2.2): the controller dispatches the same configuration again, the new run gives the same output, and this repeats with no bound. Keep `commands` output small on remote targets.
+- A consequence of the 1 MiB cap: base64 grows data by 4/3, so an apply script whose raw stdout and stderr together pass about 768 KiB makes the `guest-exec-status` reply pass the cap. On a remote cluster, the first status poll that finds the exec exited fails with the output-too-large error. The guest agent has given out the result with that reply and forgets the pid, so the next poll gets its unknown-pid error, which the provider reports as a lost result (§2.2): the controller dispatches the same configuration again, the new run gives the same output, and the third such dispatch ends in Failed with reason ResultLost. Keep `commands` output small on remote targets.
 - Text from the router or a server goes into a status or condition message only in bounded form, with a "...(truncated, N bytes total)" marker: at most 2 KiB (`types.MaxEmbeddedText`) of a virsh stderr, a QGA error description, a unit substate or an apply script's stderr, and at most 8 KiB (`types.MaxStatusMessage`) for the whole VRouterConfig `status.message`, its `Applied` condition message, and the ProxmoxCluster `Synced` condition message. The CRD limits a condition message to 32768 characters, and the API server rejects a longer one, so the status patch would fail.
 
 `kubevirt.namespace` is optional and defaults to the VRouterTarget's own namespace when omitted (applied consistently by `provider.New`, and by the VMI-watch mapping functions in VRouterTargetController and VRouterConfigController). Without `kubeconfig` the VM is in the operator's own cluster, and the validating webhook rejects a value that differs from the VRouterTarget's own namespace (§6.2); `provider.New` refuses such a target too, with an error that wraps `types.ErrInvalidTarget`, for a target admitted before the webhook rule or with the webhooks off: the operator reaches the VM with its own cluster-wide permission, so another namespace would let a user of one namespace run the apply script as root in a VM of another namespace. With `kubeconfig` the value names a namespace of the remote cluster and any value is accepted.
