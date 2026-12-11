@@ -557,11 +557,28 @@ func ranOnRouter(cfg *vrouterv1.VRouterConfig) bool {
 // observedGeneration 0: that copy can be stale, and only the resourceVersion
 // check of the write shows that it is current. An unchanged status is not
 // written again by the API server.
+//
+// With no script in flight, the same write sets phase Pending and
+// Applied=False, so `kubectl wait --for=condition=Applied` and a rollout that
+// waits for Applied do not pass on a result that the router may no longer
+// hold. A script in flight keeps its Applying report until its result.
 func (r *VRouterConfigReconciler) requestReapply(ctx context.Context, active *vrouterv1.VRouterConfig) error {
 	logf.FromContext(ctx).Info("asking the active VRouterConfig to apply again",
 		"active", client.ObjectKeyFromObject(active).String())
 	reapply := active.DeepCopy()
 	reapply.Status.ObservedGeneration = 0
+	if reapply.Status.ExecPID == 0 {
+		reapply.Status.Phase = vrouterv1.PhasePending
+		reapply.Status.Message = "a younger VRouterConfig of the target ran on the router; " +
+			"this configuration is applied again"
+		meta.SetStatusCondition(&reapply.Status.Conditions, metav1.Condition{
+			Type:               vrouterv1.ConditionApplied,
+			Status:             metav1.ConditionFalse,
+			Reason:             reasonReapplyRequested,
+			Message:            reapply.Status.Message,
+			ObservedGeneration: reapply.Generation,
+		})
+	}
 	return r.updateStatus(ctx, reapply, "ask the active VRouterConfig to apply again")
 }
 
@@ -1285,3 +1302,7 @@ func (r *VRouterConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // reasonVMNotRunning is the Applied=False reason of a config whose result
 // was Applied when the VM of its local KubeVirt target stopped.
 const reasonVMNotRunning = "VMNotRunning"
+
+// reasonReapplyRequested is the Applied=False reason of an active config that
+// must apply again because a younger config of its target ran on the router.
+const reasonReapplyRequested = "ReapplyRequested"

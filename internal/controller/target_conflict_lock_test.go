@@ -20,6 +20,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -234,7 +235,8 @@ func TestTargetConflict_ReapplyRequestFromStaleCopyIsRetried(t *testing.T) {
 	}
 	stale := fetchConfig(t, api, "older")
 	moved := stale.DeepCopy()
-	moved.Status.Message = "written by the reconcile of older"
+	marker := metav1.NewTime(conflictEpoch.Add(time.Hour))
+	moved.Status.LastAppliedTime = &marker
 	if err := api.Status().Update(t.Context(), moved); err != nil {
 		t.Fatal(err)
 	}
@@ -253,9 +255,10 @@ func TestTargetConflict_ReapplyRequestFromStaleCopyIsRetried(t *testing.T) {
 		t.Fatalf("second reconcile of younger = %v, %v; want true, nil", done, err)
 	}
 	expectTargetConflict(t, fetchConfig(t, api, "younger"), "older")
-	if got := fetchConfig(t, api, "older"); got.Status.ObservedGeneration != 0 || got.Status.Message != moved.Status.Message {
-		t.Fatalf("older: observedGeneration %d, message %q; want 0 and the newer write kept",
-			got.Status.ObservedGeneration, got.Status.Message)
+	if got := fetchConfig(t, api, "older"); got.Status.ObservedGeneration != 0 || got.Status.LastAppliedTime == nil ||
+		!got.Status.LastAppliedTime.Equal(&marker) {
+		t.Fatalf("older: observedGeneration %d, lastAppliedTime %v; want 0 and the newer write kept",
+			got.Status.ObservedGeneration, got.Status.LastAppliedTime)
 	}
 }
 
