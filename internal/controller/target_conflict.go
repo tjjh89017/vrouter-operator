@@ -47,7 +47,8 @@ func configTarget(cfg *vrouterv1.VRouterConfig) client.ObjectKey {
 // activeConfigOtherThan returns the active config of cfg's target when it is
 // not cfg, or nil when cfg is the active one. configs is any list of
 // VRouterConfigs; cfg itself need not be in it. A config that is being
-// deleted does not count.
+// deleted does not count, nor does a config that names a target of another
+// namespace: the controller does not apply it.
 func activeConfigOtherThan(cfg *vrouterv1.VRouterConfig, configs []vrouterv1.VRouterConfig) *vrouterv1.VRouterConfig {
 	target := configTarget(cfg)
 	var active *vrouterv1.VRouterConfig
@@ -56,7 +57,8 @@ func activeConfigOtherThan(cfg *vrouterv1.VRouterConfig, configs []vrouterv1.VRo
 		if c.Namespace == cfg.Namespace && c.Name == cfg.Name {
 			continue
 		}
-		if !c.DeletionTimestamp.IsZero() || configTarget(c) != target || !vrouterv1.ConfigAppliesBefore(c, cfg) {
+		if !c.DeletionTimestamp.IsZero() || crossNamespaceTargetRef(c) || configTarget(c) != target ||
+			!vrouterv1.ConfigAppliesBefore(c, cfg) {
 			continue
 		}
 		if active == nil || vrouterv1.ConfigAppliesBefore(c, active) {
@@ -67,8 +69,8 @@ func activeConfigOtherThan(cfg *vrouterv1.VRouterConfig, configs []vrouterv1.VRo
 }
 
 // listAllConfigs lists the VRouterConfigs of every namespace. A config can
-// name a target in another namespace when the webhooks are off, so the
-// active config of a target is chosen from all namespaces.
+// name a target in another namespace when the webhooks are off; the callers
+// skip such a config, which the controller does not apply.
 func listAllConfigs(ctx context.Context, reader client.Reader) ([]vrouterv1.VRouterConfig, error) {
 	var list vrouterv1.VRouterConfigList
 	if err := reader.List(ctx, &list); err != nil {

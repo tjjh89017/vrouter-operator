@@ -627,22 +627,20 @@ func (r *ProxmoxClusterReconciler) setSyncedCondition(ctx context.Context, clust
 	return writeStatus(ctx, r.Client, cluster, "set Synced "+string(status)+" "+reason)
 }
 
-// clusterForTarget maps a VRouterTarget event to the ProxmoxCluster it references.
+// clusterForTarget maps a VRouterTarget event to the ProxmoxCluster it
+// references. A reference to another namespace is not used (see
+// clusterRefRefusal) and maps to nothing.
 func (r *ProxmoxClusterReconciler) clusterForTarget(ctx context.Context, obj client.Object) []reconcile.Request {
 	target, ok := obj.(*vrouterv1.VRouterTarget)
 	if !ok {
 		return nil
 	}
-	if target.Spec.Provider.Type != vrouterv1.ProviderProxmox || target.Spec.Provider.Proxmox == nil {
+	if target.Spec.Provider.Type != vrouterv1.ProviderProxmox || target.Spec.Provider.Proxmox == nil ||
+		clusterRefRefusal(target) != "" {
 		return nil
 	}
-	ref := target.Spec.Provider.Proxmox.ClusterRef
-	ns := ref.Namespace
-	if ns == "" {
-		ns = target.Namespace
-	}
 	return []reconcile.Request{{
-		NamespacedName: k8stypes.NamespacedName{Name: ref.Name, Namespace: ns},
+		NamespacedName: k8stypes.NamespacedName{Name: target.Spec.Provider.Proxmox.ClusterRef.Name, Namespace: target.Namespace},
 	}}
 }
 

@@ -273,7 +273,7 @@ spec:
 - For KubeVirt, `kubevirt.name` identifies the VM; `kubevirt.namespace` defaults to this VRouterTarget's own namespace if omitted; without `kubeconfig`, a value set must equal this VRouterTarget's own namespace (the validating webhook rejects any other namespace, see §6.2); defaults to same cluster; optionally `kubevirt.kubeconfig.secretRef` selects a remote KubeVirt cluster through a kubeconfig stored in a Secret in this VRouterTarget's namespace. With `kubeconfig` set, `kubevirt.namespace` names a namespace in the remote cluster. See §9.6 for the kubeconfig rules and §8 for the permissions the remote identity needs
 - For Proxmox, `proxmox.vmid` identifies the VM; `clusterRef` references a ProxmoxCluster resource
 - For vrouter-daemon, `daemon.address` (gRPC endpoint) and `daemon.agentID` identify the target router agent; see README.md for deployment details
-- **Same-namespace-only references**: `proxmox.clusterRef.namespace`, if set, must equal the VRouterTarget's own namespace. The validating webhook rejects a `clusterRef` pointing at a different namespace — see §6.2 for the full same-namespace policy and why it exists.
+- **Same-namespace-only references**: `proxmox.clusterRef.namespace`, if set, must equal the VRouterTarget's own namespace. The validating webhook rejects a `clusterRef` pointing at a different namespace — see §6.2 for the full same-namespace policy and why it exists. A target that still has such a reference (webhooks off, or admitted before the rule) is not used: it shows `status.conditions` Ready=False with reason `UnresolvedReference` (§7.6), and its VRouterConfigs are not applied (§7.2).
 - `params` uses `x-kubernetes-preserve-unknown-fields: true`; stored as `apiextensionsv1.JSON` in Go
 - Short names: `vrt`, `vroutertarget`
 
@@ -555,17 +555,18 @@ Webhooks are disabled when `ENABLE_WEBHOOKS=false` (env var, checked in `cmd/mai
 
 `VRouterBinding.spec.templateRef` / `templateRefs` / `paramsRefs` / `targetRefs`, `VRouterConfig.spec.targetRef`, and `VRouterTarget.spec.provider.proxmox.clusterRef` may only reference objects in the same namespace as the referencing object. `VRouterTarget.spec.provider.kubevirt.namespace` without `kubevirt.kubeconfig` names a namespace of the operator's own cluster, so it follows the same rule: empty or equal to the VRouterTarget's own namespace. With `kubeconfig` it names a namespace of the remote cluster, where the kubeconfig's own identity sets what the operator may reach, so it is not restricted. `VRouterTarget.spec.provider.kubevirt.kubeconfig.secretRef` has no `namespace` field at all: its Secret is always read from the VRouterTarget's own namespace. If a reference's `namespace` field is left empty it resolves to the referencing object's own namespace (via `ResolveNamespace`, unchanged); if it is set to any *other* namespace, the validating webhook rejects the create/update.
 
-This is a **deliberate, standing design decision**, not a temporary limitation to be lifted later. Allowing an object in one namespace to reference credentials or targets in another namespace — with no authorization check beyond "the name resolves to something" — lets a tenant who can only create objects in their own namespace borrow another namespace's Proxmox API credentials or bind to another namespace's routers, and QGA `guest-exec` reaches the guest as root. Rejecting cross-namespace references at admission closes this confused-deputy path for every object that is created or changed while the webhook runs, at the cost of not supporting shared credentials across namespaces. For a VRouterBinding the BindingController refuses a cross-namespace reference too (§3.3, §7.1), so a binding cannot use one even with the webhooks off. `VRouterConfig.spec.targetRef` and `VRouterTarget.spec.provider.proxmox.clusterRef` rely on the webhook alone. `VRouterTarget.spec.provider.kubevirt.namespace` without `kubeconfig` follows the same rule through the webhook alone (§9.6). The webhook does not close the path entirely: it can be off (`ENABLE_WEBHOOKS=false`), and objects admitted before a rule existed are not checked again (see the upgrade notes below).
+This is a **deliberate, standing design decision**, not a temporary limitation to be lifted later. Allowing an object in one namespace to reference credentials or targets in another namespace — with no authorization check beyond "the name resolves to something" — lets a tenant who can only create objects in their own namespace borrow another namespace's Proxmox API credentials or bind to another namespace's routers, and QGA `guest-exec` reaches the guest as root. Rejecting cross-namespace references at admission closes this confused-deputy path for every object that is created or changed while the webhook runs, at the cost of not supporting shared credentials across namespaces. For a VRouterBinding the BindingController refuses a cross-namespace reference too (§3.3, §7.1), so a binding cannot use one even with the webhooks off. The controllers refuse `VRouterConfig.spec.targetRef` and `VRouterTarget.spec.provider.proxmox.clusterRef` to another namespace too: such a VRouterConfig is not applied (`Applied=False`, reason `UnresolvedReference`, §7.2), and such a VRouterTarget is not polled (Ready=False, reason `UnresolvedReference`, §7.6) and its VRouterConfigs are not applied. `VRouterTarget.spec.provider.kubevirt.namespace` without `kubeconfig` follows the same rule through the webhook alone (§9.6). The webhook does not close the path entirely: it can be off (`ENABLE_WEBHOOKS=false`), and objects admitted before a rule existed are not checked again (see the upgrade notes below).
 
 If multiple namespaces need to target VMs on the same Proxmox cluster, co-locate a `ProxmoxCluster` (and the `Secret` it references via `credentialsRef`) in **each** namespace that needs it, rather than sharing one `ProxmoxCluster` across namespaces. This duplicates the endpoint/credential object but keeps every reference same-namespace and keeps the authorization boundary aligned with Kubernetes RBAC namespace boundaries.
 
-> **Upgrade caveat**: enabling this webhook on an existing installation does not retroactively fix objects created before the webhook existed. A `VRouterConfig` or `VRouterTarget` that already has a cross-namespace reference keeps working with its old (now inconsistent) behavior — the webhook only evaluates `ValidateCreate` and `ValidateUpdate`, so an existing object is not re-validated until the next time it is edited (or deleted and recreated). A `VRouterBinding` with such a reference stops: the BindingController reports it as `Ready=False`, reason=`UnresolvedReference`, and creates, changes and deletes none of its VRouterConfigs; the configs it generated before stay as they are until the reference is fixed. Operators upgrading to a version with this webhook enabled should audit existing objects for cross-namespace references (non-empty `namespace` fields in `templateRef`/`templateRefs`/`paramsRefs`/`targetRefs`/`targetRef`/`clusterRef` that differ from the referencing object's own namespace) before relying on the same-namespace guarantee.
+> **Upgrade caveat**: enabling this webhook on an existing installation does not retroactively fix objects created before the webhook existed. The webhook only evaluates `ValidateCreate` and `ValidateUpdate`, so an existing object is not re-validated until the next time it is edited (or deleted and recreated). The controllers refuse such a reference instead. A `VRouterConfig` whose `targetRef` names another namespace is not applied (phase `Pending`, `Applied=False`, reason `UnresolvedReference`), and a `VRouterTarget` whose `clusterRef` names another namespace is not polled (Ready=False, reason `UnresolvedReference`) and its VRouterConfigs are not applied. A `VRouterBinding` with such a reference stops: the BindingController reports it as `Ready=False`, reason=`UnresolvedReference`, and creates, changes and deletes none of its VRouterConfigs; the configs it generated before stay as they are until the reference is fixed. Operators upgrading to a version with this webhook enabled should audit existing objects for cross-namespace references (non-empty `namespace` fields in `templateRef`/`templateRefs`/`paramsRefs`/`targetRefs`/`targetRef`/`clusterRef` that differ from the referencing object's own namespace) before relying on the same-namespace guarantee.
 
 #### Upgrade from v1.3.2
 
 These rules reject objects that v1.3.2 accepted. The webhook does not check an existing object again until its next update, which it then rejects; a removed template function and a template bound fail at the next render already. Check and fix these objects before the upgrade:
 
 - **KubeVirt target in another namespace.** A VRouterTarget without `provider.kubevirt.kubeconfig` whose `provider.kubevirt.namespace` is set and differs from the VRouterTarget's own namespace is rejected. Move the VRouterTarget (and its VRouterConfigs and VRouterBindings) into the namespace of the VM, or remove `kubevirt.namespace`. A remote target (with `kubeconfig`) is not affected.
+- **References to another namespace in VRouterConfig and VRouterTarget.** v1.3.2 applied a VRouterConfig whose `spec.targetRef.namespace` names another namespace, and used a Proxmox VRouterTarget whose `provider.proxmox.clusterRef.namespace` names another namespace. The controllers now refuse both, also for objects admitted before the webhook rule or with the webhooks off: the VRouterConfig shows phase `Pending` with `Applied=False`, reason `UnresolvedReference`, and is not applied; the VRouterTarget shows Ready=False, reason `UnresolvedReference`, is not polled, and its VRouterConfigs are not applied. Such a VRouterConfig also no longer counts as the active config of its target. Move the object into the namespace of what it references, or co-locate a ProxmoxCluster and its Secret in the target's namespace.
 - **Removed template functions.** A VRouterTemplate that calls `genPrivateKey`, `genCA`, `genCAWithKey`, `genSelfSignedCert`, `genSelfSignedCertWithKey`, `genSignedCert`, `genSignedCertWithKey`, `buildCustomCert`, `bcrypt`, `htpasswd`, `derivePassword`, `encryptAES` or `decryptAES` is rejected at its next create or update, and an existing one fails to render: the binding reports the render error and keeps the VRouterConfigs it wrote before. Remove the call; put a key, certificate or password hash that the router needs into `params`.
 - **Rollout poll interval.** A VRouterBinding with `spec.rollout.mode: WaitForApplied` and `pollInterval: 0s` is rejected. Set a positive `pollInterval` (the default is 10s when the field is left out of the YAML).
 - **Name length.** A new VRouterTarget or VRouterBinding with a name longer than 63 characters, and a VRouterBinding create or update that adds a `targetRefs` entry with such a name, are rejected. The binding controller could not write such a VRouterConfig anyway (an invalid label value), so this only moves the error to admission.
@@ -781,7 +782,13 @@ Reconcile():
   → onChange
 
 onChange():
-  0. Target conflict (see "One VRouterConfig per target"): list the
+  0. If spec.targetRef names another namespace (§6.2) → phase=Pending,
+     execPID cleared, ApplyDeferred removed, Applied=False
+     (reason=UnresolvedReference, message names the reference), written
+     only when the status changes; return nil without requeue and without
+     any provider call. Such a config takes no part in the conflict rule
+     below. A spec change queues it again.
+     Target conflict (see "One VRouterConfig per target"): list the
      VRouterConfigs from the cache. If another config is the active one of
      this config's target → record the conflict (phase=Pending, execPID
      cleared, Applied=False reason=TargetConflict), ask the active config to
@@ -799,8 +806,13 @@ onChange():
        "Reconciler error" and does not back off. The create event of the
        target queues the config (VRouterTarget watch), and its Pending phase
        dispatches the apply
-     Remove a TargetConflict or TargetNotFound report left from an earlier
-     reconcile, create provider
+     → provider.proxmox.clusterRef of the target names another namespace →
+       the same report with reason=UnresolvedReference and a message that
+       names the target and the reference; return nil without requeue and
+       without any provider call. A spec change of the target queues the
+       config again
+     Remove a TargetConflict, TargetNotFound or UnresolvedReference report
+     left from an earlier reconcile, create provider
   2. IsVMRunning()
      → false → skip (VM stopped). For a local KubeVirt target, a config
        whose phase is Applied is reset to phase=Pending with Applied=False
@@ -994,13 +1006,13 @@ onDelete():
 | Condition type | Status=True | Status=False |
 |----------------|-------------|--------------|
 | `ApplyDeferred` | the dispatches cannot apply now and are repeated: another apply run holds the guest lock on the router (reason ApplyBusy), the vrouter-daemon or its connection is not available (reason DaemonUnavailable), or the outcome of the last vrouter-daemon apply is unconfirmed (reason ApplyUnconfirmed); the message holds the last error, lastTransitionTime is since when. Reason EndpointUnreachable: the Proxmox API, the remote API server or the vrouter-daemon address of the target does not answer (§2.5); the message names the endpoint, the start of the outage and its cause | (the condition is removed once a result is recorded, the config is marked Failed, or a target conflict is recorded; the EndpointUnreachable report is removed when the provider answers again, with any answer, an error too) |
-| `Applied` | phase=Applied (for the generation the exec was dispatched for) | phase=Failed (reasons ConfigFailed, ApplyTimeout, ConfigTooLarge, TransferFailed, ApplyRejected, ApplyUnconfirmed), phase=Pending for a repeated dispatch (reasons ApplyBusy, DaemonUnavailable, ApplyUnconfirmed), phase=Pending while the endpoint of the target does not answer (reason EndpointUnreachable), an apply for a new generation/reboot has just been dispatched (phase=Applying), CheckReady failed on a config that was previously Applied (phase resets to Pending, reason=RouterNotReady), the VM of a local KubeVirt target stopped while the config was Applied (phase resets to Pending, reason=VMNotRunning), a younger VRouterConfig of the target ran on the router and this active config must apply again (phase=Pending, reason=ReapplyRequested, set with the reset of `observedGeneration` when no script is in flight), an older VRouterConfig uses the same target (phase=Pending, reason=TargetConflict), or the VRouterTarget does not exist (phase=Pending, reason=TargetNotFound, removed when the target exists again) |
+| `Applied` | phase=Applied (for the generation the exec was dispatched for) | phase=Failed (reasons ConfigFailed, ApplyTimeout, ConfigTooLarge, TransferFailed, ApplyRejected, ApplyUnconfirmed), phase=Pending for a repeated dispatch (reasons ApplyBusy, DaemonUnavailable, ApplyUnconfirmed), phase=Pending while the endpoint of the target does not answer (reason EndpointUnreachable), an apply for a new generation/reboot has just been dispatched (phase=Applying), CheckReady failed on a config that was previously Applied (phase resets to Pending, reason=RouterNotReady), the VM of a local KubeVirt target stopped while the config was Applied (phase resets to Pending, reason=VMNotRunning), a younger VRouterConfig of the target ran on the router and this active config must apply again (phase=Pending, reason=ReapplyRequested, set with the reset of `observedGeneration` when no script is in flight), an older VRouterConfig uses the same target (phase=Pending, reason=TargetConflict), the VRouterTarget does not exist (phase=Pending, reason=TargetNotFound, removed when the target exists again), or `spec.targetRef` or the `clusterRef` of the target names another namespace (phase=Pending, reason=UnresolvedReference, removed when the reference is fixed) |
 
 #### One VRouterConfig per target
 
 The apply loads a full configuration, so two VRouterConfigs on one router replace each other: the last apply wins, and a config never adds to another one. More than one VRouterConfig per VRouterTarget is therefore not supported. The controller applies one of them and reports the others.
 
-**Rule.** The VRouterConfigs of a target are all VRouterConfigs, in any namespace, whose `spec.targetRef` (namespace defaulted to the config's own) names that VRouterTarget object; a config that is being deleted does not count. The **active** config is the first in the order: older `creationTimestamp` first, then namespace, then name. Only the active config is dispatched. Every other config of the target is **in conflict**: the controller makes no provider call for it — no `IsVMRunning`, no `CheckReady`, no file write, no exec. The rule is per VRouterTarget object; two VRouterTargets that point at the same VM are not detected.
+**Rule.** The VRouterConfigs of a target are the VRouterConfigs of its namespace whose `spec.targetRef` (namespace defaulted to the config's own) names that VRouterTarget object; a config that is being deleted does not count, nor does a config of another namespace that names the target (it is not applied, step 0). The **active** config is the first in the order: older `creationTimestamp` first, then namespace, then name. Only the active config is dispatched. Every other config of the target is **in conflict**: the controller makes no provider call for it — no `IsVMRunning`, no `CheckReady`, no file write, no exec. The rule is per VRouterTarget object; two VRouterTargets that point at the same VM are not detected.
 
 **Status of a config in conflict.** `phase=Pending` (the `Failed` phase is not used: it has no automatic retry, and a conflict must end without user action), `execPID` and `execStartedTime` cleared, `status.message` and the `Applied` condition:
 
@@ -1047,7 +1059,7 @@ kubectl wait --for=condition=Applied vrouterconfig/myconfig --timeout=60s
 
 | Item | Description |
 |------|-------------|
-| Watch | ProxmoxCluster (primary), VRouterTarget (informer for mapping) |
+| Watch | ProxmoxCluster (primary), VRouterTarget (informer for mapping; a target whose `clusterRef` names another namespace maps to no cluster) |
 | Output | Updates `VRouterTarget.status.proxmoxNode` and `VRouterTarget.status.lastRebootTime`; `VRouterTarget.status.vmRunning=false` when Proxmox is unreachable |
 | Requeue | `RequeueAfter(spec.syncInterval)` after a poll, successful or not; `RequeueAfter(remaining)` before the interval has passed |
 
@@ -1083,7 +1095,7 @@ kubectl wait --for=condition=Applied vrouterconfig/myconfig --timeout=60s
    → an endpoint answers again with an error: reason=FetchFailed replaces
      EndpointUnreachable
 
-4. List all VRouterTargets referencing this ProxmoxCluster (clusterRef.name == cluster.Name)
+4. List the VRouterTargets of the cluster's namespace referencing this ProxmoxCluster (clusterRef.name == cluster.Name; a target of another namespace is never synced)
    For each target:
      a. Update status.proxmoxNode = map[vmid].node (or "" if not found)
      b. Detect reboot from Proxmox uptime: if 0 < uptime ≤ 1.5 × syncInterval →
@@ -1283,7 +1295,7 @@ One pod exec of a QGA command took about 0.15 s in CI (`kubectl exec` from the r
 | Item | Description |
 |------|-------------|
 | Watch | VRouterTarget (primary; only a create or a `metadata.generation` change, so a status write, of this controller or of the ProxmoxCluster controller, does not start an extra poll); VirtualMachineInstance (local KubeVirt only, mapped by name+namespace; registered only when the local cluster serves the kind at startup, see "Clusters without KubeVirt" below); Secret metadata (mapped to the targets whose `kubevirt.kubeconfig.secretRef` names it) |
-| Output | Updates `VRouterTarget.status.vmRunning`; for a running VM in a remote KubeVirt cluster also `status.bootID` and `status.lastRebootTime` |
+| Output | Updates `VRouterTarget.status.vmRunning`; for a running VM in a remote KubeVirt cluster also `status.bootID` and `status.lastRebootTime`; `status.conditions` Ready=False (reason `UnresolvedReference`) for a target that is not used |
 | Requeue | `RequeueAfter(60s)` (poll interval) after a poll, also when the provider or the VM state check fails; `RequeueAfter(1s)` after a conflict of the status write; any other error of the status write is returned and retried by the rate limiter of the manager |
 | Finalizer | None — this controller only reports status on an object other controllers reference; it does not own external resources to clean up |
 
@@ -1293,6 +1305,14 @@ One pod exec of a QGA command took about 0.15 s in CI (`kubectl exec` from the r
 
 ```
 1. Get VRouterTarget; NotFound → return (nothing to do)
+
+1b. provider.proxmox.clusterRef names another namespace (§6.2) → set
+   status.conditions Ready=False, reason=UnresolvedReference, message names
+   the reference (write "report a reference of another namespace", only when
+   the condition changes); return nil without requeue and without a poll. A
+   spec change starts the next reconcile. A target whose reference can be
+   used loses such a Ready condition (write "remove reference report"); a
+   used target has no Ready condition
 
 2. Build provider via provider.New(ctx, target, client, provider.Options{...}) (§2.2, §9.6.1)
    → error (e.g. referenced Secret/ProxmoxCluster not yet available) →
@@ -1490,6 +1510,13 @@ type VRouterTargetStatus struct {
     // as a printer column.
     // +optional
     VMRunning bool `json:"vmRunning,omitempty"`
+    // Conditions: Ready=False with reason UnresolvedReference while
+    // provider.proxmox.clusterRef names another namespace (§7.6); a target
+    // that is used has no Ready condition.
+    // +listType=map
+    // +listMapKey=type
+    // +optional
+    Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 ```
 

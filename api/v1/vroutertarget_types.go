@@ -58,6 +58,16 @@ type VRouterTargetStatus struct {
 	// the most recent poll by the VRouterTarget controller.
 	// +optional
 	VMRunning bool `json:"vmRunning,omitempty"`
+	// Conditions report why the controllers do not use this VRouterTarget.
+	// Ready=False with reason UnresolvedReference: provider.proxmox.clusterRef
+	// names a ProxmoxCluster of another namespace. The VRouterTarget
+	// controller does not poll such a target, and its VRouterConfigs are not
+	// applied. The condition is removed when the reference is fixed; a
+	// target that is used has no Ready condition.
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
 // +kubebuilder:object:root=true

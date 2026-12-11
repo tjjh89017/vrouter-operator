@@ -37,14 +37,15 @@ const (
 // ConfigFailed, ApplyTimeout, ApplyRejected, TransferFailed and
 // ConfigTooLarge), and when phase=Pending because the config is in target
 // conflict (reason TargetConflict), its VRouterTarget does not exist (reason
-// TargetNotFound), the router is not ready again after an apply (reason
-// RouterNotReady), the VM of a local KubeVirt target stopped after an apply
-// (reason VMNotRunning), or a younger config of the target ran on the router
-// and this one must apply again (reason ReapplyRequested). A new config has
-// no Applied condition until its first dispatch. The condition's
-// observedGeneration is the generation of the spec that the result belongs
-// to: a reader compares it with metadata.generation to tell a result of the
-// current spec from one of an older spec.
+// TargetNotFound), its targetRef or the clusterRef of its target names
+// another namespace (reason UnresolvedReference), the router is not ready
+// again after an apply (reason RouterNotReady), the VM of a local KubeVirt
+// target stopped after an apply (reason VMNotRunning), or a younger config
+// of the target ran on the router and this one must apply again (reason
+// ReapplyRequested). A new config has no Applied condition until its first
+// dispatch. The condition's observedGeneration is the generation of the spec
+// that the result belongs to: a reader compares it with metadata.generation
+// to tell a result of the current spec from one of an older spec.
 const ConditionApplied = "Applied"
 
 // ConditionApplyDeferred is True on a VRouterConfig while its dispatches cannot
@@ -65,7 +66,12 @@ const ReasonTargetConflict = "TargetConflict"
 // condition when the controller cannot use one of the binding's references:
 // the reference names another namespace, or its object does not exist. The
 // binding then creates, changes and deletes no VRouterConfig until the
-// reference is fixed or the object exists.
+// reference is fixed or the object exists. It is also the reason of a
+// VRouterTarget's Ready=False condition while its
+// provider.proxmox.clusterRef names another namespace, and of a
+// VRouterConfig's Applied=False condition while its targetRef, or the
+// clusterRef of its target, names another namespace: the controllers do not
+// use such an object.
 const ReasonUnresolvedReference = "UnresolvedReference"
 
 // ReasonConfigNotControlled is the reason of a VRouterBinding's Ready=False
