@@ -190,7 +190,7 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 
 		Expect(applyManifest(kubeconfigSecretManifest(secretName, validKubeconfig))).
 			To(Succeed(), "Failed to create the kubeconfig Secret")
-		Expect(applyManifest(externalTargetManifest(targetName, secretName, extKubeconfigKey))).
+		Expect(applyManifest(externalTargetManifest(targetName, extRemoteNS, secretName, extKubeconfigKey))).
 			To(Succeed(), "Failed to create the VRouterTarget")
 		Expect(applyManifest(vrouterConfigManifest(configName, extLocalNS, targetName, hostname))).
 			To(Succeed(), "Failed to create the VRouterConfig")
@@ -217,7 +217,12 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 			deleteLocal("vroutertarget", targetName)
 		})
 
-		Expect(applyManifest(externalTargetManifest(targetName, "", ""))).
+		By("checking that the webhook rejects an in-cluster target for the namespace of the remote VM")
+		err := applyManifest(externalTargetManifest(targetName, extRemoteNS, "", ""))
+		Expect(err).To(HaveOccurred(), "the webhook accepted an in-cluster target in another namespace")
+		Expect(err.Error()).To(ContainSubstring("provider.kubevirt.namespace"))
+
+		Expect(applyManifest(externalTargetManifest(targetName, extLocalNS, "", ""))).
 			To(Succeed(), "Failed to create the VRouterTarget")
 		Expect(applyManifest(vrouterConfigManifest(configName, extLocalNS, targetName, "vre2elocal"))).
 			To(Succeed(), "Failed to create the VRouterConfig")
@@ -250,7 +255,7 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 
 		Expect(applyManifest(kubeconfigSecretManifest(secretName, rejected))).
 			To(Succeed(), "Failed to create the kubeconfig Secret")
-		Expect(applyManifest(externalTargetManifest(targetName, secretName, extKubeconfigKey))).
+		Expect(applyManifest(externalTargetManifest(targetName, extRemoteNS, secretName, extKubeconfigKey))).
 			To(Succeed(), "Failed to create the VRouterTarget")
 		Expect(applyManifest(vrouterConfigManifest(configName, extLocalNS, targetName, hostname))).
 			To(Succeed(), "Failed to create the VRouterConfig")
@@ -285,7 +290,7 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 		const targetName = "ext-empty-key"
 		DeferCleanup(func() { deleteLocal("vroutertarget", targetName) })
 
-		err := applyManifest(externalTargetManifest(targetName, "ext-kubeconfig", ""))
+		err := applyManifest(externalTargetManifest(targetName, extRemoteNS, "ext-kubeconfig", ""))
 		Expect(err).To(HaveOccurred(), "the webhook accepted an empty secretRef.key")
 		Expect(err.Error()).To(ContainSubstring("provider.kubevirt.kubeconfig.secretRef.key must be set"))
 	})
@@ -310,7 +315,7 @@ var _ = Describe("External KubeVirt provider", Ordered, Label("external-kubevirt
 
 		Expect(applyManifest(kubeconfigSecretManifest(secretName, validKubeconfig))).
 			To(Succeed(), "Failed to create the kubeconfig Secret")
-		Expect(applyManifest(externalTargetManifest(targetName, secretName, extKubeconfigKey))).
+		Expect(applyManifest(externalTargetManifest(targetName, extRemoteNS, secretName, extKubeconfigKey))).
 			To(Succeed(), "Failed to create the VRouterTarget")
 		Expect(applyManifest(unsavedConfigManifest(configName, targetName, hostname))).
 			To(Succeed(), "Failed to create the VRouterConfig")
@@ -482,9 +487,9 @@ data:
 }
 
 // externalTargetManifest renders a KubeVirt VRouterTarget in extLocalNS for VM
-// extVMName in extRemoteNS. A non-empty secretName adds kubeconfig.secretRef
+// extVMName in vmNamespace. A non-empty secretName adds kubeconfig.secretRef
 // with key.
-func externalTargetManifest(name, secretName, key string) string {
+func externalTargetManifest(name, vmNamespace, secretName, key string) string {
 	kubeconfig := ""
 	if secretName != "" {
 		kubeconfig = fmt.Sprintf(`
@@ -504,7 +509,7 @@ spec:
     kubevirt:
       name: %[3]s
       namespace: %[4]s%[5]s
-`, name, extLocalNS, extVMName, extRemoteNS, kubeconfig)
+`, name, extLocalNS, extVMName, vmNamespace, kubeconfig)
 }
 
 // getTargetField reads a jsonpath expression off the named VRouterTarget in

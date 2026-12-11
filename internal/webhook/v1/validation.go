@@ -58,13 +58,22 @@ func validateProviderConfig(provider vrouterv1.ProviderConfig, namespace string)
 		if provider.KubeVirt.Name == "" {
 			return fmt.Errorf("provider.kubevirt.name must not be empty")
 		}
-		if kc := provider.KubeVirt.Kubeconfig; kc != nil {
+		kc := provider.KubeVirt.Kubeconfig
+		if kc != nil {
 			if kc.SecretRef.Name == "" {
 				return fmt.Errorf("provider.kubevirt.kubeconfig.secretRef.name must be set")
 			}
 			if kc.SecretRef.Key == "" {
 				return fmt.Errorf("provider.kubevirt.kubeconfig.secretRef.key must be set")
 			}
+		}
+		// Without a kubeconfig the operator reaches the VM with its own
+		// cluster-wide permission, so another namespace here would let a user
+		// of this namespace run a root script in a VM of that namespace. With
+		// a kubeconfig the field names a namespace of the other cluster.
+		if ns := provider.KubeVirt.Namespace; kc == nil && ns != "" && ns != namespace {
+			return fmt.Errorf("cross-namespace reference not allowed: provider.kubevirt.namespace %q must be empty "+
+				"or equal the VRouterTarget's namespace %q when provider.kubevirt.kubeconfig is not set", ns, namespace)
 		}
 	case vrouterv1.ProviderProxmox:
 		if provider.Proxmox == nil {
