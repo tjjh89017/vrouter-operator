@@ -28,7 +28,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -106,10 +108,15 @@ func (p *Provider) authHeader() string {
 }
 
 // tryDo sends method+path+payload to each endpoint in order, stopping at the
-// first endpoint that responds (even with an HTTP error). Network-level errors
-// cause the next endpoint to be tried; so does an endpoint that the gate of
-// the client holds, at once. Returns body and HTTP status code. When every
-// endpoint failed, the error is endpoint.Combine of their errors.
+// first endpoint that responds (even with an HTTP error). Returns body and
+// HTTP status code. A GET goes to the next endpoint after any network
+// error. Every other method can have run on the guest once its request
+// reached an endpoint: an agent exec whose answer was lost has started its
+// command, and sending it to the next endpoint, which reaches the same
+// guest, would start it twice. Such a request goes to the next endpoint only
+// when it got no connection to the current one: the dial failed, or the gate
+// of the client held the endpoint. When every endpoint failed, the error is
+// endpoint.Combine of their errors.
 func (p *Provider) tryDo(ctx context.Context, method, path string, payload []byte) ([]byte, int, error) {
 	var errs []error
 	for _, ep := range p.endpoints {
@@ -117,7 +124,11 @@ func (p *Provider) tryDo(ctx context.Context, method, path string, payload []byt
 		if payload != nil {
 			body = bytes.NewReader(payload)
 		}
-		req, err := http.NewRequestWithContext(ctx, method, ep+path, body)
+		var connected atomic.Bool
+		traced := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+		})
+		req, err := http.NewRequestWithContext(traced, method, ep+path, body)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -127,17 +138,18 @@ func (p *Provider) tryDo(ctx context.Context, method, path string, payload []byt
 		}
 
 		resp, err := p.httpClient.Do(req)
-		if err != nil {
-			errs = append(errs, err)
-			continue // network error — try next endpoint
+		if err == nil {
+			var respBody []byte
+			respBody, err = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err == nil {
+				return respBody, resp.StatusCode, nil
+			}
 		}
-		respBody, err := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if err != nil {
-			errs = append(errs, err)
-			continue
+		errs = append(errs, err)
+		if method != http.MethodGet && connected.Load() {
+			return nil, 0, fmt.Errorf("%s %s may have run on %s, not sent to another endpoint: %w", method, path, ep, err)
 		}
-		return respBody, resp.StatusCode, nil
 	}
 	return nil, 0, fmt.Errorf("all endpoints failed: %w", endpoint.Combine(errs))
 }
