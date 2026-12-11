@@ -296,18 +296,72 @@ func (r *VRouterConfigReconciler) onChange(ctx context.Context, _ ctrl.Request, 
 			"mark Pending for a target that is not used")
 	}
 
-	if err := r.clearTargetReport(ctx, cfg); err != nil {
-		return ctrl.Result{}, err
-	}
+	// The target can be used now: a report that it could not be used goes.
+	// The removal is made on cfg only; writeReportRemoval writes it, in the
+	// record of a dispatch or on its own.
+	read := cfg.DeepCopy()
+	removeTargetReport(cfg)
 
 	prov, err := provider.New(ctx, &target, r.Client, provider.Options{
 		RestConfig: r.RestConfig, KubeVirtClients: r.KubeVirtClients,
 		Endpoints: r.Endpoints, ProxmoxRequestTimeout: r.ProxmoxRequestTimeout,
 	})
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("build provider: %w", err)
+		return r.writeReportRemoval(ctx, read, cfg, ctrl.Result{}, fmt.Errorf("build provider: %w", err))
 	}
-	return r.dispatchIfRunning(ctx, cfg, prov, &target)
+	result, err := r.dispatchIfRunning(ctx, cfg, prov, &target)
+	return r.writeReportRemoval(ctx, read, cfg, result, err)
+}
+
+// writeReportRemoval writes the removal of the reports that a reconcile made
+// on cfg only (the report that the target could not be used, and the
+// endpoint report once the endpoint answered) when no status write of the
+// reconcile carried it. A reconcile that dispatches carries the removal in
+// the write that records the dispatch: a status write of its own before the
+// dispatch would queue the config again, and that reconcile could read the
+// copy without the dispatch record from the cache and dispatch a second
+// time. read is the copy that the reconcile read.
+//
+// When a write of the reconcile succeeded, it carried the removal, because
+// each write sends the whole status of cfg. When a write was rejected, the
+// next reconcile decides again, so nothing is written here. Otherwise only
+// the removal is written, on the copy that was read.
+func (r *VRouterConfigReconciler) writeReportRemoval(ctx context.Context, read, cfg *vrouterv1.VRouterConfig,
+	result ctrl.Result, err error) (ctrl.Result, error) {
+	var conflict *writeConflict
+	if cfg.ResourceVersion != read.ResourceVersion || errors.As(err, &conflict) {
+		return result, err
+	}
+	removal := read.DeepCopy()
+	removed := false
+	if hasTargetReport(read) && !hasTargetReport(cfg) {
+		removed = removeTargetReport(removal)
+	}
+	if hasEndpointReport(read) && !hasEndpointReport(cfg) {
+		removed = removeEndpointReport(removal) || removed
+	}
+	if !removed {
+		return result, err
+	}
+	if writeErr := r.updateStatus(ctx, removal, "remove a report of an earlier wait"); writeErr != nil {
+		return ctrl.Result{}, errors.Join(err, writeErr)
+	}
+	removal.DeepCopyInto(cfg)
+	return result, err
+}
+
+// hasEndpointReport reports whether c carries the report of
+// setEndpointUnreachable.
+func hasEndpointReport(c *vrouterv1.VRouterConfig) bool {
+	deferred := meta.FindStatusCondition(c.Status.Conditions, vrouterv1.ConditionApplyDeferred)
+	return deferred != nil && deferred.Reason == reasonEndpointUnreachable
+}
+
+// hasTargetReport reports whether c carries a report that its target could
+// not be used.
+func hasTargetReport(c *vrouterv1.VRouterConfig) bool {
+	cond := meta.FindStatusCondition(c.Status.Conditions, vrouterv1.ConditionApplied)
+	return cond != nil && isTargetReport(cond.Reason)
 }
 
 // dispatchIfRunning is the part of onChange after the provider is built:
@@ -399,10 +453,10 @@ func (r *VRouterConfigReconciler) checkReadyAndDispatch(ctx context.Context, cfg
 		return r.waitForEndpoint(ctx, cfg, dispatchDue(cfg, target), unreachable)
 	}
 	// Any other outcome, an error answer too, shows that the endpoint
-	// answers again.
-	if clearErr := r.clearEndpointUnreachable(ctx, cfg); clearErr != nil {
-		return ctrl.Result{}, errors.Join(err, clearErr)
-	}
+	// answers again. The removal is made on cfg only: the write that records
+	// a dispatch carries it, and writeReportRemoval writes it when no write
+	// of this reconcile does.
+	removeEndpointReport(cfg)
 	if err != nil {
 		return r.handleCheckReadyFailure(ctx, cfg, err)
 	}
@@ -610,20 +664,19 @@ func (r *VRouterConfigReconciler) requestReapply(ctx context.Context, active *vr
 	return r.updateStatus(ctx, reapply, "ask the active VRouterConfig to apply again")
 }
 
-// clearTargetReport removes a report that the target could not be used from
-// a config whose target can be used now: the conflict report of a config
-// that has become the active one of its target, so that its status no longer
-// names a config that may be gone, the report of a missing target, and the
-// report of a reference to another namespace. Phase
-// stays Pending, so the generation check dispatches the apply.
-func (r *VRouterConfigReconciler) clearTargetReport(ctx context.Context, cfg *vrouterv1.VRouterConfig) error {
-	cond := meta.FindStatusCondition(cfg.Status.Conditions, vrouterv1.ConditionApplied)
-	if cond == nil || !isTargetReport(cond.Reason) {
-		return nil
+// removeTargetReport removes from c a report that the target could not be
+// used, once it can be used: the conflict report of a config that has become
+// the active one of its target, so that its status no longer names a config
+// that may be gone, the report of a missing target, and the report of a
+// reference to another namespace. Phase stays Pending, so the generation
+// check dispatches the apply. It reports whether c had such a report.
+func removeTargetReport(c *vrouterv1.VRouterConfig) bool {
+	if !hasTargetReport(c) {
+		return false
 	}
-	cfg.Status.Message = ""
-	meta.RemoveStatusCondition(&cfg.Status.Conditions, vrouterv1.ConditionApplied)
-	return r.updateStatus(ctx, cfg, "remove target report")
+	c.Status.Message = ""
+	meta.RemoveStatusCondition(&c.Status.Conditions, vrouterv1.ConditionApplied)
+	return true
 }
 
 // isTargetReport reports whether reason is the Applied=False reason of a
@@ -1214,12 +1267,19 @@ func (r *VRouterConfigReconciler) applyConfig(ctx context.Context, cfg *vrouterv
 	// stale, this script exited on the guest lock or loaded the same
 	// configuration again, and the record is dropped, so the status keeps the
 	// earlier pid.
+	// The reports that this reconcile removed on cfg only are not in a newer
+	// copy; they are removed there too before the comparison, and the record
+	// removes them.
 	before := cfg.Status.DeepCopy()
 	dispatched := cfg.Generation
 	now := metav1.NewTime(r.now())
 	if err := r.recordFact(ctx, cfg, "record dispatch", func(c *vrouterv1.VRouterConfig, retry bool) bool {
-		if retry && (c.Status.ExecPID != 0 || !equality.Semantic.DeepEqual(c.Status, *before)) {
-			return false
+		if retry {
+			removeTargetReport(c)
+			removeEndpointReport(c)
+			if c.Status.ExecPID != 0 || !equality.Semantic.DeepEqual(c.Status, *before) {
+				return false
+			}
 		}
 		setDispatched(c, pid, dispatched, now, targetRebootTime)
 		return true
