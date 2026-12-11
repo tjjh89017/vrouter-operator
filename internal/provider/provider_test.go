@@ -18,17 +18,23 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	kubevirtv1 "kubevirt.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	vrouterv1 "github.com/tjjh89017/vrouter-operator/api/v1"
+	"github.com/tjjh89017/vrouter-operator/internal/provider/endpoint"
 )
 
 func newTestScheme(t *testing.T) *runtime.Scheme {
@@ -336,5 +342,82 @@ func TestNew_KubeVirtKubeconfigSecretMissing_Errors(t *testing.T) {
 		Options{RestConfig: &rest.Config{}, KubeVirtClients: NewKubeVirtClientCache(scheme, nil)})
 	if err == nil || !strings.Contains(err.Error(), "read kubeconfig secret foo/remote") {
 		t.Fatalf("error = %v, want a missing-Secret error", err)
+	}
+}
+
+// refusedAddr returns a 127.0.0.1 address that refuses connections.
+func refusedAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+// should build the providers of every type so that they do not probe a held
+// endpoint unless Options.EndpointProbes is set: after the hold, a provider
+// of a config still fails at once without a request, and a provider of a
+// poll sends the probe.
+func TestNew_EndpointProbesOption(t *testing.T) {
+	scheme := newTestScheme(t)
+	targets := map[string]func(addr string) (*vrouterv1.VRouterTarget, []client.Object){
+		"daemon": func(addr string) (*vrouterv1.VRouterTarget, []client.Object) {
+			return &vrouterv1.VRouterTarget{
+				ObjectMeta: metav1.ObjectMeta{Name: "target1", Namespace: "default"},
+				Spec: vrouterv1.VRouterTargetSpec{Provider: vrouterv1.ProviderConfig{
+					Type:   vrouterv1.ProviderVRouterDaemon,
+					Daemon: &vrouterv1.DaemonConfig{Address: addr, AgentID: "agent-1"},
+				}},
+			}, nil
+		},
+		"proxmox": func(addr string) (*vrouterv1.VRouterTarget, []client.Object) {
+			return &vrouterv1.VRouterTarget{
+				ObjectMeta: metav1.ObjectMeta{Name: "target1", Namespace: "default"},
+				Spec: vrouterv1.VRouterTargetSpec{Provider: vrouterv1.ProviderConfig{
+					Type:    vrouterv1.ProviderProxmox,
+					Proxmox: &vrouterv1.ProxmoxConfig{VMID: 100, ClusterRef: vrouterv1.NameRef{Name: "cluster1"}},
+				}},
+				Status: vrouterv1.VRouterTargetStatus{ProxmoxNode: "nodeA"},
+			}, []client.Object{
+				&corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: "pve-creds", Namespace: "default"},
+					Data:       map[string][]byte{"api-token-id": []byte("id"), "api-token-secret": []byte("secret")},
+				},
+				&vrouterv1.ProxmoxCluster{
+					ObjectMeta: metav1.ObjectMeta{Name: "cluster1", Namespace: "default"},
+					Spec: vrouterv1.ProxmoxClusterSpec{Endpoints: []string{"http://" + addr},
+						CredentialsRef: vrouterv1.SecretReference{Name: "pve-creds"}},
+				},
+			}
+		},
+	}
+	for name, build := range targets {
+		for _, probes := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s probes=%v", name, probes), func(t *testing.T) {
+				now := time.Now()
+				reg := endpoint.NewRegistry(endpoint.Options{Now: func() time.Time { return now }})
+				target, objs := build(refusedAddr(t))
+				cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+				p, err := New(context.Background(), target, cl, Options{Endpoints: reg, EndpointProbes: probes})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var u *endpoint.UnreachableError
+				if _, err := p.IsVMRunning(context.Background()); !errors.As(err, &u) || u.Skipped() {
+					t.Fatalf("first call: %v, want an unreachable error of a sent call", err)
+				}
+				now = now.Add(endpoint.HoldMax)
+				_, err = p.IsVMRunning(context.Background())
+				if !errors.As(err, &u) {
+					t.Fatalf("call after the hold: %v, want unreachable", err)
+				}
+				if u.Skipped() == probes {
+					t.Fatalf("call after the hold with EndpointProbes=%v: skipped %v, want %v", probes, u.Skipped(), !probes)
+				}
+			})
+		}
 	}
 }
