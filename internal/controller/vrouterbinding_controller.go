@@ -355,15 +355,13 @@ func (r *VRouterBindingReconciler) renderAll(ctx context.Context, binding *vrout
 }
 
 // cleanupOrphans deletes the VRouterConfigs of the binding's namespace that
-// carry the binding label of this binding, whose controller owner reference
-// names this binding by UID, and that are no longer in the desired set. The
-// label only narrows the list: a user can copy it onto a config of their own,
-// and a binding deleted and created again under the same name leaves configs
-// with the label whose controller is the old UID. Such configs are left
-// alone; the garbage collector deletes those of the old binding. Deleting a
-// VRouterConfig only removes the K8s object (its onDelete just drops the
-// finalizer) and never triggers a commit on the router, so this is safe to
-// run every reconcile, independent of rollout mode or progress.
+// carry the binding label of this binding, that the binding controls or may
+// take over (mayWrite), and that are no longer in the desired set. The label
+// only narrows the list: a user can copy it onto a config of their own, and
+// such a config is left alone. Deleting a VRouterConfig only removes the K8s
+// object (its onDelete just drops the finalizer) and never triggers a commit
+// on the router, so this is safe to run every reconcile, independent of
+// rollout mode or progress.
 func (r *VRouterBindingReconciler) cleanupOrphans(ctx context.Context, binding *vrouterv1.VRouterBinding, desired []desiredConfig) error {
 	log := logf.FromContext(ctx)
 
@@ -380,7 +378,7 @@ func (r *VRouterBindingReconciler) cleanupOrphans(ctx context.Context, binding *
 		return fmt.Errorf("list VRouterConfigs: %w", err)
 	}
 	for i := range existing.Items {
-		if !desiredNames[existing.Items[i].Name] && metav1.IsControlledBy(&existing.Items[i], binding) {
+		if !desiredNames[existing.Items[i].Name] && mayWrite(binding, &existing.Items[i]) {
 			if err := r.Delete(ctx, &existing.Items[i]); err != nil {
 				return fmt.Errorf("delete orphan VRouterConfig %q: %w", existing.Items[i].Name, err)
 			}
@@ -424,42 +422,100 @@ type configNotControlledError struct {
 
 func (e *configNotControlledError) Error() string { return e.message }
 
-// checkControlled returns a configNotControlledError when cfg exists and its
-// controller owner reference does not name binding by UID. Every released
-// version of the operator wrote its generated configs with
-// SetControllerReference, so a config of this binding always has the
-// reference; a config without one was made by someone else and must not be
-// taken over. SetControllerReference itself compares the owner by group,
-// kind and name only, and would replace the UID of an earlier binding of the
-// same name, so the UID is checked here first.
+// mayWrite reports whether the binding may write or delete cfg, an existing
+// VRouterConfig with a name that the binding generates: the binding controls
+// it by UID, or it may take it over.
+func mayWrite(binding *vrouterv1.VRouterBinding, cfg *vrouterv1.VRouterConfig) bool {
+	return metav1.IsControlledBy(cfg, binding) || mayTakeOver(binding, cfg)
+}
+
+// mayTakeOver reports whether the binding may make itself the controller of
+// cfg, which it does not control.
+//
+// A config controlled by a VRouterBinding of the same name and another UID
+// is taken over. Two bindings with one name cannot exist in a namespace at
+// the same time, so that reference always names a binding that is gone (the
+// binding was deleted and created again, or restored from a backup), and a
+// takeover cannot take the config from a live owner. Without the takeover
+// the garbage collector deletes the config and the binding creates it again,
+// which is one more apply on the router. The garbage collector deletes with
+// a resourceVersion precondition and classifies the owners again when the
+// owner references changed, so the race ends in the takeover or in a delete
+// and a new create, never in a lost config. A config that is being deleted
+// is not taken over: its delete event queues the binding, which creates it
+// again.
+func mayTakeOver(binding *vrouterv1.VRouterBinding, cfg *vrouterv1.VRouterConfig) bool {
+	if !cfg.DeletionTimestamp.IsZero() {
+		return false
+	}
+	owner := metav1.GetControllerOf(cfg)
+	if owner == nil {
+		return takeOverConfigWithoutController(binding, cfg)
+	}
+	return isBindingNamed(owner, binding.Name)
+}
+
+// takeOverConfigWithoutController holds the decision for a config with a
+// generated name of the binding and no controller owner reference: a config
+// that a user made or copied, or one that `kubectl delete --cascade=orphan`
+// of an earlier binding of the same name left behind. Such a config is not
+// taken over; the binding reports it, and the user deletes it or sets the
+// controller owner reference.
+func takeOverConfigWithoutController(_ *vrouterv1.VRouterBinding, _ *vrouterv1.VRouterConfig) bool {
+	return false
+}
+
+// isBinding reports whether owner names a VRouterBinding.
+func isBinding(owner *metav1.OwnerReference) bool {
+	return owner.Kind == "VRouterBinding" && strings.HasPrefix(owner.APIVersion, vrouterv1.GroupVersion.Group+"/")
+}
+
+// isBindingNamed reports whether owner names a VRouterBinding called name.
+func isBindingNamed(owner *metav1.OwnerReference, name string) bool {
+	return isBinding(owner) && owner.Name == name
+}
+
+// checkControlled returns a configNotControlledError when cfg exists and the
+// binding may not write it (mayWrite). SetControllerReference alone compares
+// the owner by group, kind and name only, so the rule is checked here first.
 func checkControlled(binding *vrouterv1.VRouterBinding, cfg *vrouterv1.VRouterConfig) error {
-	if cfg == nil || metav1.IsControlledBy(cfg, binding) {
+	if cfg == nil || mayWrite(binding, cfg) {
 		return nil
 	}
-	var cause string
+	return &configNotControlledError{message: notControlledMessage(binding, cfg)}
+}
+
+// notControlledMessage says why the binding does not write cfg and what the
+// user can do.
+func notControlledMessage(binding *vrouterv1.VRouterBinding, cfg *vrouterv1.VRouterConfig) string {
+	head := fmt.Sprintf("VRouterConfig %q exists and is not controlled by this VRouterBinding", cfg.Name)
 	owner := metav1.GetControllerOf(cfg)
 	switch {
+	case !cfg.DeletionTimestamp.IsZero():
+		return head + ": it is being deleted. The binding creates its own config when it is gone"
 	case owner == nil:
-		cause = "it has no controller owner reference"
-	case owner.Kind == "VRouterBinding" && owner.Name == binding.Name &&
-		strings.HasPrefix(owner.APIVersion, vrouterv1.GroupVersion.Group+"/"):
-		cause = fmt.Sprintf("it is controlled by an earlier VRouterBinding %q with UID %s; "+
-			"the garbage collector deletes it, and the binding then writes its own config", owner.Name, owner.UID)
+		return fmt.Sprintf("%s: it has no controller owner reference. The binding does not change it. "+
+			"Delete it, and the binding creates it again (the router gets one apply); or set its controller "+
+			"owner reference to this binding (apiVersion %s, kind VRouterBinding, name %s, uid %s, "+
+			"controller true), and the binding takes it over without an apply",
+			head, vrouterv1.GroupVersion.String(), binding.Name, binding.UID)
+	case isBinding(owner):
+		return fmt.Sprintf("%s: it is controlled by VRouterBinding %q, which generates the same name. "+
+			"The binding does not change it. Rename one of the two bindings; "+
+			"deleting the config only lets both bindings race for it", head, owner.Name)
 	default:
-		cause = fmt.Sprintf("it is controlled by %s %q", owner.Kind, owner.Name)
+		return fmt.Sprintf("%s: it is controlled by %s %q. The binding does not change it. "+
+			"Delete it, or remove the label %s from it and create it again under another name",
+			head, owner.Kind, owner.Name, vrouterv1.LabelBinding)
 	}
-	return &configNotControlledError{message: fmt.Sprintf(
-		"VRouterConfig %q exists and is not controlled by this VRouterBinding: %s. "+
-			"The binding does not change it. Delete it, or remove the label %s from it and create it again under another name",
-		cfg.Name, cause, vrouterv1.LabelBinding)}
 }
 
 // createOrUpdateOne writes a single desired VRouterConfig. Shared by the
 // one-pass write (createOrUpdateAll) and the rollout walk, which writes at
 // most one config per reconcile. It returns a configNotControlledError, and
-// writes nothing, when the config exists and this binding does not control
-// it; the check uses the copy that the update would carry, so the update
-// fails on a conflict if the config changed since.
+// writes nothing, when the config exists and this binding may not write it;
+// the check uses the copy that the update would carry, so the update fails on
+// a conflict if the config changed since.
 func (r *VRouterBindingReconciler) createOrUpdateOne(ctx context.Context, binding *vrouterv1.VRouterBinding, d desiredConfig) error {
 	log := logf.FromContext(ctx)
 
@@ -856,6 +912,19 @@ func (r *VRouterBindingReconciler) runRollout(ctx context.Context, binding *vrou
 		// is deleted, so no requeue is scheduled.
 		if ncErr := checkControlled(binding, existing); ncErr != nil {
 			return ctrl.Result{}, r.reportNotControlled(ctx, binding, ncErr)
+		}
+
+		// A config that the binding takes over and whose spec already
+		// matches gets only its owner reference and labels written. The
+		// spec and so the generation stay the same, so the router gets no
+		// apply, and the walk needs no stamp and no wait for this write.
+		if existing != nil && !metav1.IsControlledBy(existing, binding) && equality.Semantic.DeepEqual(existing.Spec, d.Spec) {
+			if err := r.createOrUpdateOne(ctx, binding, d); err != nil {
+				if ncErr := (*configNotControlledError)(nil); errors.As(err, &ncErr) {
+					return ctrl.Result{}, r.reportNotControlled(ctx, binding, ncErr)
+				}
+				return ctrl.Result{}, err
+			}
 		}
 
 		if existing == nil || !equality.Semantic.DeepEqual(existing.Spec, d.Spec) {
