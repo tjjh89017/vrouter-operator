@@ -60,6 +60,8 @@ type fakeGuestFS struct {
 	// body is read and before its file is created until the removal command
 	// has run: a write that reaches the guest after the cleanup.
 	lateWrite int
+	// onLate, when set, runs when the late write starts to wait.
+	onLate func()
 	// removed is closed when the first removal command has run; done is
 	// closed when the test ends, so no held handler outlives it.
 	removed, done chan struct{}
@@ -148,6 +150,9 @@ func (f *fakeGuestFS) handler(t *testing.T) http.Handler {
 			f.wait(t)
 		}
 		if n == f.lateWrite {
+			if f.onLate != nil {
+				f.onLate()
+			}
 			f.untilRemoved()
 		}
 		f.mu.Lock()
@@ -504,18 +509,20 @@ func TestExecScript_TransferTimeoutEndsSlowTransfer(t *testing.T) {
 // should show the limit of the cleanup: a part write that the caller's
 // deadline ended on the client side, but that reaches the guest only after
 // the removal command, creates its part file after the removal. The file
-// stays in /root until the stale-file sweep of a later apply script sent in
-// parts removes part files older than StaleScriptMinutes.
+// stays in /root until the stale-file sweep of a later apply script removes
+// part files older than StaleScriptMinutes.
 func TestExecScript_WriteAfterCleanupLeavesItsPart(t *testing.T) {
 	f := newFakeGuestFS(t)
 	f.lateWrite = 2
 	p, srv := newCachedNodeProvider(f.handler(t))
 	defer srv.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	defer cancel()
-	// The second write waits before it creates its file until the removal
-	// has run, so the caller's deadline ends it first, whatever the timing.
-	_, err := p.ExecScript(ctx, configForScript(t, qga.MaxScriptBytes), "", true)
+	// The caller's deadline passes when the second write has reached the
+	// guest and waits, not after a fixed time: a deadline that passes before
+	// the second write is sent leaves no late write to check. The second
+	// write creates its file only after the removal has run.
+	deadline := newManualDeadline(t.Context())
+	f.onLate = deadline.pass
+	_, err := p.ExecScript(deadline, configForScript(t, qga.MaxScriptBytes), "", true)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("ExecScript error = %v, want the deadline", err)
 	}
