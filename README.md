@@ -116,7 +116,7 @@ The chart has these values: `controllerManager.manager.image.repository`, `contr
 # Pin to a specific image tag
 helm install vrouter-operator ./charts/vrouter-operator \
   --namespace vrouter-system --create-namespace \
-  --set controllerManager.manager.image.tag=1.3.2
+  --set controllerManager.manager.image.tag=1.4.0
 
 # Pull from a private registry
 helm install vrouter-operator ./charts/vrouter-operator \
@@ -169,13 +169,13 @@ These commands act on the cluster of your current kubeconfig context.
 make install          # install CRDs into current cluster
 make deploy           # deploys ghcr.io/tjjh89017/vrouter-operator:latest by default
 # or pin a version:
-make deploy IMG=ghcr.io/tjjh89017/vrouter-operator:1.3.2
+make deploy IMG=ghcr.io/tjjh89017/vrouter-operator:1.4.0
 ```
 
 ### Single YAML
 
 ```bash
-make build-installer IMG=ghcr.io/tjjh89017/vrouter-operator:1.3.2   # writes dist/install.yaml
+make build-installer IMG=ghcr.io/tjjh89017/vrouter-operator:1.4.0   # writes dist/install.yaml
 kubectl apply -f dist/install.yaml
 ```
 
