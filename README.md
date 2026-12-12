@@ -388,7 +388,7 @@ The Proxmox provider uses the Proxmox REST API to communicate with VMs via QEMU 
 
 The controller polls `/cluster/resources` on `syncInterval` and writes the resolved node name into `VRouterTarget.status.proxmoxNode`, eliminating per-operation node-lookup API calls.
 
-The endpoints are tried in order. A request that cannot reach an endpoint goes to the next one; an HTTP answer of an endpoint, an error answer too, is the result. A request that may change the guest (a file write, the start of the apply script) goes to the next endpoint only when it got no connection, so a guest command never runs twice.
+The endpoints are tried in order. A request that cannot reach an endpoint goes to the next one. For the requests of a VRouterTarget or a VRouterConfig, an HTTP answer of an endpoint, an error answer too, is the result. The read-only requests of the ProxmoxCluster sync (the VM list and the guest uptime read) also try the next endpoint after an error answer. A request that may change the guest (a file write, the start of the apply script) goes to the next endpoint only when it got no connection, so a guest command never runs twice.
 
 If the poll of `/cluster/resources` fails, the controller sets `Synced=False` and marks the VMs of the cluster as stopped (`status.vmRunning=false`); it polls again after `syncInterval`. While every endpoint is held as not answering (see [Check status](#5-check-status)), a sync sends no request and leaves `vmRunning` as it is.
 
