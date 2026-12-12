@@ -91,6 +91,7 @@ Without helmify, a CRD change can be copied into `charts/vrouter-operator/templa
 - `docs/TODO.md` is the backlog: do not implement anything from it unless explicitly instructed. `docs/proposals/` holds design proposals.
 - In-cluster KubeVirt is the primary, tested path. Remote KubeVirt (`kubevirt.kubeconfig`) is experimental: mark every remote-only feature so in the README, the SPEC and the CRD field description. Proxmox VE and vrouter-daemon have no end-to-end test in CI; documents must not claim more.
 - After a change of `api/v1/` or of kubebuilder markers, run `make generate manifests` and update the chart CRDs.
+- A written method for parallel pull requests with independent review, in `.claude/skills/parallel-pr-review/SKILL.md`: use it for several independent changes at once or for a change that needs an independent review.
 
 ## Design spec
 
