@@ -63,7 +63,7 @@ Controller                    Controller
 
 ## Prerequisites
 
-- Kubernetes cluster, version 1.30 or later (the Helm chart sets `kubeVersion: ">=1.30.0-0"`). The `kubevirt` provider runs commands in the guest through the WebSocket pod exec protocol (`v5.channel.k8s.io`), which the API server serves by default from 1.30 (feature gate `TranslateStreamCloseWebsocketRequests`: alpha in 1.29, beta and on by default in 1.30, GA in 1.38). The same minimum applies to a remote KubeVirt cluster. The operator needs `get` and `create` on `pods/exec`. CI runs the end-to-end tests on k3s 1.35 with KubeVirt 1.9; the versions 1.30 to 1.34 are not tested.
+- Kubernetes cluster, version 1.30 or later (the Helm chart sets `kubeVersion: ">=1.30.0-0"`). The `kubevirt` provider runs commands in the guest only through the WebSocket pod exec protocol (`v5.channel.k8s.io`), which the API server serves by default from 1.30. The same minimum applies to a remote KubeVirt cluster. The operator needs `get` and `create` on `pods/exec`. CI runs the end-to-end tests on k3s 1.35 with KubeVirt 1.9; the versions 1.30 to 1.34 are not tested.
   - KubeVirt installed for the `kubevirt` provider, in the operator's cluster or (experimental) in a remote cluster reached through a kubeconfig Secret. The operator also starts on a cluster without KubeVirt; it then turns off its local VMI watch, so restart it after you install KubeVirt there
   - Proxmox VE cluster accessible for the `proxmox` provider
   - [vrouter-daemon](https://github.com/tjjh89017/vrouter-daemon) deployed for the `vrouter-daemon` provider
@@ -78,13 +78,13 @@ The `kubevirt` and `proxmox` providers deliver the configuration over QGA and ru
 |------|-----------------------|----------|------------|
 | Guest agent | `qemu-guest-agent` with `guest-ping`, `guest-exec`, `guest-exec-status`, and on KubeVirt `guest-file-open`, `guest-file-write`, `guest-file-close` | yes | yes (through `agent/file-write`) |
 | Readiness check | `/bin/cat /etc/os-release`, `/usr/bin/systemctl show` of the router unit of the flavor (`vyos-router.service`, `dozenos-router.service`) | yes | yes |
-| Start of a script sent in parts | `/bin/sh`, `cat`, `gzip`, `sha256sum`, `rm` (GNU coreutils or busybox) | every script | a script larger than one `agent/file-write` (about 59 KiB) |
+| Start of a script sent in parts | `/bin/sh`, `cat`, `gzip`, `sha256sum`, `rm` (GNU coreutils or busybox) | every script | a script that one `agent/file-write` does not carry (more than 61440 characters, or a request body over 64 KiB) |
 | Start of a script sent in one call | `/bin/vbash` | no | a script that fits in one `agent/file-write` |
 | Apply script | `/bin/vbash`, `id`, `flock` (util-linux, with `-o` and `-E`), `sg`, `readlink`, `rm`, `find` (with `-mmin` and `-delete`), `/opt/vyatta/etc/functions/script-template` | yes | yes |
 | Removal after a failed start | `/bin/rm` | yes | yes |
 | Reboot detection | `/bin/cat /proc/sys/kernel/random/boot_id /proc/uptime` (remote KubeVirt only, experimental) | remote only | `cat /proc/uptime` with `checkGuestUptime: true` |
 
-A missing `flock` or `sg` makes the apply script exit non-zero before it loads anything (reason `ConfigFailed`); without `find`, stale script files are not removed; a missing tool of the start makes the config fail with reason `TransferFailed`. The `vrouter-daemon` provider runs no program in the guest itself: the vrouter-daemon agent renders and runs the apply script (see [vrouter-daemon Provider](#vrouter-daemon-provider)).
+A missing `flock` or `sg` makes the apply script exit non-zero before it loads anything (reason `ConfigFailed`); without `find`, stale script files are not removed; a missing `cat`, `gzip`, `sha256sum` or `rm` in the start makes the config fail with reason `TransferFailed`. A missing `/bin/sh` (start in parts) or `/bin/vbash` (start in one call) makes the guest agent refuse the exec itself: the config stays in its phase with no new reason, the operator log shows the reconcile error `exec script: ...`, and the dispatch is tried again with the backoff of the manager. The `vrouter-daemon` provider runs no program in the guest itself: the vrouter-daemon agent renders and runs the apply script (see [vrouter-daemon Provider](#vrouter-daemon-provider)).
 
 ---
 
@@ -155,7 +155,7 @@ The chart keeps the CRDs on `helm uninstall` (`helm.sh/resource-policy: keep`): 
 
 The kept CRDs still carry the Helm release annotations (`meta.helm.sh/release-name`, `meta.helm.sh/release-namespace`). A later `helm install` with the same release name and namespace takes them over. An install under another release name or namespace fails Helm's ownership check until you change these annotations or delete the CRDs.
 
-The chart of release 1.3.2 (chart version 0.3.2) also installed a cert-manager Certificate `<release>-metrics-certs` that nothing used. `helm upgrade` to the chart of a later release deletes it, but its Secret `metrics-server-cert` stays in the release namespace; delete it by hand:
+After an upgrade from chart 0.3.2 (release 1.3.2), the Secret `metrics-server-cert` of its unused metrics Certificate stays in the release namespace; see [Upgrading from 1.3](#upgrading-from-13). Delete it too:
 
 ```bash
 kubectl delete secret metrics-server-cert --namespace vrouter-system --ignore-not-found
@@ -179,26 +179,7 @@ make build-installer IMG=ghcr.io/tjjh89017/vrouter-operator:1.3.2   # writes dis
 kubectl apply -f dist/install.yaml
 ```
 
-Or apply the `install.yaml` of a GitHub release. The kustomize manifests and `install.yaml` need cert-manager too; they create the same webhook configurations with `failurePolicy: Fail` and one cert-manager Certificate, for the webhook. Their CRDs carry no `helm.sh/resource-policy: keep`: `make undeploy` or `kubectl delete -f dist/install.yaml` deletes the CRDs and with them every custom resource, so delete the custom resources first, as in step 1 of the Helm uninstall above.
-
----
-
-## Upgrading from 1.3
-
-Upgrade the CRDs together with the operator (the Helm chart does this). Check these changes before you upgrade; [docs/SPEC.md §6.2 "Upgrade from v1.3.2"](docs/SPEC.md#upgrade-from-v132) has the details.
-
-- **Kubernetes 1.30 or later.** The KubeVirt provider uses only the WebSocket pod exec protocol, and the chart refuses an older cluster. The operator role now needs `get` and `create` on `pods/exec` (the chart and the manifests carry it); give a remote KubeVirt identity (experimental) the same.
-- **Guest tools.** The apply script now also needs `flock` (util-linux), `find` and `rm`, next to `sg`, `readlink` and `id` as before, and the start of a script sent in parts needs `sh`, `cat`, `gzip`, `sha256sum` and `rm` (see [Guest requirements](#guest-requirements)). Every KubeVirt script is sent in parts.
-- **Script files.** Each dispatch writes its own script file `/root/vrouter-apply-<random>.sh` instead of `/tmp/vrouter-apply.sh`; a script run removes the old file once it is 60 minutes old. Two apply runs on one router no longer overlap: the second waits (`Pending`, reason `ApplyBusy`) and is dispatched again.
-- **Proxmox VE readiness.** The readiness check reads `/etc/os-release` to pick the router service unit; a guest without a supported `ID` is checked with `vyos-router.service`, as in 1.3.
-- **One VRouterConfig per target.** Only the oldest VRouterConfig of a target is applied; the others stay `Pending` with reason `TargetConflict`.
-- **References to another namespace.** The controllers refuse them also for objects that exist from before (reason `UnresolvedReference`), and an in-cluster KubeVirt target whose `kubevirt.namespace` names another namespace stops working at once. Move such objects into one namespace.
-- **Template functions.** The key, certificate, password hash and AES functions are removed, and some functions are bounded (see [Templates](#templates)). A binding whose template uses one fails to render.
-- **VRouterConfigs that a binding does not control.** A binding no longer writes over or deletes a VRouterConfig that it does not control; it reports `ConfigNotControlled`. Configs that a binding generated keep working, except after `kubectl delete vrouterbinding --cascade=orphan`. Delete any hand-made VRouterConfig that has the name `<binding>.<target>` of an existing binding.
-- **Webhook rules.** Names of more than 63 characters (VRouterTarget, VRouterBinding, its `targetRefs`) and a `WaitForApplied` rollout with `pollInterval: 0s` are rejected at the next create or update.
-- **New results.** A configuration over the size limit fails with `ConfigTooLarge`; a lost result fails after three dispatches with `ResultLost`; a failed start of a script sent in parts fails with `TransferFailed`. An endpoint that does not answer gives `Pending` with `EndpointUnreachable` instead of reconcile errors. The VM stop of an in-cluster KubeVirt target sets an `Applied` config back to `Pending` (`VMNotRunning`), and it is applied again when the VM runs.
-- **vrouter-daemon.** `save: false` has no effect (the webhook warns); a config with a line `VYOS_CONFIG_EOF` fails with `ApplyRejected`; an unconfirmed apply is dispatched at most 3 times.
-- **Helm chart.** The CRDs are kept on `helm uninstall`, and the unused Certificate `<release>-metrics-certs` is removed (delete its Secret by hand, see [Uninstall](#uninstall)).
+Or apply the `install.yaml` of a GitHub release. The kustomize manifests and `install.yaml` need cert-manager too; they create the same webhook configurations with `failurePolicy: Fail` and one cert-manager Certificate, for the webhook. Their CRDs carry no `helm.sh/resource-policy: keep`: `make undeploy` or `kubectl delete -f dist/install.yaml` deletes the CRDs and with them every custom resource, so delete the custom resources first, as in step 1 of the Helm uninstall above. For an upgrade from the 1.3.2 manifests, see [Upgrading from 1.3](#upgrading-from-13).
 
 ---
 
@@ -378,6 +359,30 @@ A config whose Proxmox API, remote API server (experimental) or vrouter-daemon a
 
 ---
 
+## Upgrading from 1.3
+
+Upgrade the CRDs together with the operator (the Helm chart does this). Check these changes before you upgrade; [docs/SPEC.md §6.2 "Upgrade from v1.3.2"](docs/SPEC.md#upgrade-from-v132) has the details.
+
+- **Kubernetes 1.30 or later.** The KubeVirt provider uses only the WebSocket pod exec protocol, and the chart refuses an older cluster. The operator role now needs `get` and `create` on `pods/exec` (the chart and the manifests carry it); give a remote KubeVirt identity (experimental) the same.
+- **Guest tools.** The apply script now also needs `flock` (util-linux), `find` and `rm`, next to `sg`, `readlink` and `id` as before, and the start of a script sent in parts needs `sh`, `cat`, `gzip`, `sha256sum` and `rm` (see [Guest requirements](#guest-requirements)). Every KubeVirt script is sent in parts.
+- **Script files.** Each dispatch writes its own script file `/root/vrouter-apply-<random>.sh` instead of `/tmp/vrouter-apply.sh`; a script run removes the old file once it is 60 minutes old. Two apply runs on one router no longer overlap: the second waits (`Pending`, reason `ApplyBusy`) and is dispatched again.
+- **Proxmox VE readiness.** The readiness check reads `/etc/os-release` to pick the router service unit; a guest without a supported `ID` is checked with `vyos-router.service`, as in 1.3.
+- **One VRouterConfig per target.** Only the oldest VRouterConfig of a target is applied; the others stay `Pending` with reason `TargetConflict`.
+- **References to another namespace.** The controllers refuse them also for objects that exist from before (reason `UnresolvedReference`), and an in-cluster KubeVirt target whose `kubevirt.namespace` names another namespace stops working at once. Move such objects into one namespace.
+- **Template functions.** The key, certificate, password hash and AES functions are removed, and some functions are bounded (see [Templates](#templates)). A binding whose template uses one fails to render.
+- **VRouterConfigs that a binding does not control.** A binding no longer writes over or deletes a VRouterConfig that it does not control; it reports `ConfigNotControlled`. Configs that a binding generated keep working, except after `kubectl delete vrouterbinding --cascade=orphan`. Delete any hand-made VRouterConfig that has the name `<binding>.<target>` of an existing binding.
+- **Webhook rules.** A `WaitForApplied` rollout with `pollInterval: 0s` is rejected at the next create or update. A name of more than 63 characters is rejected only on the create of a VRouterTarget or VRouterBinding, and in a `targetRefs` entry that a binding create or update adds. An existing object with such a name stays accepted, but its binding cannot write the VRouterConfig, because the name is a label value of it: the API server rejects the write, and in the default rollout mode the binding shows `Ready=False`, reason `ReconcileError`, with that error (in a `FixedInterval` or `WaitForApplied` rollout the error is only in the operator log). Rename such objects that a binding uses; 1.3 could not write those configs either.
+- **New results.** A configuration over the size limit fails with `ConfigTooLarge`; when the result is lost on 3 dispatches in total for one generation, the config fails with `ResultLost`; a failed start of a script sent in parts fails with `TransferFailed`. An endpoint that does not answer gives `Pending` with `EndpointUnreachable` instead of reconcile errors. The VM stop of an in-cluster KubeVirt target sets an `Applied` config back to `Pending` (`VMNotRunning`), and it is applied again when the VM runs.
+- **vrouter-daemon.** `save: false` has no effect (the webhook warns); a config with a line `VYOS_CONFIG_EOF` fails with `ApplyRejected`; an apply with no confirmed result is dispatched at most 3 times in total for one generation, then fails with `ApplyUnconfirmed`.
+- **Helm chart.** The CRDs are kept on `helm uninstall`. `helm upgrade` deletes the unused Certificate `<release>-metrics-certs` of chart 0.3.2, but its Secret `metrics-server-cert` stays in the release namespace; delete it by hand.
+- **Kustomize or `install.yaml`.** The 1.3.2 manifests also had the unused Certificate `vrouter-operator-metrics-certs` in `vrouter-operator-system`. `kubectl apply` of the new file does not remove it; delete it and its Secret by hand:
+  ```bash
+  kubectl delete certificate vrouter-operator-metrics-certs --namespace vrouter-operator-system --ignore-not-found
+  kubectl delete secret metrics-server-cert --namespace vrouter-operator-system --ignore-not-found
+  ```
+
+---
+
 ## Proxmox Provider
 
 The Proxmox provider uses the Proxmox REST API to communicate with VMs via QEMU Guest Agent.
@@ -549,7 +554,7 @@ The agent supports a `--disconnect-policy` flag that controls behavior when the 
 
 - The agent renders and runs the apply script. It always saves the configuration, so `save: false` has no effect; the webhook warns about it.
 - The agent writes `config` into a here-document with the fixed delimiter `VYOS_CONFIG_EOF`. The operator sends no config that has a line equal to `VYOS_CONFIG_EOF`: such a config fails with reason `ApplyRejected`.
-- A failure of the daemon or of its connection to the agent makes the config wait (`Pending`, reason `DaemonUnavailable`) and dispatches it again every 30 seconds, without an end. An outcome that does not tell whether the agent applied the configuration (reason `ApplyUnconfirmed`) is dispatched again at most 3 times for one generation, then the config is `Failed`.
+- A failure of the daemon or of its connection to the agent makes the config wait (`Pending`, reason `DaemonUnavailable`) and dispatches it again every 30 seconds, without an end. An outcome that does not tell whether the agent applied the configuration (reason `ApplyUnconfirmed`) is dispatched again, at most 3 dispatches in total for one generation; after the third the config is `Failed`. The count is kept in memory and starts again after a restart of the operator.
 - The size limit of `config` plus `commands` is about 4 MiB (the default gRPC message limit), but the VRouterConfig object itself must fit in the request limit of the API server first (see [Limits](#limits)).
 
 ### Comparison with other providers
@@ -576,7 +581,7 @@ The `VRouterTarget` controller polls `IsVMRunning` every 60 seconds and updates 
 | `status.bootID` | Guest boot ID read at the last successful poll (KubeVirt in a remote cluster only; experimental) |
 | `status.conditions` | `Ready=False`, reason `UnresolvedReference`, while the controllers do not use the target: its `proxmox.clusterRef` names another namespace, or it is an in-cluster KubeVirt target whose `kubevirt.namespace` names another namespace. Such a target is not polled, and its VRouterConfigs are not applied. Fix the reference; the condition then goes away. A target in use has no `Ready` condition |
 
-Every status write of a VRouterTarget, such as a change of `vmRunning`, queues the VRouterConfigs that reference it. `status.vmRunning` is for display: a failed poll leaves the last value, and the VRouterConfig controller asks the provider itself.
+Every status write of a VRouterTarget, such as a change of `vmRunning`, queues the VRouterConfigs that reference it. `status.vmRunning` is for display, and the VRouterConfig controller asks the provider itself. A failed poll of the VRouterTarget controller leaves the last value; a failed sync of a ProxmoxCluster sets `vmRunning` to `false` on the Proxmox targets of that cluster.
 
 ```bash
 kubectl get vrt                  # shows VM Running column
@@ -664,14 +669,15 @@ kubectl wait vrc/<name> --for=condition=Applied --timeout=120s
 | `Pending` | `ApplyBusy` | Another apply run holds the lock on the router; dispatched again every 3 s | Nothing. If it lasts, look for a hung apply on the router; `ApplyDeferred` shows since when |
 | `Pending` | `EndpointUnreachable` | The Proxmox API, the remote API server (experimental) or the vrouter-daemon address does not answer | Fix the endpoint; the config continues by itself (see [Check status](#5-check-status)) |
 | `Pending` | `DaemonUnavailable` | vrouter-daemon or its connection to the agent failed; dispatched again every 30 s | Check vrouter-daemon and the agent |
-| `Pending` | `ApplyUnconfirmed` | vrouter-daemon gave no confirmed result; dispatched again, at most 3 times per generation | Check the router |
+| `Pending` | `ApplyUnconfirmed` | vrouter-daemon gave no confirmed result; dispatched again after 30 s, at most 3 dispatches in total per generation (the count is in memory and starts again after an operator restart) | Check the router |
+| `Pending` | `Applying` | The result of the last dispatch was lost (message `previous apply result was lost; re-applying`); the `Applied` condition keeps the reason of that dispatch. Dispatched again after 3 s | Nothing. After 3 lost results in total for one generation the config is `Failed`, reason `ResultLost` |
 | `Applying` | `Applying` | Script dispatched, waiting for its result (at most 5 minutes) | Wait |
 | `Applied` | `ConfigApplied` | Config applied successfully | |
 | `Failed` | `ConfigFailed` | The script exited non-zero, was killed by a signal, or printed `Set failed`, `Commit failed` or `Delete failed` | Fix the configuration |
 | `Failed` | `ApplyTimeout` | No result within 5 minutes | Check the router; the script may still run there |
 | `Failed` | `ConfigTooLarge` | `config` plus `commands` passes the size limit (see [Limits](#limits)) | Make the configuration smaller |
 | `Failed` | `TransferFailed` | The start command could not rebuild the script from its parts, or its sha256 did not match; the script did not run | Check the tools of [Guest requirements](#guest-requirements) and the free space in `/root` |
-| `Failed` | `ResultLost` | The result of the apply was lost on three dispatches of one generation (the guest agent forgot the process, for example after it restarted). The router may have applied the configuration | Check the router. On a remote KubeVirt target, keep the output of `commands` small (see [Limits](#limits)) |
+| `Failed` | `ResultLost` | The result of the apply was lost on 3 dispatches in total of one generation (the guest agent forgot the process, for example after it restarted). The count is in memory: an operator restart, and a reboot that the target records, start it again. The router may have applied the configuration | Check the router. On a remote KubeVirt target, keep the output of `commands` small (see [Limits](#limits)) |
 | `Failed` | `ApplyRejected` | vrouter-daemon refused the request, or the config has a line `VYOS_CONFIG_EOF` | Fix the request or the configuration |
 | `Failed` | `ApplyUnconfirmed` | Three dispatches of vrouter-daemon gave no confirmed result. The router may have applied the configuration | Check the router |
 
@@ -718,7 +724,7 @@ The `Synced` condition: `True` with reason `SyncSucceeded` after a successful po
 | One template render | 1 MiB | the binding shows `Ready=False`, reason `ReconcileError` |
 | All renders of one binding reconcile | 16 MiB | `Ready=False`, reason `ReconcileError`; nothing is written |
 | Names of a VRouterTarget, a VRouterBinding and its `targetRefs` | 63 characters | rejected by the webhook |
-| Output of the apply script on a remote KubeVirt target (experimental) | about 768 KiB of stdout plus stderr (the 1 MiB cap of a remote pod exec output, base64) | the result is lost; after three dispatches `Failed`, reason `ResultLost` |
+| Output of the apply script on a remote KubeVirt target (experimental) | about 768 KiB of stdout plus stderr (the 1 MiB cap of a remote pod exec output, base64) | the result is lost; after 3 dispatches in total `Failed`, reason `ResultLost` |
 | Apply time | 5 minutes from the start of the script | `Failed`, reason `ApplyTimeout` |
 | Router text in a status | 2 KiB per text, 8 KiB per message | cut, with a `...(truncated, N bytes total)` marker |
 
@@ -727,7 +733,7 @@ The 256 KiB limit comes from the commit time of the router: in CI on a DozenOS g
 How the script reaches the router:
 
 - **KubeVirt** sends every script gzip-compressed in as many guest agent calls as it needs, and a start command in the guest runs it only after its sha256 matches. A remote KubeVirt cluster gets writes of 4 KiB, so that a request line stays below 7 KiB for a reverse proxy with the nginx default of 8 KiB; that bound is computed, not observed through a real proxy.
-- **Proxmox VE** sends a script of up to 61440 characters (a config of at most 60655 characters, about 59.2 KiB, with no commands) in one `agent/file-write` call, uncompressed. Only a larger script goes compressed in parts, with the same start command. Neither path has run on a real Proxmox VE host with the current code.
+- **Proxmox VE** sends a script of up to 61440 characters in one `agent/file-write` call, uncompressed; with no commands and `save: true` that is a config of at most 60655 characters (about 59.2 KiB). The JSON request body must also stay within 64 KiB, so a config with many characters that JSON escapes (quotes, backslashes, control characters) goes in parts earlier. Only a larger script goes compressed in parts, with the same start command. Neither path has run on a real Proxmox VE host with the current code.
 - If the start command cannot rebuild the script, or the rebuilt script does not match its sha256, the script does not run, and the config fails with `Applied=False`, reason `TransferFailed`; the message names the case and the error of the tool. It is not retried.
 
 ---
