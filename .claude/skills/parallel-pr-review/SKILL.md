@@ -1,6 +1,6 @@
 ---
 name: parallel-pr-review
-description: Coordinate several pull requests at the same time, each with one author agent and one independent read-only reviewer, from brief to merge. Use it for several independent changes at once or for one change risky enough to need an independent review; do not use it for a one-line fix or a change that cannot be split.
+description: Coordinate pull requests that each have one author agent and one independent read-only reviewer, from brief to merge. Use it for several independent changes at once, for one change risky enough to need an independent review, or for a large feature built in small reviewed slices on an integration branch that must reach its destination as one pull request; not for a one-line fix.
 ---
 
 # Parallel pull requests with independent review
@@ -16,6 +16,8 @@ agent to it.
   work in parallel, and each change still gets its own review.
 - Use it for one change that is risky enough to need an independent review.
   Reason: an author does not find the faults of its own reasoning.
+- Use it for a large feature that must arrive as one pull request. Follow
+  the section "Large feature on an integration branch" as well.
 - Do not use it for a one-line fix. Reason: the cost below is larger than the
   fault it can prevent.
 - Do not use it for a change that cannot be split. Reason: two authors on the
@@ -194,6 +196,82 @@ This applies to every agent and to you.
 - Briefs and reports do not describe any machine, account or cluster of the
   owner.
 
+## Large feature on an integration branch
+
+Follow these steps in order.
+
+1. When to use it. Use it for a feature too large for one reviewable pull
+   request that must reach its destination (an upstream repository, or
+   `main` of this one) as one pull request. Do not use it for slices that
+   are useful and safe on their own. Reason: those go straight to the
+   destination as normal pull requests, which is cheaper.
+2. Write the split plan before any code. It holds: the destination and its
+   base branch; the integration branch name; an ordered list of slices, each
+   with scope, files and dependencies; the slices that can run in parallel.
+   Each slice is small enough for one review, and builds and passes the
+   tests on its own. Put shared interfaces and types in the first slice.
+   Reason: later slices then do not collide. The owner approves the plan;
+   work starts after that. Reason: the split is a design choice, and a wrong
+   split is expensive to undo.
+3. Create the integration branch from the current head of the destination's
+   base branch. Push it to the owner's own repository or fork. Slice pull
+   requests target the integration branch, never the destination. Use the
+   merge method of the repository; make no merge commit where the repository
+   forbids them. Before the first slice, read the workflow triggers: CI must
+   run for a pull request with the integration branch as base, and for a
+   push to it. If it does not, say so and agree with the owner how to get
+   CI. Reason: a slice without CI is not verified. Do not put a workflow
+   change into the feature that the destination does not want.
+4. Run each slice through the method above: one author, one independent
+   reviewer against the integration branch, fix rounds. Merge into the
+   integration branch only with the owner's merge decision. Read the run on
+   the integration branch like a run on `main`.
+5. Slices that touch the same files run one after the other; the later one
+   rebases. No slice merges if it needs a later slice to build or to pass
+   tests. Reason: a broken integration branch blocks every other slice. List
+   temporary scaffolding (a stub, a flag) in the plan, with the slice that
+   removes it. Reason: unlisted scaffolding reaches the destination.
+6. Rebase the integration branch onto the destination's base at planned
+   points, for example between two groups of slices. Avoid it while slices
+   are in review. This rewrites a shared branch: do it only with the owner's
+   go-ahead and with `--force-with-lease`. Tell every author, and have every
+   open slice rebase. Then run and read CI on the integration branch again.
+   Reason: a force-push under an open slice silently invalidates its review.
+7. When the last slice is in, one independent reviewer reviews the complete
+   diff from the destination's base to the integration branch, as one pull
+   request. It checks the interactions between slices, leftover
+   scaffolding, dead code, documents, the upgrade path, tests of the whole
+   feature, and every "not verified" item of the slice reviews. Its verdict
+   names the head SHA. Reason: parts that were each reviewed can still be
+   wrong together.
+8. Read the destination's contribution rules first: contributing guide,
+   sign-off or CLA, commit message style, pull request template, required
+   checks. Decide with the owner whether the destination gets the series
+   as it is or fewer logical commits. Build the upstream branch as a new
+   branch; leave the reviewed integration branch as it is. Reorder or
+   combine commits without interactive commands: cherry-pick onto the new
+   branch, or use a scripted rebase. Prove that the tree is the same: the
+   diff between the integration branch and the upstream branch is empty, and
+   CI passes on the upstream branch. Reason: the reviewed code must be the
+   code that goes upstream.
+9. Hand over to the owner: the upstream branch and its head SHA; a draft
+   pull request text in the destination's template (what and why, how it is
+   built up commit by commit, how it was tested, what is not verified, what
+   it changes for users); the evidence folders. The owner opens the upstream
+   pull request. An agent does not open a pull request, comment or push in a
+   repository that the owner does not own, unless the owner asks for that
+   one action. Reason: the owner speaks for the work upstream. Write no
+   private detail in the text.
+10. Handle upstream feedback as new small slices on the integration branch,
+    with the same author and reviewer steps. Then carry them to the upstream
+    branch. Follow the destination's habit for updating a pull request: new
+    commits or a rewritten series. Force-push the upstream branch only when
+    the owner says so. Reason: a force-push can lose the upstream review
+    context.
+11. Cost: every slice costs a review and two CI runs. Add the whole-feature
+    review and the work of the final series. Choose slices so that there
+    are few of them.
+
 ## Templates
 
 Author brief:
@@ -237,4 +315,24 @@ Each finding: severity (blocker, should fix, note), location, how sure
 Safety: <the rules of the Local safety section>.
 End with a verdict for head SHA <sha>: merge as it is, or do not merge yet.
 List what you could not verify.
+```
+
+Split plan:
+
+```text
+Destination: <repository>, base branch <branch>, base SHA <sha>.
+Integration branch: <owner repository or fork>:<branch>.
+CI on the integration branch: <triggers checked; how CI runs>.
+
+| Slice | Scope | Files | Depends on | Parallel group |
+|-------|-------|-------|------------|----------------|
+| 1     | <shared interfaces and types> | <paths> | none | A |
+| 2     | <scope> | <paths> | 1 | B |
+| <n>   | <scope> | <paths> | <slices> | <group> |
+
+Scaffolding: <stub or flag> added in slice <n>, removed in slice <m>.
+Planned rebase points: <after group A>, <after group B>.
+Done for the whole feature: all slices merged; whole-feature review passed
+for head SHA <sha>; no scaffolding left; upstream branch has an empty diff
+against the integration branch and CI passed on it; pull request text drafted.
 ```
