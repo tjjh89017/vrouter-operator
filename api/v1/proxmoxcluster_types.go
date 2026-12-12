@@ -24,10 +24,11 @@ import (
 // ProxmoxClusterSpec defines the desired state of ProxmoxCluster.
 type ProxmoxClusterSpec struct {
 	// Proxmox API endpoint URLs. Multiple endpoints can be specified for HA
-	// clusters; each request tries them in order until one answers. An HTTP
-	// answer, an error answer too, is not tried on the next endpoint, and a
-	// request that may change the guest goes to the next endpoint only when
-	// it got no connection.
+	// clusters; each request tries them in order. A request of a VRouterTarget
+	// or VRouterConfig ends at the first HTTP answer, an error answer too.
+	// The read-only requests of the ProxmoxCluster sync also try the next
+	// endpoint after an error answer. A request that may change the guest
+	// goes to the next endpoint only when it got no connection.
 	Endpoints []string `json:"endpoints"`
 	// Reference to a Secret containing api-token-id and api-token-secret.
 	CredentialsRef SecretReference `json:"credentialsRef"`
