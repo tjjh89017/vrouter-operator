@@ -124,6 +124,8 @@ runs:
           | INSTALL_K3S_VERSION="${K3S_VERSION}" sh -s - --write-kubeconfig-mode 644 \
               --tls-san host.k3d.internal --tls-san "${E2E_DOCKER_GATEWAY}"
         export KUBECONFIG="${E2E_REMOTE_KUBECONFIG}"
+        # kubectl wait --all fails at once when no Node object exists yet
+        timeout 120s bash -c 'until kubectl get nodes -o name 2>/dev/null | grep -q .; do sleep 2; done'
         kubectl wait --for=condition=Ready node --all --timeout=120s
         kubectl get nodes -o wide
 
@@ -199,6 +201,8 @@ runs:
         chmod 600 "${E2E_OPERATOR_KUBECONFIG}"
         echo "KUBECONFIG=${E2E_OPERATOR_KUBECONFIG}" >> "$GITHUB_ENV"
         export KUBECONFIG="${E2E_OPERATOR_KUBECONFIG}"
+        # kubectl wait --all fails at once when no Node object exists yet
+        timeout 120s bash -c 'until kubectl get nodes -o name 2>/dev/null | grep -q .; do sleep 2; done'
         kubectl wait --for=condition=Ready node --all --timeout=120s
         kubectl get nodes -o wide
 
