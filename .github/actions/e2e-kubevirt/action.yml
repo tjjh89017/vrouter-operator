@@ -83,6 +83,8 @@ runs:
           | INSTALL_K3S_VERSION="${K3S_VERSION}" sh -s - --write-kubeconfig-mode 644
         echo "KUBECONFIG=/etc/rancher/k3s/k3s.yaml" >> "$GITHUB_ENV"
         export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+        # kubectl wait --all fails at once when no Node object exists yet
+        timeout 120s bash -c 'until kubectl get nodes -o name 2>/dev/null | grep -q .; do sleep 2; done'
         kubectl wait --for=condition=Ready node --all --timeout=120s
         kubectl get nodes -o wide
 
