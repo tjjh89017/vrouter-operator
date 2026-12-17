@@ -15,7 +15,7 @@ require (
 	k8s.io/apiextensions-apiserver v0.37.4
 	k8s.io/apimachinery v0.37.4
 	k8s.io/client-go v0.37.4
-	k8s.io/streaming v0.37.4
+	k8s.io/streaming v0.38.0
 	k8s.io/utils v0.0.0-20260626114624-be93311217bd
 	kubevirt.io/api v1.9.1
 	sigs.k8s.io/controller-runtime v0.25.2
