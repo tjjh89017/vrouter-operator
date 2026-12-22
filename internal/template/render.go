@@ -23,7 +23,7 @@ import (
 	"text/template"
 
 	"dario.cat/mergo"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
 )
 
 // errOutputTooLarge reports a render whose output passes MaxRenderedBytes.
